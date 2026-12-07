@@ -1,0 +1,1 @@
+ALTER TABLE "expenses" ADD COLUMN "paid_from" text DEFAULT 'cash' NOT NULL;

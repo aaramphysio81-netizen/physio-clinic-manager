@@ -1,0 +1,10 @@
+import fs from 'fs';
+import pg from 'pg';
+const env = fs.readFileSync('.env','utf8');
+const m = env.match(/^DATABASE_URL=(.*)$/m);
+const url = m[1].trim().replace(/^['"]|['"]$/g,'');
+const c = new pg.Client({connectionString: url, ssl:{rejectUnauthorized:false}});
+await c.connect();
+const r = await c.query('select id, email, name, created_at from users order by id');
+console.log(JSON.stringify(r.rows,null,2));
+await c.end();
