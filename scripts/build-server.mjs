@@ -3,12 +3,23 @@
 // API is the portable, recommended path for build scripts.
 import * as esbuild from "esbuild";
 
-await esbuild.build({
-  entryPoints: ["server/_core/index.ts"],
+const sharedOptions = {
   bundle: true,
   platform: "node",
   packages: "external", // keep node_modules external; installed at runtime
   format: "esm",
-  outfile: "dist/index.js",
   logLevel: "info",
-});
+};
+
+await Promise.all([
+  esbuild.build({
+    ...sharedOptions,
+    entryPoints: ["server/_core/index.ts"],
+    outfile: "dist/index.js",
+  }),
+  esbuild.build({
+    ...sharedOptions,
+    entryPoints: ["server/_core/vercel-entry.ts"],
+    outfile: "api/[[...route]].js",
+  }),
+]);

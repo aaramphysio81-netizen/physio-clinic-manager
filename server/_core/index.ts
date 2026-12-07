@@ -11,8 +11,8 @@ import { getJob } from "./jobs";
 import { mountClient } from "./serve";
 import { env } from "./env";
 
-// Single process: tRPC API + scoped storage proxy + job callbacks + (prod) SPA.
-const app = new Hono();
+// Single app instance: tRPC API + scoped storage proxy + job callbacks + (prod) SPA.
+export const app = new Hono();
 
 app.onError((err, c) => {
   // eslint-disable-next-line no-console
@@ -22,14 +22,13 @@ app.onError((err, c) => {
 
 app.get("/api/health", (c) => c.json({ ok: true }));
 
-// tRPC — all app business endpoints live under /trpc (agent writes routers.ts).
-app.use(
-  "/trpc/*",
-  trpcServer({
-    router: appRouter,
-    createContext: (_opts, c) => createContext(c),
-  }),
-);
+// tRPC — supports both /trpc/* and /api/trpc/* when routed through /api/* on Vercel.
+const trpcHandler = trpcServer({
+  router: appRouter,
+  createContext: (_opts, c) => createContext(c),
+});
+app.use("/trpc/*", trpcHandler);
+app.use("/api/trpc/*", trpcHandler);
 
 // Scoped per-app file storage (DESIGN §5.6): 307 → short-lived signed S3 URL.
 app.all("/app-storage/*", (c) => serveAppStorage(c));
@@ -57,9 +56,11 @@ app.post("/api/_jobs/:name", async (c) => {
 });
 
 // Client: prod serves built SPA here; dev is served by Vite (which proxies API).
-mountClient(app);
+if (!process.env.VERCEL) {
+  mountClient(app);
 
-const port = env.isProd ? env.port : env.apiPort;
-serve({ fetch: app.fetch, port });
-// eslint-disable-next-line no-console
-console.log(`[server] listening on :${port} (${env.isProd ? "prod" : "dev-api"})`);
+  const port = env.isProd ? env.port : env.apiPort;
+  serve({ fetch: app.fetch, port });
+  // eslint-disable-next-line no-console
+  console.log(`[server] listening on :${port} (${env.isProd ? "prod" : "dev-api"})`);
+}
