@@ -15,7 +15,6 @@ import {
   ShoppingBag,
   Stethoscope,
   TrendingUp,
-  Wallet,
 } from "lucide-react";
 import { useAuth } from "@/_core/useAuth";
 import { trpc } from "@/_core/trpc";
@@ -185,7 +184,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const tabs =
     department === "clinic"
       ? [
-          { href: "/clinic", label: "Board", icon: LayoutGrid },
+          { href: "/clinic", label: "Clinic", icon: Activity },
           { href: "/patients", label: "Patients", icon: ClipboardList },
           { href: "/sales", label: "Sales", icon: TrendingUp },
           { href: "/purchase", label: "Purchase", icon: ShoppingBag },
@@ -193,20 +192,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         ]
       : department === "sales_purchase"
         ? [
+            { href: "/clinic", label: "Clinic", icon: Activity },
             { href: "/sales", label: "Sales", icon: TrendingUp },
             { href: "/purchase", label: "Purchase", icon: ShoppingBag },
             { href: "/stock", label: "Stock", icon: Boxes },
-            { href: "/accounting", label: "Ledger", icon: Wallet },
+            { href: "/accounting", label: "Accounting", icon: Calculator },
           ]
         : department === "stock"
           ? [
+              { href: "/clinic", label: "Clinic", icon: Activity },
               { href: "/stock", label: "Stock", icon: Boxes },
               { href: "/sales", label: "Sales", icon: TrendingUp },
               { href: "/purchase", label: "Purchase", icon: ShoppingBag },
-              { href: "/accounting", label: "Ledger", icon: Wallet },
+              { href: "/accounting", label: "Accounting", icon: Calculator },
             ]
           : [
-              { href: "/accounting", label: "Ledger", icon: Wallet },
+              { href: "/clinic", label: "Clinic", icon: Activity },
+              { href: "/accounting", label: "Accounting", icon: Calculator },
               { href: "/stock", label: "Stock", icon: Boxes },
               { href: "/sales", label: "Sales", icon: TrendingUp },
               { href: "/purchase", label: "Purchase", icon: ShoppingBag },
@@ -362,8 +364,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <div className="mx-auto flex max-w-lg items-stretch">
           {tabs.map((t) => {
             const active =
-              path === t.href || (t.href !== "/clinic" && path.startsWith(`${t.href}/`));
-            const Icon = t.icon;
+              path === t.href ||
+              (t.href === "/clinic" &&
+                (path === "/dashboard" ||
+                  path.startsWith("/patients") ||
+                  path === "/billing")) ||
+              (t.href !== "/clinic" && path.startsWith(`${t.href}/`));
+            const Icon = t.icon || LayoutGrid;
             return (
               <Link
                 key={t.href}
