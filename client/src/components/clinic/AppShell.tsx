@@ -4,10 +4,13 @@ import {
   Activity,
   Boxes,
   Calculator,
+  Check,
   ClipboardList,
   LayoutGrid,
+  Loader2,
   PackageCheck,
   ReceiptText,
+  Rocket,
   Settings as SettingsIcon,
   ShoppingBag,
   Stethoscope,
@@ -60,6 +63,81 @@ function HeaderClock() {
         {timeLabel}
       </p>
     </div>
+  );
+}
+
+function LocalGitPushButton() {
+  const [status, setStatus] = useState<"idle" | "pushing" | "pushed">("idle");
+
+  const isLocalhost =
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1");
+
+  if (!isLocalhost) return null;
+
+  async function handlePushToLive() {
+    if (status === "pushing") return;
+
+    const note = window.prompt(
+      "Commit message for GitHub & Vercel deploy:",
+      "Update clinic app"
+    );
+    if (note === null) return; // Cancelled
+
+    setStatus("pushing");
+    try {
+      const res = await fetch("/api/dev/git-push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: note }),
+      });
+      const data = await res.json();
+
+      if (res.ok && data.success) {
+        setStatus("pushed");
+        window.setTimeout(() => setStatus("idle"), 5000);
+      } else {
+        setStatus("idle");
+        window.alert(`Git push failed:\n${data.error || "Unknown error"}`);
+      }
+    } catch (err) {
+      setStatus("idle");
+      window.alert(`Request failed:\n${String(err)}`);
+    }
+  }
+
+  return (
+    <Button
+      type="button"
+      size="sm"
+      onClick={handlePushToLive}
+      disabled={status === "pushing"}
+      title="Commit all local changes and push to GitHub (triggers Vercel deployment)"
+      className={cn(
+        "h-7 gap-1.5 rounded-full px-2.5 text-[11px] font-semibold shadow-sm transition",
+        status === "pushed"
+          ? "bg-emerald-600 text-white hover:bg-emerald-600"
+          : "bg-primary text-primary-foreground hover:bg-primary/90"
+      )}
+    >
+      {status === "pushing" ? (
+        <>
+          <Loader2 className="size-3.5 animate-spin" />
+          <span>Pushing...</span>
+        </>
+      ) : status === "pushed" ? (
+        <>
+          <Check className="size-3.5" />
+          <span>Pushed to Vercel!</span>
+        </>
+      ) : (
+        <>
+          <Rocket className="size-3.5" />
+          <span>Push to Live</span>
+        </>
+      )}
+    </Button>
   );
 }
 
@@ -222,6 +300,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
+            <LocalGitPushButton />
+
             <div className="hidden shrink-0 items-center gap-1 lg:flex">
               <Link
                 to="/settings"
