@@ -152,14 +152,18 @@ export function money(amount: number, currency = "NPR"): string {
   const n = Number(amount) || 0;
   const symbol = SYMBOL[currency] ?? `${currency} `;
   const abs = Math.abs(n);
-  const fixed = abs < 1 && abs !== 0 ? abs.toFixed(2) : abs.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  const fixed =
+    abs < 1 && abs !== 0
+      ? abs.toFixed(2)
+      : abs.toLocaleString("en-US", { maximumFractionDigits: 2 });
   return `${n < 0 ? "-" : ""}${symbol}${fixed}`;
 }
 
-export function todayISO(): string {
-  const d = new Date();
-  const off = d.getTimezoneOffset();
-  return new Date(d.getTime() - off * 60_000).toISOString().slice(0, 10);
+export function todayISO(d = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
 }
 
 // ── Nepali (Bikram Sambat / BS) date helpers ──────────────────────────────
@@ -331,6 +335,13 @@ export function bsToAd(year: number, month: number, day: number): string | null 
   const m = String(adDate.getUTCMonth() + 1).padStart(2, "0");
   const d = String(adDate.getUTCDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
+}
+
+/** Returns the 1 Shrawan (month 4, day 1) AD start date for a BS fiscal year code like "2084/85". */
+export function fiscalYearStartAd(fyCode: string, fallbackAd = todayISO()): string {
+  const bsStartYear = Number(String(fyCode).split("/")[0]);
+  if (!Number.isFinite(bsStartYear)) return fallbackAd;
+  return bsToAd(bsStartYear, 4, 1) ?? `${bsStartYear - 57}-07-17`;
 }
 
 export function toNepaliDigits(value: string | number): string {

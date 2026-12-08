@@ -16,18 +16,9 @@ import {
   sessionCookieOptions,
 } from "./session-cookie";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AuthProvider abstraction (DESIGN §5.1). Business code depends only on the
-// SessionUser it yields, NEVER on how the user authenticated. M1 wires only
-// LocalAuthProvider; SsoAuthProvider is a reserved stub. Swapping/adding a
-// provider later touches only this file + config — zero business-code churn.
-// ─────────────────────────────────────────────────────────────────────────────
 export interface AuthProvider {
-  /** Resolve the current user from the request, or null if unauthenticated. */
   getSession(c: Context): Promise<SessionUser | null>;
-  /** Begin a session (sets the auth cookie). Throws on bad credentials. */
   login(c: Context, username: string, password: string): Promise<SessionUser>;
-  /** End the current session (clears the auth cookie). */
   logout(c: Context): Promise<void>;
 }
 
@@ -58,8 +49,13 @@ function normalizeAssignableRole(role?: string | null): AssignableUserRole {
   return "viewer";
 }
 
-const COOKIE = sessionCookieName(env.appSlug);
-const secretKey = new TextEncoder().encode(env.jwtSecret);
+function getCookieName(): string {
+  return sessionCookieName(env.appSlug);
+}
+
+function getSecretKey(): Uint8Array {
+  return new TextEncoder().encode(env.jwtSecret);
+}
 
 function normalizeUsername(username: string): string {
   return username.trim().toLowerCase();
@@ -70,7 +66,6 @@ function normalizeEmail(email: string): string {
 }
 
 function toSessionUser(row: typeof users.$inferSelect): SessionUser {
-  // password_hash is intentionally dropped here — never leaves the auth layer.
   return {
     id: row.id,
     username: row.username,
@@ -82,16 +77,16 @@ function toSessionUser(row: typeof users.$inferSelect): SessionUser {
 
 class LocalAuthProvider implements AuthProvider {
   async getSession(c: Context): Promise<SessionUser | null> {
-    const token = getCookie(c, COOKIE);
+    const token = getCookie(c, getCookieName());
     if (!token) return null;
     try {
-      const { payload } = await jwtVerify(token, secretKey);
+      const { payload } = await jwtVerify(token, getSecretKey());
       const userId = payload.sub;
       if (!userId) return null;
       const [row] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
       return row ? toSessionUser(row) : null;
     } catch {
-      return null; // expired / tampered / wrong key → treat as anonymous
+      return null;
     }
   }
 
@@ -111,7 +106,6 @@ class LocalAuthProvider implements AuthProvider {
       )
       .limit(1);
 
-    // Constant-ish: still run a compare when the user is missing to blunt timing.
     const hash = row?.passwordHash ?? "$2a$10$invalidinvalidinvalidinvalidinvalidinvalidinvalidinv";
     const ok = await compare(password, hash);
     if (!row || !row.passwordHash || !ok) {
@@ -123,7 +117,7 @@ class LocalAuthProvider implements AuthProvider {
 
   async logout(c: Context): Promise<void> {
     for (const opt of sessionCookieClearOptions()) {
-      deleteCookie(c, COOKIE, opt);
+      deleteCookie(c, getCookieName(), opt);
     }
   }
 
@@ -133,13 +127,11 @@ class LocalAuthProvider implements AuthProvider {
       .setSubject(userId)
       .setIssuedAt()
       .setExpirationTime("30d")
-      .sign(secretKey);
-    setCookie(c, COOKIE, token, sessionCookieOptions(env.isProd || requestIsSecure(c)));
+      .sign(getSecretKey());
+    setCookie(c, getCookieName(), token, sessionCookieOptions(env.isProd || requestIsSecure(c)));
   }
 }
 
-// Reserved for post-M1 SSO (OIDC / Teamily IdP). NOT implemented — its presence
-// only proves the seam holds; it is never wired in M1 (DESIGN §5.1).
 class SsoAuthProvider implements AuthProvider {
   async getSession(): Promise<SessionUser | null> {
     throw new Error("SsoAuthProvider not implemented (reserved seam — DESIGN §5.1).");
@@ -152,10 +144,6 @@ class SsoAuthProvider implements AuthProvider {
   }
 }
 
-// An app built without user accounts: nobody can ever be signed in, and any
-// attempt to log in is refused. This throws TRPCError (FORBIDDEN) rather than
-// AuthError on purpose: authRouter.signup only translates EmailTakenError and
-// rethrows everything else, so an AuthError would surface as a 500.
 const NO_ACCOUNTS_MESSAGE = "This app does not have user accounts.";
 function noAccountsError(): TRPCError {
   return new TRPCError({ code: "FORBIDDEN", message: NO_ACCOUNTS_MESSAGE });
@@ -168,23 +156,16 @@ class NoAuthProvider implements AuthProvider {
   async login(): Promise<SessionUser> {
     throw noAccountsError();
   }
-  async logout(): Promise<void> {
-    // No session exists, so there is nothing to clear.
-  }
+  async logout(): Promise<void> {}
 }
 
 export class AuthError extends Error {}
-
-/** Thrown when public registration is attempted after an owner already exists. */
 export class RegistrationClosedError extends AuthError {}
-
-/** Signup or user creation hit the `users.username` UNIQUE index. */
 export class UsernameTakenError extends AuthError {}
 
 let _provider: AuthProvider | undefined;
 export function authProvider(): AuthProvider {
   if (!_provider) {
-    // Anything other than "none" / "sso" (including a typo) falls back to local.
     _provider =
       env.authProvider === "none"
         ? new NoAuthProvider()
@@ -195,21 +176,15 @@ export function authProvider(): AuthProvider {
   return _provider;
 }
 
-/** False when the app was built without user accounts (AUTH_PROVIDER=none). */
 export function accountsEnabled(): boolean {
   return env.authProvider !== "none";
 }
 
-/** Returns true if at least one user account already exists in the database. */
 export async function hasExistingOwnerOrUser(): Promise<boolean> {
   const [{ value }] = await db.select({ value: count() }).from(users);
   return Number(value) > 0;
 }
 
-/**
- * First-time registration only: if no users exist yet, creates the first account
- * with role "owner". Once any user exists, public signup is disabled.
- */
 export async function registerLocalUser(
   username: string,
   password: string,
@@ -254,10 +229,6 @@ export async function registerLocalUser(
   });
 }
 
-/**
- * Owner-only user creation: allows a signed-in clinic owner to create new
- * users with a username, password, and role ("owner" | "admin" | "staff" | "viewer").
- */
 export async function createUserByOwner(
   actorRole: string | undefined,
   input: {

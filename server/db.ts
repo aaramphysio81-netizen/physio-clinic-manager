@@ -1,7 +1,3 @@
-// ── AGENT-OWNED: business data-access ─────────────────────────────────────────
-// Every query is owner-scoped: `ownerId` is always the first argument and is
-// always part of the WHERE, so one signed-in clinic can never see or touch
-// another's records.
 import crypto from "node:crypto";
 import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { atomic, db } from "./_core/db";
@@ -97,14 +93,12 @@ const toLocalDateISO = (value: unknown): string | null => {
   return `${y}-${m}-${d}`;
 };
 
-// ── Bikram Sambat Financial Year management & rollover ─────────────────────
-
 export type FiscalYearRecord = {
-  code: string; // e.g., "2083/84", "2084/85"
-  label: string; // e.g., "FY 2083/84 BS"
-  startBs: string; // e.g., "2084-04-01" (1 Shrawan)
-  startDateAd: string; // YYYY-MM-DD
-  endDateAd: string | null; // YYYY-MM-DD when closed
+  code: string;
+  label: string;
+  startBs: string;
+  startDateAd: string;
+  endDateAd: string | null;
   status: "open" | "closed";
   rolledOverFrom: string | null;
   rolledOverAt: string | null;
@@ -116,10 +110,6 @@ type FiscalYearStore = {
   years: FiscalYearRecord[];
 };
 
-/**
- * Default AD start date for 1 Shrawan of a given BS year (e.g. 2084 -> 2027-07-17).
- * Admin/Owner can always override this date in the UI modal before transferring.
- */
 function defaultShrawan1AdDate(fyCode: string): string {
   const bsStartYear = Number(fyCode.split("/")[0]);
   if (!Number.isFinite(bsStartYear) || bsStartYear < 2000) return todayISO();
@@ -603,8 +593,6 @@ function isWithinFyWindow(
   return true;
 }
 
-// ── package rule helper (server) ──────────────────────────────────────────
-
 async function getPatientPackageProgressList(
   ownerId: string,
   patientId: string,
@@ -746,8 +734,6 @@ async function assertPackageBillingAllowed(
   }
 }
 
-// ── settings ────────────────────────────────────────────────────────────────
-
 export async function getSettings(ownerId: string) {
   await db.insert(settings).values({ ownerId }).onConflictDoNothing();
   const [row] = await db.select().from(settings).where(eq(settings.ownerId, ownerId)).limit(1);
@@ -791,8 +777,6 @@ export async function saveSettings(
     });
   return getSettings(ownerId);
 }
-
-// ── patients ────────────────────────────────────────────────────────────────
 
 export type PatientRow = {
   id: string;
@@ -1412,8 +1396,6 @@ export async function deletePatient(ownerId: string, patientId: string) {
   return deletedRows?.[0] ?? null;
 }
 
-// ── OPD services, packages & visits ─────────────────────────────────────────
-
 export async function listOpdServices(ownerId: string) {
   return db
     .select()
@@ -1911,8 +1893,6 @@ export async function createOpdBill(
   };
 }
 
-// ── IPD ─────────────────────────────────────────────────────────────────────
-
 export async function admitToIpd(
   ownerId: string,
   patientId: string,
@@ -2118,8 +2098,6 @@ export async function dischargeAndBill(
     appliedReceipts: applied,
   };
 }
-
-// ── bills & receipts ────────────────────────────────────────────────────────
 
 export type BillListRow = {
   id: string;
@@ -2382,8 +2360,6 @@ async function deleteEntryFor(
     .where(and(eq(journalEntries.ownerId, ownerId), inArray(journalEntries.id, ids)));
 }
 
-// ── expenses & accounting ───────────────────────────────────────────────────
-
 export async function listExpenses(ownerId: string, from?: string, to?: string) {
   const fyWindow = await getActiveFyWindow(ownerId);
   const clauses = [eq(expenses.ownerId, ownerId)];
@@ -2548,8 +2524,6 @@ export async function accountingSummary(ownerId: string) {
   };
 }
 
-// ── clinic report (income sources + IPD room occupancy) ─────────────────────
-
 export type ClinicReportPeriod = "today" | "month" | "all";
 
 export async function getClinicReport(
@@ -2574,7 +2548,7 @@ export async function getClinicReport(
   );
 
   const today = todayISO();
-  const currentMonth = today.slice(0, 7); // YYYY-MM
+  const currentMonth = today.slice(0, 7);
 
   const inPeriod = (dateIso: string | null) => {
     if (!dateIso) return period === "all";
@@ -2732,8 +2706,6 @@ export async function getClinicReport(
     },
   };
 }
-
-// ── sales & purchase (items, supplier purchases, customer bills) ───────────
 
 async function nextTradeItemSku(ownerId: string): Promise<string> {
   const [row] = await db
@@ -3206,8 +3178,6 @@ export async function listSalesBills(ownerId: string) {
     };
   });
 }
-
-// ── dashboard ───────────────────────────────────────────────────────────────
 
 export async function getDashboard(ownerId: string) {
   const [rows, admRows, opdVisitRows, receiptsToday] = await Promise.all([

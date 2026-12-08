@@ -1,8 +1,3 @@
-// ── AGENT-OWNED: tRPC API surface ──────────────────────────────────────────────
-// Thin procedures: validate with zod, delegate to server/db.ts.
-// Read queries use `protectedProcedure` (viewers can read everything).
-// Write actions use `activeMemberProcedure` (owner, admin, staff — blocks viewer).
-// Editing/deleting posted entries & bills uses `accountingEditorProcedure` (owner, admin).
 import crypto from "node:crypto";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
@@ -408,11 +403,17 @@ const authRouter = router({
     .mutation(async ({ ctx, input }) => {
       const [row] = await db.select().from(users).where(eq(users.id, ctx.user.id)).limit(1);
       if (!row?.passwordHash) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "This account has no password to change." });
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "This account has no password to change.",
+        });
       }
       const ok = await compare(input.currentPassword, row.passwordHash);
       if (!ok) {
-        throw new TRPCError({ code: "UNAUTHORIZED", message: "Your current password is not correct." });
+        throw new TRPCError({
+          code: "UNAUTHORIZED",
+          message: "Your current password is not correct.",
+        });
       }
       if (input.currentPassword === input.newPassword) {
         throw new TRPCError({
@@ -937,7 +938,7 @@ const accountingRouter = router({
 
   journal: protectedProcedure
     .input(z.object({ limit: z.number().int().min(1).max(500).optional() }).optional())
-    .query(({ ctx, input }) => q.journalQuery(ctx.clinicOwnerId, input?.limit ?? 200)),
+    .query(({ ctx, input }) => q.journal(ctx.clinicOwnerId, input?.limit ?? 200)),
 
   statement: protectedProcedure
     .input(z.object({ ledgerId: z.uuid() }))
@@ -1038,16 +1039,27 @@ const fiscalYearRouter = router({
         sourceFiscalYear: fyCodeSchema.default("2083/84"),
         targetFiscalYear: fyCodeSchema.default("2084/85"),
         startDateAd: isoDate.optional(),
+        carryStock: z.boolean().optional(),
+        carryReceivables: z.boolean().optional(),
+        closeNetProfitToEquity: z.boolean().optional(),
       }),
     )
-    .query(({ ctx, input }) => {
+    .query(async ({ ctx, input }) => {
       if (input.sourceFiscalYear === input.targetFiscalYear) {
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: "New financial year must be different from the current financial year.",
         });
       }
-      return q.previewFiscalYearRollover(ctx.clinicOwnerId, input);
+      try {
+        return await q.previewFiscalYearRollover(ctx.clinicOwnerId, input);
+      } catch (e) {
+        if (e instanceof TRPCError) throw e;
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: e instanceof Error ? e.message : "Could not preview financial year rollover.",
+        });
+      }
     }),
 
   createAndTransfer: accountingEditorProcedure

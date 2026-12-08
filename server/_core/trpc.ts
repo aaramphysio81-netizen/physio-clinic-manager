@@ -5,7 +5,6 @@ import { db } from "./db";
 import { users } from "../../drizzle/schema";
 import type { AppContext } from "./context";
 
-/** All a client ever learns about an unhandled server failure. */
 export const OPAQUE_SERVER_ERROR = "Something went wrong. Please try again.";
 
 export const APP_ROLES = ["owner", "admin", "staff", "viewer"] as const;
@@ -47,9 +46,7 @@ const t = initTRPC.context<AppContext>().create({
   transformer: superjson,
   errorFormatter({ shape, error }) {
     if (error.code !== "INTERNAL_SERVER_ERROR") return shape;
-    // eslint-disable-next-line no-console
-    console.error("[trpc] unhandled error", error.cause ?? error); // detail stays server-side
-    // `stack` (dev only) starts with the same message — drop it with the rest.
+    console.error("[trpc] unhandled error", error.cause ?? error);
     const { stack: _stack, ...data } = shape.data;
     return { ...shape, message: OPAQUE_SERVER_ERROR, data };
   },
@@ -57,12 +54,8 @@ const t = initTRPC.context<AppContext>().create({
 
 export const router = t.router;
 export const middleware = t.middleware;
-
-/** Open to anyone. */
 export const publicProcedure = t.procedure;
 
-/** Requires an authenticated user; narrows ctx.user to non-null for downstream
- *  middleware/procedures and resolves ctx.clinicOwnerId for shared clinic records. */
 export const protectedProcedure = t.procedure.use(async ({ ctx, next }) => {
   if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED" });
   const role = normalizeAppRole(ctx.user.role);
@@ -77,7 +70,6 @@ export const protectedProcedure = t.procedure.use(async ({ ctx, next }) => {
   });
 });
 
-/** Allows 'owner', 'admin', and 'staff'; blocks 'viewer' from taking actions/mutations. */
 export const activeMemberProcedure = protectedProcedure.use(({ ctx, next }) => {
   if (!canPerformActivityRole(ctx.role)) {
     throw new TRPCError({
@@ -88,7 +80,6 @@ export const activeMemberProcedure = protectedProcedure.use(({ ctx, next }) => {
   return next({ ctx });
 });
 
-/** Allows 'owner' and 'admin' to edit or delete posted accounting entries or bills; blocks 'staff' and 'viewer'. */
 export const accountingEditorProcedure = protectedProcedure.use(({ ctx, next }) => {
   if (!canEditPostedEntriesRole(ctx.role)) {
     throw new TRPCError({
@@ -99,13 +90,11 @@ export const accountingEditorProcedure = protectedProcedure.use(({ ctx, next }) 
   return next({ ctx });
 });
 
-/** Requires role === 'admin'. Builds on protectedProcedure, so ctx.user is non-null. */
 export const adminProcedure = protectedProcedure.use(({ ctx, next }) => {
   if (ctx.user.role !== "admin") throw new TRPCError({ code: "FORBIDDEN" });
   return next({ ctx });
 });
 
-/** Requires role === 'owner' for user creation, role assignment, and owner settings. */
 export const ownerProcedure = protectedProcedure.use(({ ctx, next }) => {
   if (!canManageOwnerRole(ctx.role)) {
     throw new TRPCError({
