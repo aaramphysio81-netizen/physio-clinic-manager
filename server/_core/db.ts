@@ -8,12 +8,26 @@ import { env } from "./env";
 
 export type AppDB = Omit<NeonHttpDatabase<typeof schema>, "transaction" | "batch">;
 
+function requireDatabaseUrl(): string {
+  const url = env.databaseUrl?.trim();
+  if (!url) {
+    throw new Error("[db] DATABASE_URL is missing or empty.");
+  }
+  return url;
+}
+
 function makeTcp() {
+  const connectionString = requireDatabaseUrl();
   const isSupabaseOrSsl =
-    /supabase\.co|pooler\.supabase\.com|sslmode=require/i.test(env.databaseUrl);
+    /supabase\.co|pooler\.supabase\.com|sslmode=require/i.test(connectionString);
+  const poolMax =
+    typeof env.dbPoolMax === "number" && Number.isFinite(env.dbPoolMax) && env.dbPoolMax > 0
+      ? env.dbPoolMax
+      : 10;
+
   const pool = new pg.Pool({
-    connectionString: env.databaseUrl,
-    max: env.dbPoolMax,
+    connectionString,
+    max: poolMax,
     ...(isSupabaseOrSsl ? { ssl: { rejectUnauthorized: false } } : {}),
   });
   pool.on("error", (err) => console.error("[db] idle client error", err));
@@ -25,7 +39,8 @@ let cachedDriver: ReturnType<typeof makeTcp> | NeonHttpDatabase<typeof schema> |
 function getDriver() {
   if (cachedDriver) return cachedDriver;
   if (env.dbDriver === "http") {
-    cachedDriver = drizzleHttp(neon(env.databaseUrl), { schema });
+    const connectionString = requireDatabaseUrl();
+    cachedDriver = drizzleHttp(neon(connectionString), { schema });
   } else {
     cachedDriver = makeTcp();
   }
@@ -33,7 +48,7 @@ function getDriver() {
 }
 
 export const db: AppDB = new Proxy({} as AppDB, {
-  get(_target, prop, receiver) {
+  get(_target, prop) {
     const target = getDriver() as unknown as Record<PropertyKey, unknown>;
     const value = Reflect.get(target, prop, target);
     return typeof value === "function" ? value.bind(target) : value;

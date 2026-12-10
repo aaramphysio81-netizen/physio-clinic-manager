@@ -1,5 +1,12 @@
-import "dotenv/config"; // so `drizzle-kit generate/migrate` sees DATABASE_URL from .env
+import fs from "node:fs";
+import path from "node:path";
+import dotenv from "dotenv";
 import { defineConfig } from "drizzle-kit";
+
+const envPath = path.resolve(process.cwd(), ".env");
+if (fs.existsSync(envPath)) {
+  dotenv.config({ path: envPath, override: true });
+}
 
 // Postgres dialect is FIXED by the template (DESIGN §5.1). Runtime queries pick
 // their driver via DB_DRIVER (node-postgres TCP or Neon HTTP, see _core/db.ts),

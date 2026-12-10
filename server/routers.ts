@@ -135,6 +135,7 @@ const authRouter = router({
         await authProvider().login(ctx.c, finalUsername, input.password);
         return user;
       } catch (e: unknown) {
+        if (e instanceof TRPCError) throw e;
         if (e instanceof RegistrationClosedError) {
           throw new TRPCError({ code: "FORBIDDEN", message: e.message });
         }
@@ -156,16 +157,17 @@ const authRouter = router({
           email: z.string().trim().optional(),
           password: z.string().min(1, "Enter your password"),
         })
-        .refine((val) => Boolean(val.username?.trim()) || Boolean(val.email?.trim()), {
+        .refine((val) => Boolean(val.email?.trim()) || Boolean(val.username?.trim()), {
           message: "Enter your email or username",
           path: ["username"],
         }),
     )
     .mutation(async ({ ctx, input }) => {
       try {
-        const identifier = (input.email?.trim() || input.username?.trim() || "").trim();
+        const identifier = (input.email || input.username || "").trim();
         return await authProvider().login(ctx.c, identifier, input.password);
-      } catch (e) {
+      } catch (e: unknown) {
+        if (e instanceof TRPCError) throw e;
         if (e instanceof AuthError) {
           throw new TRPCError({ code: "UNAUTHORIZED", message: e.message });
         }

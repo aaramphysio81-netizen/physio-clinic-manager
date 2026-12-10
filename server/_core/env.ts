@@ -1,3 +1,12 @@
+import fs from "node:fs";
+import path from "node:path";
+import dotenv from "dotenv";
+
+const envPath = path.resolve(process.cwd(), ".env");
+if (fs.existsSync(envPath)) {
+  dotenv.config({ path: envPath, override: true });
+}
+
 function required(name: string): string {
   const v = process.env[name]?.trim();
   if (!v) throw new Error(`Missing required env var: ${name}`);
