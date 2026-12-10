@@ -3,14 +3,11 @@ import { Link, useLocation, useParams, useRoute } from "wouter";
 import {
   ArrowLeft,
   CalendarDays,
-  CheckCircle2,
   Clock,
   FileText,
   Loader2,
-  Package,
   Plus,
   ReceiptText,
-  Stethoscope,
   Trash2,
   Wallet,
   X,
@@ -35,6 +32,7 @@ import {
   formatDateTime,
   getPatientPackageStatus,
   money,
+  round2,
   todayISO,
   type PaymentMethod,
   type Stage,
@@ -43,7 +41,7 @@ import { canEditPostedEntries, canPerformActivity } from "@shared/constants";
 
 type DialogState =
   | { kind: "opd" }
-  | { kind: "completeOpd" }
+  | { kind: "complete_opd" }
   | { kind: "admit" }
   | { kind: "discharge" }
   | { kind: "receipt"; billId?: string; billNo?: string; defaultAmount?: number }
@@ -242,58 +240,9 @@ function computeLiveDays(admittedAt: string | null | undefined): number {
   return Math.max(1, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
 }
 
-function parseDaysFromName(name: string): number {
-  const match = name.match(/(\d+)\s*[- ]?\s*day/i);
-  return match ? Number(match[1]) : 0;
-}
-
-function toDayUtcMs(isoOrDate: unknown): number | null {
-  if (!isoOrDate) return null;
-  if (isoOrDate instanceof Date) {
-    if (Number.isNaN(isoOrDate.getTime())) return null;
-    return Date.UTC(isoOrDate.getFullYear(), isoOrDate.getMonth(), isoOrDate.getDate());
-  }
-  const trimmed = String(isoOrDate).trim();
-  if (!trimmed) return null;
-  const ymdMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
-  if (ymdMatch) {
-    return Date.UTC(Number(ymdMatch[1]), Number(ymdMatch[2]) - 1, Number(ymdMatch[3]));
-  }
-  const parsed = new Date(trimmed);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
-}
-
-function computeInclusivePackageDays({
-  totalDays,
-  baseCompleted,
-  startDate,
-  todayStr,
-}: {
-  totalDays: number;
-  baseCompleted: number;
-  startDate: unknown;
-  todayStr: string;
-}) {
-  const safeTotal = totalDays > 0 ? totalDays : Math.max(1, baseCompleted);
-  const startMs = toDayUtcMs(startDate);
-  const endMs = toDayUtcMs(todayStr);
-
-  if (startMs === null || endMs === null) {
-    const completed = Math.min(safeTotal, Math.max(0, baseCompleted));
-    return {
-      completed,
-      remaining: Math.max(0, safeTotal - completed),
-    };
-  }
-
-  // Inclusive day count: e.g., 18, 19, and 20 Mangsir -> (20 - 18) + 1 = 3 days
-  const diffDays = Math.max(0, Math.floor((endMs - startMs) / 86_400_000));
-  const inclusiveDays = diffDays + 1;
-  const completed = Math.min(safeTotal, Math.max(baseCompleted, inclusiveDays));
-  const remaining = Math.max(0, safeTotal - completed);
-
-  return { completed, remaining };
+function isMultiDayPackageText(input?: string | null): boolean {
+  if (!input) return false;
+  return /\b(7[\s-]*day|15[\s-]*day|30[\s-]*day|package)\b/i.test(input);
 }
 
 export default function PatientDetail({ patientIdProp }: { patientIdProp?: string }) {
@@ -320,6 +269,10 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
     { id: patientId },
     { enabled: Boolean(patientId) },
   );
+  const unbilledQuery = trpc.opd.listUnbilledItems.useQuery(
+    { patientId },
+    { enabled: Boolean(patientId) },
+  );
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
 
   const [dialog, setDialog] = useState<DialogState>(null);
@@ -336,28 +289,92 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
     },
   });
 
+  const removeOpdItem = trpc.opd.removeItem.useMutation({
+    onSuccess: async () => {
+      await Promise.all([
+        utils.opd.listUnbilledItems.invalidate({ patientId }),
+        utils.patients.get.invalidate({ id: patientId }),
+        utils.dashboard.clinic.invalidate(),
+        utils.patients.list.invalidate(),
+        utils.reports.packages.invalidate(),
+      ]);
+    },
+    onError: (err) => {
+      window.alert(`Could not remove item: ${err.message}`);
+    },
+  });
+
+  const ipdAdditionalServices = useMemo(() => {
+    const items = (unbilledQuery.data ?? []) as Array<Record<string, any>>;
+    return items.filter(
+      (item) =>
+        item.itemType === "service" ||
+        (!item.itemType &&
+          !/\b(bed|room\s*charge|ward\s*charge|ipd\s*room)\b/i.test(String(item.itemName ?? ""))),
+    );
+  }, [unbilledQuery.data]);
+
+  const ipdAdditionalServicesTotal = useMemo(
+    () =>
+      round2(
+        ipdAdditionalServices.reduce((sum, item) => sum + (Number(item.lineTotal) || 0), 0),
+      ),
+    [ipdAdditionalServices],
+  );
+
   const rawData = patientQuery.data as Record<string, any> | undefined;
   const patientEntity = (rawData?.patient ?? rawData) as Record<string, any> | undefined;
   const visitsForPkg = (rawData?.opdVisits ??
     rawData?.visits ??
     patientEntity?.opdVisits ??
     []) as Array<Record<string, any>>;
-  const rawPackagesForStatus = (rawData?.packages ??
-    rawData?.opdPackages ??
-    rawData?.packageUsages ??
-    patientEntity?.packages ??
+  const packagesList = (rawData?.opdPackages ??
+    rawData?.packages ??
     patientEntity?.opdPackages ??
     []) as Array<Record<string, any>>;
+  const unbilledList = (unbilledQuery.data ?? []) as Array<Record<string, any>>;
 
-  const packageStatus = useMemo(
+  const pkgStatus = useMemo(
     () =>
       getPatientPackageStatus(
-        rawPackagesForStatus,
+        packagesList,
         visitsForPkg,
         patientEntity?.registeredAt,
       ),
-    [rawPackagesForStatus, visitsForPkg, patientEntity?.registeredAt],
+    [packagesList, visitsForPkg, patientEntity?.registeredAt],
   );
+
+  const hasMultiDayOpdPackage = useMemo(() => {
+    const fromPackages = packagesList.some((pkg) => {
+      const daysCount = Number(
+        pkg.days ?? pkg.totalDays ?? pkg.sessionsIncluded ?? pkg.sessions ?? 0,
+      );
+      return daysCount >= 7 || isMultiDayPackageText(String(pkg.name ?? pkg.packageName ?? ""));
+    });
+    const fromVisits = visitsForPkg.some((v) =>
+      isMultiDayPackageText(
+        `${String(v.packageName ?? "")} ${String(v.treatmentNotes ?? "")} ${String(v.notes ?? "")}`,
+      ),
+    );
+    const fromUnbilled = unbilledList.some(
+      (item) =>
+        item.itemType === "package" || isMultiDayPackageText(String(item.itemName ?? "")),
+    );
+    return fromPackages || fromVisits || fromUnbilled || Number(pkgStatus.totalDays ?? 0) >= 7;
+  }, [packagesList, visitsForPkg, unbilledList, pkgStatus.totalDays]);
+
+  const isPackageCompleted = useMemo(() => {
+    if (!hasMultiDayOpdPackage) return true;
+    const totalDays = Number(pkgStatus.totalDays ?? 0);
+    const completedDays = Number(pkgStatus.completedDays ?? 0);
+    const remainingDays = Number(pkgStatus.remainingDays ?? 0);
+    if (totalDays > 0) {
+      return remainingDays <= 0 && completedDays >= totalDays;
+    }
+    return !pkgStatus.hasIncompletePackage;
+  }, [hasMultiDayOpdPackage, pkgStatus]);
+
+  const isIncompleteMultiDayPackage = hasMultiDayOpdPackage && !isPackageCompleted;
 
   if (!patientId) {
     return (
@@ -428,7 +445,6 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
   }
 
   const currency = settings.data?.currency ?? "NPR";
-  const todayStr = todayISO();
   const resolvedId = String(patient.id ?? patientId);
   const fullName = String(patient.fullName ?? patient.name ?? "Unnamed patient");
   const code = String(patient.code ?? "");
@@ -445,24 +461,15 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
     patient.admission ??
     activeFromList) as Record<string, any> | null;
 
+  const hasAdmission = Boolean(admission && (stage === "ipd" || !admission.dischargedAt));
+  // Staff can issue bill once 7-day / multi-day package is completed;
+  // if patient stops early before completing all days, only owner can issue bill.
+  const canShowCompleteOpdBill =
+    canAct && stage === "opd" && !hasAdmission && (!isIncompleteMultiDayPackage || isOwner);
+
   const bills = (raw?.bills ?? patient.bills ?? []) as Array<Record<string, any>>;
   const receipts = (raw?.receipts ?? patient.receipts ?? []) as Array<Record<string, any>>;
   const opdVisits = visitsForPkg;
-
-  const rawPackages = rawPackagesForStatus;
-
-  const packages =
-    rawPackages.length > 0
-      ? rawPackages
-      : opdVisits
-          .filter((v) => v.packageName || v.packageId)
-          .map((v, idx) => ({
-            id: v.id ?? idx,
-            packageName: v.packageName ?? v.itemName ?? "OPD Package",
-            sessionsCompleted: v.sessionsCompleted ?? v.completedDays ?? v.daysCompleted ?? 1,
-            sessionsIncluded: v.sessionsIncluded ?? v.totalDays ?? v.days ?? 1,
-            startedAt: v.startedAt ?? v.visitDate ?? v.visitedAt ?? v.date ?? v.createdAt,
-          }));
 
   const rawHistory = (raw?.history ??
     raw?.events ??
@@ -491,14 +498,30 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
             const visitDate =
               v.visitDate ?? v.visitedAt ?? v.date ?? v.performedAt ?? v.createdAt ?? patient.registeredAt;
             const visitCharge = Number(v.fee ?? v.amount ?? v.charge ?? v.total ?? 0);
+            const rawSvcNames = Array.isArray(v.serviceNames)
+              ? v.serviceNames.map((s: unknown) => String(s).trim()).filter(Boolean)
+              : [];
+            const filteredSvcNames = v.packageName
+              ? rawSvcNames.filter(
+                  (name: string) => name.toLowerCase() !== String(v.packageName).trim().toLowerCase(),
+                )
+              : rawSvcNames;
+            const servicesSummary =
+              filteredSvcNames.length > 0 ? `Services: ${filteredSvcNames.join(", ")}` : null;
+
             const subParts = [
               v.packageName ? `Package: ${v.packageName}` : null,
+              servicesSummary,
               visitCharge > 0 ? money(visitCharge, currency) : null,
-              v.notes ?? v.remarks ?? v.treatment ?? null,
+              v.treatmentNotes ?? v.notes ?? v.remarks ?? v.treatment ?? null,
             ].filter(Boolean);
             return {
               id: `opd-${v.id ?? idx}`,
-              title: v.packageName ? `OPD visit · ${v.packageName}` : "OPD visit logged",
+              title: v.packageName
+                ? `OPD visit · ${v.packageName}`
+                : filteredSvcNames.length > 0
+                  ? `OPD visit · ${filteredSvcNames.join(", ")}`
+                  : "OPD visit logged",
               subtitle: subParts.join(" · ") || undefined,
               occurredAt: visitDate,
             };
@@ -542,8 +565,9 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
       .join("")
       .toUpperCase() || "PT";
 
-  const hasAdmission = Boolean(admission && (stage === "ipd" || !admission.dischargedAt));
-  const admissionDays = admission ? Number(admission.days ?? computeLiveDays(admission.admittedAt)) : 0;
+  const admissionDays = admission
+    ? Number(admission.days ?? computeLiveDays(admission.admittedAt))
+    : 0;
   const admissionVisitorFood = Boolean(
     admission?.foodIncluded &&
       (admission?.visitorFood === true ||
@@ -556,6 +580,7 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
 
   function refreshPatient() {
     patientQuery.refetch();
+    unbilledQuery.refetch();
     utils.dashboard.clinic.invalidate();
     utils.patients.list.invalidate();
     utils.reports.packages.invalidate();
@@ -579,10 +604,10 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
               className="h-6 gap-1 px-2 text-[0.68rem]"
               onClick={() => setDialog({ kind: "opd" })}
             >
-              <Stethoscope className="size-3" /> OPD
+              <Plus className="size-3" /> {stage === "registered" ? "OPD" : "Add services"}
             </Button>
           )}
-          {canAct && stage !== "ipd" && stage !== "discharged" && (
+          {canAct && !hasAdmission && stage !== "discharged" && (
             <Button
               type="button"
               variant="outline"
@@ -677,108 +702,32 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
 
       <div className="grid gap-1.5 lg:grid-cols-12">
         <div className="space-y-1.5 lg:col-span-6">
-          <section className="card-soft rounded-xl border bg-card px-3 py-2">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="flex items-center gap-1.5 font-display text-[clamp(0.76rem,0.2vw+0.7rem,0.86rem)] font-bold">
-                <Package className="size-3.5 text-muted-foreground" /> OPD package progress
-              </h2>
-              {canAct && stage === "opd" && (
+          {canShowCompleteOpdBill && (
+            <section className="card-soft rounded-xl border bg-card px-3 py-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-[clamp(0.76rem,0.2vw+0.7rem,0.86rem)] font-bold">
+                    Complete OPD & issue bill
+                  </h2>
+                  <p className="text-[0.64rem] text-muted-foreground">
+                    {isIncompleteMultiDayPackage
+                      ? `Early discontinuation (${pkgStatus.completedDays}/${pkgStatus.totalDays} days completed) — owner billing`
+                      : "Issue OPD bill with session/package fee and extra services"}
+                  </p>
+                </div>
                 <Button
                   type="button"
-                  variant="outline"
                   size="sm"
-                  title={
-                    packageStatus.hasIncompletePackage
-                      ? `${packageStatus.remainingDays} day(s) remaining in active package`
-                      : "Complete OPD and issue bill"
-                  }
-                  className="h-6 gap-1 px-1.5 text-[0.62rem]"
-                  onClick={() => setDialog({ kind: "completeOpd" })}
+                  className="h-7 gap-1.5 rounded-lg bg-teal-700 px-3 text-[0.68rem] font-semibold text-white hover:bg-teal-800"
+                  onClick={() => setDialog({ kind: "complete_opd" })}
                 >
-                  <CheckCircle2 className="size-3" /> Complete OPD
+                  <ReceiptText className="size-3" /> Complete OPD & issue bill
                 </Button>
-              )}
-            </div>
-
-            {packages.length === 0 ? (
-              <p className="mt-1 text-[0.66rem] text-muted-foreground">No OPD package assigned.</p>
-            ) : (
-              <div className="mt-1.5 space-y-1">
-                {packages.map((pkg, idx) => {
-                  const pkgName = String(pkg.packageName ?? pkg.name ?? "OPD Package");
-                  const matchingVisits = opdVisits.filter(
-                    (v) =>
-                      (pkg.id && v.patientPackageId === pkg.id) ||
-                      (pkg.packageId && v.packageId === pkg.packageId) ||
-                      v.packageName === pkgName,
-                  ).length;
-
-                  const total = Number(
-                    pkg.sessionsIncluded ??
-                      pkg.totalSessions ??
-                      pkg.totalDays ??
-                      pkg.daysIncluded ??
-                      pkg.days ??
-                      parseDaysFromName(pkgName),
-                  );
-                  const completedRaw =
-                    pkg.sessionsCompleted ??
-                    pkg.completedSessions ??
-                    pkg.completedDays ??
-                    pkg.daysCompleted ??
-                    pkg.usedSessions ??
-                    pkg.usedDays;
-                  const baseCompleted =
-                    completedRaw != null
-                      ? Number(completedRaw)
-                      : matchingVisits > 0
-                        ? matchingVisits
-                        : opdVisits.length > 0
-                          ? opdVisits.length
-                          : 0;
-                  const startDate =
-                    pkg.startedAt ??
-                    pkg.startDate ??
-                    pkg.lastVisitAt ??
-                    pkg.createdAt ??
-                    opdVisits[0]?.visitDate ??
-                    patient.registeredAt;
-
-                  const { completed, remaining } = computeInclusivePackageDays({
-                    totalDays: total,
-                    baseCompleted,
-                    startDate,
-                    todayStr,
-                  });
-
-                  return (
-                    <div
-                      key={pkg.id ?? idx}
-                      className="rounded-lg border bg-secondary/25 px-2.5 py-1.5"
-                    >
-                      <p className="text-[0.72rem] font-bold">{pkgName}</p>
-                      <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[0.64rem]">
-                        <span className="text-muted-foreground">
-                          <strong>Visit {completed || 1}</strong>
-                          {startDate ? ` · ${formatDate(startDate)}` : ""}
-                        </span>
-                        <div className="flex items-center gap-1.5 font-semibold">
-                          <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-emerald-800">
-                            {completed} day{completed === 1 ? "" : "s"} completed
-                          </span>
-                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-amber-800">
-                            {remaining} day{remaining === 1 ? "" : "s"} remaining
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
               </div>
-            )}
-          </section>
+            </section>
+          )}
 
-          {canAct && stage === "ipd" && (
+          {canAct && hasAdmission && (
             <section className="card-soft rounded-xl border bg-card px-3 py-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -786,7 +735,7 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
                     Next step
                   </h2>
                   <p className="text-[0.64rem] text-muted-foreground">
-                    Admitted in-patients, days counted live
+                    Admitted in IPD until Discharge is clicked; days counted live
                   </p>
                 </div>
                 <Button
@@ -869,6 +818,51 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
                       {cleanedAdmittingNotes || "—"}
                     </span>
                   </p>
+                </div>
+
+                <div className="rounded-lg border border-border/70 bg-secondary/25 px-2.5 py-1.5 text-[0.65rem]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-foreground">
+                      IPD daily services ({ipdAdditionalServices.length})
+                    </span>
+                    <span className="font-bold tabular-nums">
+                      {money(ipdAdditionalServicesTotal, currency)}
+                    </span>
+                  </div>
+
+                  {ipdAdditionalServices.length === 0 ? (
+                    <p className="mt-0.5 text-[0.6rem] text-muted-foreground">
+                      No additional services added during admission yet.
+                    </p>
+                  ) : (
+                    <ul className="mt-1 space-y-0.5 border-t border-border/60 pt-1">
+                      {ipdAdditionalServices.map((item, idx) => (
+                        <li
+                          key={String(item.id ?? idx)}
+                          className="flex items-center justify-between gap-2 text-[0.62rem]"
+                        >
+                          <span className="truncate font-medium text-foreground">
+                            {item.itemName} ×{Number(item.quantity ?? 1)}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <span className="font-semibold tabular-nums">
+                              {money(Number(item.lineTotal ?? 0), currency)}
+                            </span>
+                            {isOwner && !item.billId && item.id && (
+                              <button
+                                type="button"
+                                disabled={removeOpdItem.isPending}
+                                onClick={() => removeOpdItem.mutate({ id: String(item.id) })}
+                                className="text-[0.58rem] font-semibold text-rose-600 hover:underline disabled:opacity-50"
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1027,10 +1021,12 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
           patientId={resolvedId}
           patientName={fullName}
           currency={currency}
+          isAdmitted={hasAdmission}
+          selectPackageFirst={stage === "registered"}
           onDone={refreshPatient}
         />
       )}
-      {canAct && dialog?.kind === "completeOpd" && (
+      {canShowCompleteOpdBill && dialog?.kind === "complete_opd" && (
         <CompleteOpdDialog
           open
           onClose={() => setDialog(null)}
@@ -1038,6 +1034,7 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
           patientName={fullName}
           currency={currency}
           currentOpdFee={opdFeeTotal}
+          isOwner={isOwner}
           onDone={(billId) => {
             refreshPatient();
             navigate(`/patients/${resolvedId}/bill/${billId}`);
@@ -1070,7 +1067,7 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
           foodRatePerDay={admission?.foodRatePerDay ?? 0}
           visitorFood={admissionVisitorFood}
           admittingNotes={admission?.admittingNotes ?? null}
-          opdTotal={opdFeeTotal}
+          opdTotal={round2(opdFeeTotal + ipdAdditionalServicesTotal)}
           onDone={(billId) => {
             refreshPatient();
             navigate(`/patients/${resolvedId}/bill/${billId}`);

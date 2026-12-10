@@ -22,6 +22,12 @@ import { canEditPostedEntries, canPerformActivity } from "@shared/constants";
 
 type DrillDownMetric = "sales" | "purchase" | "stock" | "cashBank" | "expenses" | null;
 
+type DrillDownRow = {
+  label: string;
+  sub: string;
+  amount: string;
+};
+
 export default function Billing() {
   const { user } = useAuth();
   const canAct = canPerformActivity(user?.role);
@@ -51,6 +57,7 @@ export default function Billing() {
     const directSalesList = salesQuery.data ?? [];
     const directSales = directSalesList.reduce((sum, s) => {
       const raw = s as typeof s & {
+        total?: number | string | null;
         totalAmount?: number | string | null;
         grandTotal?: number | string | null;
         netAmount?: number | string | null;
@@ -58,19 +65,33 @@ export default function Billing() {
       };
       return (
         sum +
-        Number(raw.totalAmount ?? raw.grandTotal ?? raw.netAmount ?? raw.subtotal ?? s.dueAmount ?? 0)
+        Number(
+          raw.total ??
+            raw.totalAmount ??
+            raw.grandTotal ??
+            raw.netAmount ??
+            raw.subtotal ??
+            s.dueAmount ??
+            0,
+        )
       );
     }, 0);
 
     const purchaseList = purchasesQuery.data ?? [];
     const purchaseTotal = purchaseList.reduce((sum, p) => {
       const raw = p as typeof p & {
+        total?: number | string | null;
         totalAmount?: number | string | null;
         grandTotal?: number | string | null;
         netAmount?: number | string | null;
         subtotal?: number | string | null;
       };
-      return sum + Number(raw.totalAmount ?? raw.grandTotal ?? raw.netAmount ?? raw.subtotal ?? 0);
+      return (
+        sum +
+        Number(
+          raw.total ?? raw.totalAmount ?? raw.grandTotal ?? raw.netAmount ?? raw.subtotal ?? 0,
+        )
+      );
     }, 0);
 
     const balances = accountingQuery.data?.balances ?? [];
@@ -118,7 +139,13 @@ export default function Billing() {
     });
   }, [bills.data, search, filter]);
 
-  const drillDownDetails = useMemo(() => {
+  const drillDownDetails = useMemo<{
+    title: string;
+    total: string;
+    href: string;
+    linkLabel: string;
+    items: DrillDownRow[];
+  } | null>(() => {
     if (!activeMetric) return null;
     if (activeMetric === "sales") {
       return {
@@ -146,23 +173,29 @@ export default function Billing() {
         total: money(leftMetrics.purchaseTotal, currency),
         href: "/sales-purchase",
         linkLabel: "Open Purchases",
-        items: (purchasesQuery.data ?? []).slice(0, 8).map((p, idx) => {
+        items: (purchasesQuery.data ?? []).slice(0, 10).map((p, idx) => {
           const raw = p as typeof p & {
             invoiceNo?: string;
             billNo?: string;
             supplierName?: string;
             vendorName?: string;
+            purchasedAt?: string;
+            total?: number | string | null;
             totalAmount?: number | string | null;
             grandTotal?: number | string | null;
             netAmount?: number | string | null;
             subtotal?: number | string | null;
           };
           const amount = Number(
-            raw.totalAmount ?? raw.grandTotal ?? raw.netAmount ?? raw.subtotal ?? 0,
+            raw.total ?? raw.totalAmount ?? raw.grandTotal ?? raw.netAmount ?? raw.subtotal ?? 0,
           );
+          const metaParts = [
+            raw.invoiceNo || raw.billNo || "Recorded purchase",
+            raw.purchasedAt ? formatDate(raw.purchasedAt) : null,
+          ].filter(Boolean);
           return {
             label: raw.supplierName || raw.vendorName || `Purchase #${idx + 1}`,
-            sub: raw.invoiceNo || raw.billNo || "Recorded purchase",
+            sub: metaParts.join(" · "),
             amount: money(amount, currency),
           };
         }),

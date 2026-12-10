@@ -51,6 +51,13 @@ type EditableUser = {
   role: string;
 };
 
+type EditableOpdService = {
+  id: string;
+  name: string;
+  description: string | null;
+  rate: string | number;
+};
+
 type ClinicBackupPayload = {
   app: "Physio Clinic Manager";
   schemaVersion: 1;
@@ -372,6 +379,7 @@ export default function Settings() {
   const utils = trpc.useUtils();
 
   const isOwner = canManageUsersAndSettings(user?.role);
+  const isStrictOwner = user?.role === "owner";
   const canEditSettings = user?.role === "owner" || user?.role === "admin";
   const isStaff = user?.role === "staff";
 
@@ -434,13 +442,20 @@ export default function Settings() {
   const [pkgErr, setPkgErr] = useState<string | null>(null);
   const [pkgMsg, setPkgMsg] = useState<string | null>(null);
 
-  // Add Extra OPD Service modal & form state (e.g., Ortho, Sports)
+  // Add / Edit / Delete Extra OPD Service state (e.g., Ortho, Sports)
   const [addSvcOpen, setAddSvcOpen] = useState(false);
   const [svcName, setSvcName] = useState("");
   const [svcRate, setSvcRate] = useState("");
   const [svcDesc, setSvcDesc] = useState("");
   const [svcErr, setSvcErr] = useState<string | null>(null);
   const [svcMsg, setSvcMsg] = useState<string | null>(null);
+
+  const [editingService, setEditingService] = useState<EditableOpdService | null>(null);
+  const [editSvcName, setEditSvcName] = useState("");
+  const [editSvcRate, setEditSvcRate] = useState("");
+  const [editSvcDesc, setEditSvcDesc] = useState("");
+  const [editSvcErr, setEditSvcErr] = useState<string | null>(null);
+  const [confirmDeleteServiceId, setConfirmDeleteServiceId] = useState<string | null>(null);
 
   async function handleFiscalYearChanged() {
     await Promise.all([
@@ -473,6 +488,35 @@ export default function Settings() {
     },
     onError: (e) => {
       setSvcMsg(null);
+      setSvcErr(e.message);
+    },
+  });
+
+  const updateService = trpc.opd.updateService.useMutation({
+    onSuccess: async (updated) => {
+      setEditSvcErr(null);
+      setSvcErr(null);
+      setEditingService(null);
+      setSvcMsg(
+        `Updated extra service "${updated.name}" (${activeCurrency} ${Number(updated.rate)}).`,
+      );
+      await utils.opd.listServices.invalidate();
+    },
+    onError: (e) => {
+      setEditSvcErr(e.message);
+    },
+  });
+
+  const deleteService = trpc.opd.deleteService.useMutation({
+    onSuccess: async () => {
+      setSvcErr(null);
+      setConfirmDeleteServiceId(null);
+      setSvcMsg("Deleted extra OPD service.");
+      await utils.opd.listServices.invalidate();
+    },
+    onError: (e) => {
+      setSvcMsg(null);
+      setConfirmDeleteServiceId(null);
       setSvcErr(e.message);
     },
   });
@@ -571,6 +615,37 @@ export default function Settings() {
       setPwErr(e.message);
     },
   });
+
+  function openEditServiceModal(svc: EditableOpdService) {
+    if (!isStrictOwner) return;
+    setEditSvcErr(null);
+    setConfirmDeleteServiceId(null);
+    setEditingService(svc);
+    setEditSvcName(svc.name);
+    setEditSvcRate(String(Number(svc.rate) || 0));
+    setEditSvcDesc(svc.description ?? "");
+  }
+
+  function onSaveEditedService(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingService || !isStrictOwner) return;
+    setEditSvcErr(null);
+
+    const parsedRate = Number(editSvcRate);
+    if (!editSvcName.trim() || editSvcName.trim().length < 2) {
+      return setEditSvcErr("Service name must be at least 2 characters.");
+    }
+    if (Number.isNaN(parsedRate) || parsedRate < 0) {
+      return setEditSvcErr("Enter a valid service charge.");
+    }
+
+    updateService.mutate({
+      id: editingService.id,
+      name: editSvcName.trim(),
+      rate: parsedRate,
+      description: editSvcDesc.trim() || null,
+    });
+  }
 
   function openEditUserModal(target: EditableUser) {
     setEditUserErr(null);
@@ -735,6 +810,7 @@ export default function Settings() {
   const ownerCount = (usersQuery.data ?? []).filter((u) => u.role === "owner").length;
   const isBusyWithUsers =
     updateUserRole.isPending || updateUser.isPending || deleteUser.isPending;
+  const isBusyWithServices = updateService.isPending || deleteService.isPending;
 
   return (
     <div className="mx-auto max-w-2xl space-y-4">
@@ -1008,6 +1084,12 @@ export default function Settings() {
             </p>
           )}
 
+          {svcErr && (
+            <p className="rounded-xl bg-destructive/10 px-3.5 py-2.5 text-sm font-medium text-destructive">
+              {svcErr}
+            </p>
+          )}
+
           {servicesQuery.isLoading ? (
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <Loader2 className="size-3.5 animate-spin" /> Loading extra OPD services...
@@ -1018,22 +1100,89 @@ export default function Settings() {
             </p>
           ) : (servicesQuery.data?.length ?? 0) > 0 ? (
             <div className="divide-y rounded-xl border">
-              {servicesQuery.data?.map((svc) => (
-                <div
-                  key={svc.id}
-                  className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
-                >
-                  <div className="min-w-0">
-                    <p className="truncate font-medium">{svc.name}</p>
-                    {svc.description && (
-                      <p className="truncate text-xs text-muted-foreground">{svc.description}</p>
-                    )}
+              {servicesQuery.data?.map((svc) => {
+                const isConfirmingDelete = confirmDeleteServiceId === svc.id;
+
+                return (
+                  <div
+                    key={svc.id}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-medium">{svc.name}</p>
+                      {svc.description && (
+                        <p className="truncate text-xs text-muted-foreground">{svc.description}</p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold">
+                        {activeCurrency} {Number(svc.rate)}
+                      </span>
+
+                      {isStrictOwner && (
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-8 rounded-lg px-2.5 text-xs"
+                            disabled={isBusyWithServices}
+                            onClick={() => openEditServiceModal(svc)}
+                          >
+                            <Pencil className="size-3.5" /> Edit
+                          </Button>
+
+                          {isConfirmingDelete ? (
+                            <div className="flex items-center gap-1">
+                              <Button
+                                type="button"
+                                variant="destructive"
+                                size="sm"
+                                className="h-8 rounded-lg px-2.5 text-xs"
+                                disabled={deleteService.isPending}
+                                onClick={() => deleteService.mutate({ id: svc.id })}
+                              >
+                                {deleteService.isPending ? (
+                                  <Loader2 className="size-3.5 animate-spin" />
+                                ) : (
+                                  "Confirm"
+                                )}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-8 rounded-lg px-2 text-xs"
+                                disabled={deleteService.isPending}
+                                onClick={() => setConfirmDeleteServiceId(null)}
+                              >
+                                Cancel
+                              </Button>
+                            </div>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              aria-label={`Delete ${svc.name}`}
+                              title="Delete service"
+                              className="h-8 rounded-lg px-2 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                              disabled={isBusyWithServices}
+                              onClick={() => {
+                                setSvcErr(null);
+                                setConfirmDeleteServiceId(svc.id);
+                              }}
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                  <span className="font-semibold">
-                    {activeCurrency} {Number(svc.rate)}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : null}
         </div>
@@ -1330,6 +1479,91 @@ export default function Settings() {
           </div>
         </Panel>
       </form>
+
+      {editingService && isStrictOwner && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-2xl border bg-background p-5 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold">Edit extra OPD service</h3>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Update the service name, charge, or description.
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="size-8 rounded-lg p-0"
+                onClick={() => setEditingService(null)}
+                aria-label="Close modal"
+              >
+                <X className="size-4" />
+              </Button>
+            </div>
+
+            <form onSubmit={onSaveEditedService} className="mt-4 space-y-3.5">
+              <Field label="Service name" htmlFor="esvc-name">
+                <Input
+                  id="esvc-name"
+                  value={editSvcName}
+                  onChange={(e) => setEditSvcName(e.target.value)}
+                  placeholder="e.g. Ortho or Sports"
+                  required
+                />
+              </Field>
+
+              <Field label="Service charge" htmlFor="esvc-rate" hint={activeCurrency}>
+                <Input
+                  id="esvc-rate"
+                  type="number"
+                  inputMode="decimal"
+                  min={0}
+                  step="0.01"
+                  value={editSvcRate}
+                  onChange={(e) => setEditSvcRate(e.target.value)}
+                  placeholder="500"
+                  required
+                />
+              </Field>
+
+              <Field label="Description" htmlFor="esvc-desc" hint="Optional">
+                <Input
+                  id="esvc-desc"
+                  value={editSvcDesc}
+                  onChange={(e) => setEditSvcDesc(e.target.value)}
+                  placeholder="e.g. Charged separately with OPD session"
+                />
+              </Field>
+
+              {editSvcErr && (
+                <p className="rounded-xl bg-destructive/10 px-3.5 py-2.5 text-sm font-medium text-destructive">
+                  {editSvcErr}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="rounded-xl"
+                  onClick={() => setEditingService(null)}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" className="rounded-xl" disabled={updateService.isPending}>
+                  {updateService.isPending ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <Save className="size-4" />
+                  )}
+                  {updateService.isPending ? "Saving..." : "Save changes"}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {addSvcOpen && canEditSettings && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">

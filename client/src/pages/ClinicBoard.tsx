@@ -26,6 +26,7 @@ import { AdmitDialog, DischargeDialog, OpdDialog } from "@/components/clinic/act
 import {
   STAGE_META,
   STAGES,
+  computeInclusivePackageDays as computeSharedInclusivePackageDays,
   formatNepaliDate,
   money,
   todayISO,
@@ -140,64 +141,29 @@ function getStageMeta(stage: string | null | undefined) {
   return STAGE_META.registered;
 }
 
-function toDayUtcMs(isoOrDate: string): number | null {
-  const trimmed = isoOrDate.trim();
-  const ymdMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
-  if (ymdMatch) {
-    const year = Number(ymdMatch[1]);
-    const month = Number(ymdMatch[2]);
-    const day = Number(ymdMatch[3]);
-    return Date.UTC(year, month - 1, day);
-  }
-  const parsed = new Date(trimmed);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
-}
-
 function computeInclusivePackageDays(
   row: Pick<PackageReportRow, "totalDays" | "daysCompleted" | "status" | "lastVisitAt">,
   todayStr: string,
 ) {
   const totalDays = Math.max(1, Number(row.totalDays ?? 0));
+  const baseCompleted = Math.min(totalDays, Math.max(0, Number(row.daysCompleted ?? 0)));
 
   if (!row.lastVisitAt) {
-    const completed = Math.min(totalDays, Math.max(0, Number(row.daysCompleted ?? 0)));
-    const remaining = Math.max(0, totalDays - completed);
-    return {
-      daysCompleted: completed,
-      daysRemaining: remaining,
-      status: remaining === 0 ? "completed" : remaining <= 2 ? "expiring" : "active",
-    };
+    const { daysCompleted, daysRemaining, status } = computeSharedInclusivePackageDays({
+      totalDays,
+      baseCompleted,
+      startDate: null,
+      todayStr,
+    });
+    return { daysCompleted, daysRemaining, status };
   }
 
-  const startMs = toDayUtcMs(row.lastVisitAt);
-  const endMs = toDayUtcMs(todayStr);
-
-  if (startMs === null || endMs === null) {
-    const completed = Math.min(totalDays, Math.max(1, Number(row.daysCompleted ?? 1)));
-    const remaining = Math.max(0, totalDays - completed);
-    return {
-      daysCompleted: completed,
-      daysRemaining: remaining,
-      status: remaining === 0 ? "completed" : remaining <= 2 ? "expiring" : "active",
-    };
-  }
-
-  const diffDays = Math.max(0, Math.floor((endMs - startMs) / 86_400_000));
-  const rawInclusive = diffDays + 1;
-  const daysCompleted = Math.min(totalDays, Math.max(Number(row.daysCompleted ?? 0), rawInclusive));
-  const daysRemaining = Math.max(0, totalDays - daysCompleted);
-
-  const status =
-    daysRemaining === 0
-      ? "completed"
-      : daysRemaining <= 2
-        ? "expiring"
-        : row.status === "completed"
-          ? "active"
-          : row.status;
-
-  return { daysCompleted, daysRemaining, status };
+  return computeSharedInclusivePackageDays({
+    totalDays,
+    baseCompleted,
+    startDate: row.lastVisitAt,
+    todayStr,
+  });
 }
 
 export function computeInclusivePackageDaysForPatient(
@@ -220,15 +186,18 @@ export function computeInclusivePackageDaysForPatient(
   );
 }
 
-function isSameLocalDayAsToday(isoOrDate: string | null | undefined, todayStr: string): boolean {
+function isSameLocalDayAsToday(isoOrDate: unknown, todayStr: string): boolean {
   if (!isoOrDate) return false;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(isoOrDate)) {
-    return isoOrDate === todayStr;
+  if (typeof isoOrDate === "string") {
+    const dateOnly = isoOrDate.trim().match(/^(\d{4}-\d{2}-\d{2})$/);
+    if (dateOnly) return dateOnly[1] === todayStr;
   }
-  const d = new Date(isoOrDate);
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(String(isoOrDate));
   if (Number.isNaN(d.getTime())) return false;
-  const local = new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
-  return local === todayStr;
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}` === todayStr;
 }
 
 function CompactAppShell({ children }: { children: React.ReactNode }) {
@@ -1225,6 +1194,16 @@ export default function ClinicBoard() {
                                 onClick={() => setDialog({ kind: "opd", patient: p })}
                               >
                                 OPD
+                              </Button>
+                            )}
+                            {p.stage === "opd" && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 rounded-lg px-2 text-xs"
+                                onClick={() => setDialog({ kind: "admit", patient: p })}
+                              >
+                                Admit
                               </Button>
                             )}
                             {p.stage === "ipd" && (

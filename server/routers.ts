@@ -515,6 +515,8 @@ const opdRouter = router({
         sessionsPlanned: z.number().int().min(0).max(200).nullable().optional(),
         packageId: z.uuid().nullable().optional(),
         serviceIds: z.array(z.uuid()).optional(),
+        serviceTimes: z.record(z.string(), z.number().int().min(1).max(200)).optional(),
+        keepInIpd: z.boolean().optional(),
         issueBillImmediately: z.boolean().default(false),
         otherCharges: money.optional(),
         discount: money.optional(),
@@ -522,9 +524,19 @@ const opdRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
+      // Prevent automatic OPD session fee generation when services are logged without a package.
+      const normalizedInput = {
+        ...input,
+        fee: !input.packageId && (input.serviceIds?.length ?? 0) > 0 ? 0 : input.fee,
+      };
+
       let visit: Awaited<ReturnType<typeof q.sendToOpd>>;
       try {
-        visit = await q.sendToOpd(ctx.clinicOwnerId, input.patientId, input);
+        visit = await q.sendToOpd(
+          ctx.clinicOwnerId,
+          normalizedInput.patientId,
+          normalizedInput as Parameters<typeof q.sendToOpd>[2],
+        );
       } catch (e) {
         if (e instanceof TRPCError) throw e;
         throw new TRPCError({
@@ -535,19 +547,19 @@ const opdRouter = router({
       if (!visit) throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
 
       let bill = null;
-      if (input.issueBillImmediately) {
+      if (normalizedInput.issueBillImmediately) {
         const visitId =
           typeof visit === "object" && visit !== null && "id" in visit && typeof visit.id === "string"
             ? visit.id
             : null;
         try {
           bill = await q.createOpdBill(ctx.clinicOwnerId, {
-            patientId: input.patientId,
+            patientId: normalizedInput.patientId,
             opdVisitId: visitId,
-            opdFee: input.fee,
-            otherCharges: input.otherCharges,
-            discount: input.discount,
-            notes: input.billNotes ?? input.treatmentNotes ?? null,
+            opdFee: normalizedInput.fee,
+            otherCharges: normalizedInput.otherCharges,
+            discount: normalizedInput.discount,
+            notes: normalizedInput.billNotes ?? normalizedInput.treatmentNotes ?? null,
           });
         } catch (e) {
           if (e instanceof TRPCError) throw e;
@@ -572,6 +584,46 @@ const opdRouter = router({
       }),
     )
     .mutation(({ ctx, input }) => q.createOpdService(ctx.clinicOwnerId, input)),
+
+  updateService: ownerProcedure
+    .input(
+      z.object({
+        id: z.uuid(),
+        name: z.string().trim().min(2, "Enter a service name").max(120).optional(),
+        description: z.string().trim().max(500).nullable().optional(),
+        rate: money.optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const { id, ...rest } = input;
+        const row = await q.updateOpdService(ctx.clinicOwnerId, id, rest);
+        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Service not found." });
+        return row;
+      } catch (e) {
+        if (e instanceof TRPCError) throw e;
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: e instanceof Error ? e.message : "Could not update service.",
+        });
+      }
+    }),
+
+  deleteService: ownerProcedure
+    .input(z.object({ id: z.uuid() }))
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const deleted = await q.deleteOpdService(ctx.clinicOwnerId, input.id);
+        if (!deleted) throw new TRPCError({ code: "NOT_FOUND", message: "Service not found." });
+        return { ok: true, id: input.id };
+      } catch (e) {
+        if (e instanceof TRPCError) throw e;
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: e instanceof Error ? e.message : "Could not delete service.",
+        });
+      }
+    }),
 
   listPackages: protectedProcedure.query(({ ctx }) => q.listOpdPackages(ctx.clinicOwnerId)),
 
@@ -616,7 +668,26 @@ const opdRouter = router({
     .input(z.object({ patientId: z.uuid() }))
     .query(({ ctx, input }) => q.listUnbilledOpdItems(ctx.clinicOwnerId, input.patientId)),
 
-  removeItem: activeMemberProcedure
+  deleteItem: ownerProcedure
+    .input(
+      z.object({
+        id: z.uuid().optional(),
+        itemId: z.uuid().optional(),
+        patientId: z.uuid().optional(),
+        itemName: z.string().optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const targetId = input.id ?? input.itemId;
+      if (!targetId) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Item id is required." });
+      }
+      const ok = await q.removeOpdPatientItem(ctx.clinicOwnerId, targetId);
+      if (!ok) throw new TRPCError({ code: "NOT_FOUND", message: "OPD charge item not found." });
+      return { ok: true, id: targetId };
+    }),
+
+  removeItem: ownerProcedure
     .input(z.object({ id: z.uuid() }))
     .mutation(async ({ ctx, input }) => {
       const ok = await q.removeOpdPatientItem(ctx.clinicOwnerId, input.id);
@@ -661,9 +732,62 @@ const billsRouter = router({
   get: protectedProcedure
     .input(z.object({ id: z.uuid() }))
     .query(async ({ ctx, input }) => {
-      const bill = await q.getBill(ctx.clinicOwnerId, input.id);
-      if (!bill) throw new TRPCError({ code: "NOT_FOUND", message: "Bill not found." });
-      return bill;
+      const result = await q.getBill(ctx.clinicOwnerId, input.id);
+      if (!result) throw new TRPCError({ code: "NOT_FOUND", message: "Bill not found." });
+
+      const resultObj =
+        typeof result === "object" && result !== null ? (result as Record<string, unknown>) : {};
+      const billRow =
+        resultObj.bill && typeof resultObj.bill === "object"
+          ? (resultObj.bill as Record<string, unknown>)
+          : {};
+      const patientId =
+        typeof billRow.patientId === "string"
+          ? billRow.patientId
+          : typeof resultObj.patient === "object" &&
+              resultObj.patient !== null &&
+              "id" in resultObj.patient &&
+              typeof (resultObj.patient as { id?: unknown }).id === "string"
+            ? (resultObj.patient as { id: string }).id
+            : null;
+
+      let opdItems = Array.isArray(billRow.opdItems)
+        ? billRow.opdItems
+        : Array.isArray(billRow.items)
+          ? billRow.items
+          : Array.isArray(resultObj.opdItems)
+            ? resultObj.opdItems
+            : [];
+
+      let opdVisits = Array.isArray(resultObj.opdVisits) ? resultObj.opdVisits : [];
+
+      if (patientId) {
+        if (opdItems.length === 0 && typeof q.listUnbilledOpdItems === "function") {
+          opdItems = await q.listUnbilledOpdItems(ctx.clinicOwnerId, patientId);
+        }
+        if (opdVisits.length === 0 || opdItems.length === 0) {
+          const patientDetail = await q.getPatientDetail(ctx.clinicOwnerId, patientId);
+          const detailObj =
+            patientDetail && typeof patientDetail === "object"
+              ? (patientDetail as Record<string, unknown>)
+              : null;
+          if (opdVisits.length === 0 && detailObj && Array.isArray(detailObj.opdVisits)) {
+            opdVisits = detailObj.opdVisits;
+          }
+          if (opdItems.length === 0 && detailObj && Array.isArray(detailObj.opdItems)) {
+            opdItems = detailObj.opdItems;
+          }
+        }
+      }
+
+      return {
+        ...result,
+        bill: {
+          ...billRow,
+          opdItems,
+        },
+        opdVisits,
+      };
     }),
 
   createOpdBill: activeMemberProcedure
@@ -696,6 +820,7 @@ const billsRouter = router({
       z.object({
         patientId: z.uuid(),
         dischargedAt: isoDate.optional(),
+        ratePerDay: money.optional(),
         otherCharges: money.optional(),
         discount: money.optional(),
         opdFee: money.optional(),

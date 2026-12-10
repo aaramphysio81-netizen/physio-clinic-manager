@@ -37,6 +37,11 @@ export function canManageOwnerRole(role?: string | null): boolean {
   return normalizeAppRole(role) === "owner";
 }
 
+export function roundMoney(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
 async function resolveClinicOwnerId(userId: string, role: AppRole): Promise<string> {
   if (role === "owner") return userId;
   const [owner] = await db
@@ -69,7 +74,9 @@ export const middleware = t.middleware;
 export const publicProcedure = t.procedure;
 
 export const protectedProcedure = t.procedure.use(async ({ ctx, next }) => {
-  if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED" });
+  if (!ctx.user) {
+    throw new TRPCError({ code: "UNAUTHORIZED" });
+  }
   const role = normalizeAppRole(ctx.user.role);
   const clinicOwnerId = await resolveClinicOwnerId(ctx.user.id, role);
   return next({
@@ -103,7 +110,9 @@ export const accountingEditorProcedure = protectedProcedure.use(({ ctx, next }) 
 });
 
 export const adminProcedure = protectedProcedure.use(({ ctx, next }) => {
-  if (ctx.role !== "admin") throw new TRPCError({ code: "FORBIDDEN" });
+  if (ctx.role !== "admin") {
+    throw new TRPCError({ code: "FORBIDDEN" });
+  }
   return next({ ctx });
 });
 

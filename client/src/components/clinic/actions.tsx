@@ -1,13 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  AlertCircle,
   BadgeIndianRupee,
   BedDouble,
   CalendarDays,
   Check,
   CheckCircle2,
   Loader2,
-  Package,
   Plus,
   ReceiptText,
   Settings2,
@@ -25,8 +23,11 @@ import { Textarea } from "./form";
 import { Modal } from "./Modal";
 import {
   BS_MONTHS_EN,
+  BS_MONTH_DAYS,
+  BS_YEARS,
   adToBs,
   billingDays,
+  bsToAd,
   calcBill,
   dueOf,
   formatDate,
@@ -37,58 +38,6 @@ import {
 } from "@shared/clinic";
 
 // ── Inline Nepali (BS) Date Picker ───────────────────────────────────────────
-
-const BS_CALENDAR_DAYS: Record<number, readonly number[]> = {
-  2078: [31, 31, 31, 32, 31, 31, 30, 29, 30, 29, 30, 30],
-  2079: [31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30],
-  2080: [31, 31, 32, 32, 31, 30, 30, 29, 30, 29, 30, 30],
-  2081: [31, 32, 31, 32, 31, 30, 30, 30, 29, 29, 30, 30],
-  2082: [31, 32, 31, 32, 31, 30, 30, 29, 30, 29, 30, 30],
-  2083: [31, 31, 32, 32, 31, 30, 30, 29, 30, 29, 30, 30],
-  2084: [31, 32, 31, 32, 31, 30, 30, 30, 29, 29, 30, 31],
-  2085: [31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30],
-  2086: [31, 31, 32, 32, 31, 30, 30, 29, 30, 29, 30, 30],
-  2087: [31, 32, 31, 32, 31, 30, 30, 30, 29, 29, 30, 30],
-  2088: [31, 32, 31, 32, 31, 30, 30, 29, 30, 29, 30, 30],
-  2089: [31, 31, 32, 32, 31, 30, 30, 29, 30, 29, 30, 30],
-  2090: [31, 32, 31, 32, 31, 30, 30, 30, 29, 29, 30, 31],
-};
-
-const BS_YEAR_OPTIONS = Object.keys(BS_CALENDAR_DAYS).map(Number);
-
-function convertBsToAdIso(year: number, month: number, day: number): string | null {
-  const targetMonths = BS_CALENDAR_DAYS[year];
-  if (!targetMonths || month < 1 || month > 12) return null;
-  const maxDay = targetMonths[month - 1] ?? 30;
-  const clampedDay = Math.min(Math.max(1, Math.floor(day)), maxDay);
-
-  let diffDays = 0;
-  if (year >= 2080) {
-    for (let y = 2080; y < year; y += 1) {
-      const m = BS_CALENDAR_DAYS[y];
-      if (!m) return null;
-      diffDays += m.reduce((a, b) => a + b, 0);
-    }
-  } else {
-    for (let y = year; y < 2080; y += 1) {
-      const m = BS_CALENDAR_DAYS[y];
-      if (!m) return null;
-      diffDays -= m.reduce((a, b) => a + b, 0);
-    }
-  }
-
-  for (let i = 0; i < month - 1; i += 1) {
-    diffDays += targetMonths[i] ?? 30;
-  }
-  diffDays += clampedDay - 1;
-
-  const anchorMs = Date.UTC(2023, 3, 14);
-  const adDate = new Date(anchorMs + diffDays * 86_400_000);
-  const y = adDate.getUTCFullYear();
-  const m = String(adDate.getUTCMonth() + 1).padStart(2, "0");
-  const d = String(adDate.getUTCDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
 
 export function NepaliDateInput({
   value,
@@ -105,12 +54,12 @@ export function NepaliDateInput({
 }) {
   const fallbackBs = adToBs(todayISO()) ?? { year: 2083, month: 8, day: 20 };
   const currentBs = (value ? adToBs(value) : null) ?? fallbackBs;
-  const monthDays = BS_CALENDAR_DAYS[currentBs.year]?.[currentBs.month - 1] ?? 30;
+  const monthDays = BS_MONTH_DAYS[currentBs.year]?.[currentBs.month - 1] ?? 30;
 
   function commit(year: number, month: number, day: number) {
-    const maxForMonth = BS_CALENDAR_DAYS[year]?.[month - 1] ?? 30;
+    const maxForMonth = BS_MONTH_DAYS[year]?.[month - 1] ?? 30;
     const safeDay = Math.min(Math.max(1, day), maxForMonth);
-    let ad = convertBsToAdIso(year, month, safeDay);
+    let ad = bsToAd(year, month, safeDay);
     if (!ad) return;
     if (min && ad < min) ad = min;
     if (max && ad > max) ad = max;
@@ -125,7 +74,7 @@ export function NepaliDateInput({
         onChange={(e) => commit(Number(e.target.value), currentBs.month, currentBs.day)}
         className="col-span-4 h-9 rounded-md border bg-background px-2 text-xs font-medium"
       >
-        {BS_YEAR_OPTIONS.map((y) => (
+        {BS_YEARS.map((y) => (
           <option key={y} value={y}>
             {y} BS
           </option>
@@ -166,16 +115,16 @@ export function NepaliDateInput({
 export type RoomTypeOption = {
   id: string;
   label: string;
-  ratePerDay: number;
+  ratePerDay?: number;
 };
 
 const ROOM_OPTIONS_STORAGE_KEY = "clinic_ipd_room_options_v1";
 export const VISITOR_FOOD_TAG = "[VISITOR_FOOD]";
 
 const DEFAULT_ROOM_OPTIONS: RoomTypeOption[] = [
-  { id: "room-with-ac", label: "Room with AC", ratePerDay: 0 },
-  { id: "room-without-ac", label: "Room with non AC", ratePerDay: 0 },
-  { id: "ac-attach-bathroom", label: "AC with attach bathroom", ratePerDay: 0 },
+  { id: "room-with-ac", label: "Room with AC" },
+  { id: "room-without-ac", label: "Room with non AC" },
+  { id: "ac-attach-bathroom", label: "AC with attach bathroom" },
 ];
 
 function inferRoomCategory(option?: RoomTypeOption | null): "ac" | "non_ac" {
@@ -216,7 +165,14 @@ function persistRoomOptions(options: RoomTypeOption[]) {
   }
 }
 
-// ── OPD ─────────────────────────────────────────────────────────────────────
+function isMultiDayPackageLabel(text?: string | null): boolean {
+  if (!text) return false;
+  return /\b(7[\s-]*day|15[\s-]*day|30[\s-]*day|package)\b/i.test(text);
+}
+
+// ── OPD Package Selection + Daily Services ─────────────────────────────────
+
+type ServiceTimesState = Record<string, { checked: boolean; times: number }>;
 
 export function OpdDialog({
   open,
@@ -224,6 +180,8 @@ export function OpdDialog({
   patientId,
   patientName,
   currency,
+  isAdmitted = false,
+  selectPackageFirst = false,
   onDone,
 }: {
   open: boolean;
@@ -231,86 +189,137 @@ export function OpdDialog({
   patientId: string;
   patientName: string;
   currency: string;
+  isAdmitted?: boolean;
+  selectPackageFirst?: boolean;
   onDone?: () => void;
 }) {
   const utils = trpc.useUtils();
-  const packagesQuery = trpc.opd.listPackages.useQuery(undefined, { enabled: open });
-  const servicesQuery = trpc.opd.listServices.useQuery(undefined, { enabled: open });
-  const patientQuery = trpc.patients.get.useQuery({ id: patientId }, { enabled: open });
+  const packagesQuery = trpc.opd.listPackages.useQuery(undefined, {
+    enabled: open && selectPackageFirst,
+  });
+  const servicesQuery = trpc.opd.listServices.useQuery(undefined, {
+    enabled: open && !selectPackageFirst,
+  });
 
-  const [packageId, setPackageId] = useState("");
-  const [fee, setFee] = useState("0");
-  const [selectedServiceIds, setSelectedServiceIds] = useState<string[]>([]);
+  const [selectedPackageId, setSelectedPackageId] = useState("");
+  const [packageFee, setPackageFee] = useState("0");
+
+  const [serviceState, setServiceState] = useState<ServiceTimesState>({});
+  const [serviceSearch, setServiceSearch] = useState("");
+  const [selectedOnly, setSelectedOnly] = useState(false);
   const [notes, setNotes] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  const packages = packagesQuery.data ?? [];
-  const services = servicesQuery.data ?? [];
-
-  const activePackage = useMemo(
-    () =>
-      getPatientPackageStatus(
-        patientQuery.data?.opdPackages ?? [],
-        patientQuery.data?.opdVisits ?? [],
-        patientQuery.data?.patient?.registeredAt,
-      ),
-    [patientQuery.data],
+  const packages = useMemo(
+    () => (packagesQuery.data ?? []) as Array<Record<string, any>>,
+    [packagesQuery.data],
   );
 
-  const selectedPkg = useMemo(
-    () => packages.find((p) => p.id === packageId) ?? null,
-    [packages, packageId],
+  const selectedPackage = useMemo(
+    () => packages.find((pkg) => String(pkg.id) === selectedPackageId) ?? null,
+    [packages, selectedPackageId],
+  );
+
+  const services = useMemo(
+    () =>
+      (servicesQuery.data ?? []).filter(
+        (svc) => !/\b(bed|room\s*charge|ward\s*charge|ipd\s*room)\b/i.test(svc.name),
+      ),
+    [servicesQuery.data],
   );
 
   useEffect(() => {
     if (!open) return;
     setError(null);
-    if (activePackage.hasIncompletePackage) {
-      setPackageId("");
-      setFee("0");
-    }
-  }, [open, activePackage.hasIncompletePackage]);
-
-  function resetForm() {
-    setPackageId("");
-    setFee("0");
-    setSelectedServiceIds([]);
+    setSelectedPackageId("");
+    setPackageFee("0");
+    setServiceState({});
+    setServiceSearch("");
+    setSelectedOnly(false);
     setNotes("");
-    setError(null);
-  }
+  }, [open, patientId, selectPackageFirst]);
 
-  function handlePackageChange(nextPackageId: string) {
-    if (activePackage.hasIncompletePackage && nextPackageId) {
-      setError(
-        `Cannot assign another package while "${activePackage.activePackageName ?? "OPD Package"}" is still in progress (${activePackage.remainingDays} days remaining).`,
-      );
-      return;
-    }
+  function handlePackageChange(pkgId: string) {
     setError(null);
-    setPackageId(nextPackageId);
-    const pkg = packages.find((p) => p.id === nextPackageId);
-    if (pkg) {
-      setFee(String(Number(pkg.price) || 0));
+    setSelectedPackageId(pkgId);
+    const found = packages.find((pkg) => String(pkg.id) === pkgId);
+    if (found) {
+      const price = Number(found.price ?? found.fee ?? found.rate ?? 0);
+      setPackageFee(String(Number.isFinite(price) ? price : 0));
+    } else {
+      setPackageFee("0");
     }
   }
 
   function toggleService(serviceId: string) {
-    setSelectedServiceIds((prev) =>
-      prev.includes(serviceId) ? prev.filter((id) => id !== serviceId) : [...prev, serviceId],
-    );
+    setError(null);
+    setServiceState((prev) => {
+      const current = prev[serviceId];
+      const nextChecked = !current?.checked;
+      return {
+        ...prev,
+        [serviceId]: {
+          checked: nextChecked,
+          times: current?.times && current.times >= 1 ? current.times : 1,
+        },
+      };
+    });
   }
 
-  const extraServicesTotal = useMemo(
+  function updateServiceTimes(serviceId: string, rawValue: string) {
+    setError(null);
+    const parsed = Math.max(1, Math.floor(Number(rawValue) || 1));
+    setServiceState((prev) => ({
+      ...prev,
+      [serviceId]: {
+        checked: true,
+        times: parsed,
+      },
+    }));
+  }
+
+  const selectedEntries = useMemo(
     () =>
-      selectedServiceIds.reduce((sum, id) => {
-        const svc = services.find((s) => s.id === id);
-        return sum + (svc ? Number(svc.rate) || 0 : 0);
-      }, 0),
-    [selectedServiceIds, services],
+      services
+        .filter((svc) => serviceState[svc.id]?.checked)
+        .map((svc) => {
+          const rate = Number(svc.rate) || 0;
+          const times = Math.max(1, Math.floor(Number(serviceState[svc.id]?.times) || 1));
+          const lineTotal = round2(rate * times);
+          return {
+            id: svc.id,
+            name: svc.name,
+            rate,
+            times,
+            lineTotal,
+          };
+        }),
+    [services, serviceState],
   );
 
-  const sessionFeeNum = Number(fee) || 0;
-  const totalPreview = sessionFeeNum + extraServicesTotal;
+  const visibleServices = useMemo(() => {
+    const query = serviceSearch.trim().toLowerCase();
+    return services.filter((svc) => {
+      if (selectedOnly && !serviceState[svc.id]?.checked) return false;
+      if (query && !svc.name.toLowerCase().includes(query)) return false;
+      return true;
+    });
+  }, [services, serviceSearch, selectedOnly, serviceState]);
+
+  const selectedServiceIds = useMemo(
+    () => selectedEntries.map((entry) => entry.id),
+    [selectedEntries],
+  );
+
+  const totalTimesCount = useMemo(
+    () => selectedEntries.reduce((sum, entry) => sum + entry.times, 0),
+    [selectedEntries],
+  );
+
+  const selectedServicesTotal = useMemo(
+    () => round2(selectedEntries.reduce((sum, entry) => sum + entry.lineTotal, 0)),
+    [selectedEntries],
+  );
 
   const send = trpc.opd.send.useMutation({
     onSuccess: async () => {
@@ -319,196 +328,343 @@ export function OpdDialog({
         utils.patients.get.invalidate({ id: patientId }),
         utils.opd.listUnbilledItems.invalidate({ patientId }),
         utils.dashboard.clinic.invalidate(),
+        utils.reports.packages.invalidate(),
       ]);
-      resetForm();
+      setSelectedPackageId("");
+      setPackageFee("0");
+      setServiceState({});
+      setServiceSearch("");
+      setSelectedOnly(false);
+      setNotes("");
+      setError(null);
       onDone?.();
       onClose();
     },
     onError: (e) => setError(e.message),
   });
 
+  const parsedPackageFee = Math.max(0, Number(packageFee) || 0);
+
   return (
     <Modal
       open={open}
       onClose={onClose}
-      title="Send to OPD"
-      description={`${patientName} · immediate treatment`}
+      title={selectPackageFirst ? "Select OPD package" : "Daily services & treatment"}
+      description={
+        selectPackageFirst
+          ? `${patientName} · choose an OPD package and save before adding daily services`
+          : isAdmitted
+            ? `${patientName} · stays in IPD until Discharge is clicked`
+            : `${patientName} · select daily services & times (bed charge excluded)`
+      }
       footer={
         <div className="flex gap-2">
-          <Button variant="ghost" className="flex-1" onClick={onClose} disabled={send.isPending}>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-8 flex-1 text-xs"
+            onClick={onClose}
+            disabled={send.isPending}
+          >
             Cancel
           </Button>
           <Button
-            className="flex-[1.4]"
-            disabled={send.isPending}
+            size="sm"
+            className="h-8 flex-[1.4] text-xs"
+            disabled={send.isPending || (selectPackageFirst && !selectedPackageId)}
             onClick={() => {
               setError(null);
+              if (selectPackageFirst) {
+                if (!selectedPackageId) {
+                  setError("Please select an OPD package before saving.");
+                  return;
+                }
+                const pkgName = String(selectedPackage?.name ?? "OPD Package");
+                const combinedNotes = [
+                  notes.trim(),
+                  `Package: ${pkgName}`,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+
+                send.mutate({
+                  patientId,
+                  packageId: selectedPackageId,
+                  serviceIds: [],
+                  fee: parsedPackageFee,
+                  treatmentNotes: combinedNotes || null,
+                  issueBillImmediately: false,
+                  keepInIpd: Boolean(isAdmitted),
+                } as Parameters<typeof send.mutate>[0]);
+                return;
+              }
+
+              const timesSummary = selectedEntries
+                .map((entry) => `${entry.name} ×${entry.times} (${money(entry.lineTotal, currency)})`)
+                .join(", ");
+              const combinedNotes = [
+                notes.trim(),
+                timesSummary ? `Services: ${timesSummary}` : "",
+              ]
+                .filter(Boolean)
+                .join(" · ");
+
               send.mutate({
                 patientId,
-                packageId: activePackage.hasIncompletePackage ? null : packageId || null,
+                packageId: null,
                 serviceIds: selectedServiceIds,
-                fee: sessionFeeNum,
-                treatmentNotes: notes.trim() || null,
+                fee: 0,
+                treatmentNotes: combinedNotes || null,
                 issueBillImmediately: false,
-              });
+                keepInIpd: Boolean(isAdmitted),
+              } as Parameters<typeof send.mutate>[0]);
             }}
           >
-            {send.isPending ? <Loader2 className="size-4 animate-spin" /> : <Stethoscope className="size-4" />}
-            Start OPD
+            {send.isPending ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Stethoscope className="size-3.5" />
+            )}
+            {selectPackageFirst ? "Save OPD package" : "Save daily services"}
           </Button>
         </div>
       }
     >
-      <div className="space-y-4">
-        {activePackage.hasIncompletePackage && (
-          <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-xs text-amber-900">
-            <AlertCircle className="mt-0.5 size-4 shrink-0 text-amber-700" />
-            <div>
-              <p className="font-semibold">
-                Active package in progress: {activePackage.activePackageName ?? "OPD Package"} (
-                {activePackage.completedDays}/{activePackage.totalDays} days completed ·{" "}
-                {activePackage.remainingDays} days remaining)
-              </p>
-              <p className="mt-0.5 text-[11px] text-amber-800">
-                New package assignment is locked until this package finishes. You can still log OPD
-                visits and add extra services.
-              </p>
+      {selectPackageFirst ? (
+        <div className="space-y-3 text-xs">
+          <Field
+            label="OPD package"
+            htmlFor="opd-package-select"
+            hint="Select the OPD package to start OPD for this patient."
+          >
+            <select
+              id="opd-package-select"
+              value={selectedPackageId}
+              onChange={(e) => handlePackageChange(e.target.value)}
+              disabled={packagesQuery.isLoading}
+              className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs font-medium"
+            >
+              <option value="">
+                {packagesQuery.isLoading ? "Loading OPD packages..." : "Select an OPD package…"}
+              </option>
+              {packages.map((pkg) => {
+                const price = Number(pkg.price ?? pkg.fee ?? pkg.rate ?? 0);
+                const sessions = pkg.sessionsIncluded ?? pkg.sessions ?? pkg.days;
+                return (
+                  <option key={String(pkg.id)} value={String(pkg.id)}>
+                    {pkg.name}
+                    {sessions ? ` (${sessions} sessions)` : ""} · {money(price, currency)}
+                  </option>
+                );
+              })}
+            </select>
+          </Field>
+
+          <Field
+            label="Package fee"
+            htmlFor="opd-package-fee"
+            hint={`Amount in ${currency} (auto-filled from package, editable).`}
+          >
+            <Input
+              id="opd-package-fee"
+              type="number"
+              inputMode="decimal"
+              min={0}
+              step="0.01"
+              value={packageFee}
+              onChange={(e) => setPackageFee(e.target.value)}
+              className="h-8 text-xs tabular-nums"
+            />
+          </Field>
+
+          <Field
+            label="Clinical / package note"
+            htmlFor="opd-package-notes"
+            hint="Optional initial note."
+          >
+            <Textarea
+              id="opd-package-notes"
+              rows={2}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="e.g. Initial OPD package started"
+              className="text-[11px]"
+            />
+          </Field>
+
+          <div className="rounded-lg border bg-secondary/50 px-2.5 py-2 text-[11px]">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-foreground">
+                {selectedPackage ? String(selectedPackage.name) : "No package selected"}
+              </span>
+              <span className="font-display text-sm font-bold tabular-nums">
+                {money(parsedPackageFee, currency)}
+              </span>
             </div>
           </div>
-        )}
 
-        <Field
-          label="OPD package"
-          htmlFor="opd-package"
-          hint={
-            activePackage.hasIncompletePackage
-              ? "Locked while an existing package is incomplete."
-              : "Choose a package (e.g. 7-day / 15-day) or leave as single session."
-          }
-        >
-          <div className="relative">
-            <select
-              id="opd-package"
-              value={packageId}
-              disabled={activePackage.hasIncompletePackage}
-              onChange={(e) => handlePackageChange(e.target.value)}
-              className="h-10 w-full rounded-xl border border-input bg-background px-3 text-sm disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              <option value="">Single session / No package</option>
-              {packages.map((pkg) => (
-                <option key={pkg.id} value={pkg.id}>
-                  {pkg.name} ({pkg.sessionsIncluded} sessions) — {money(Number(pkg.price), currency)}
-                </option>
-              ))}
-            </select>
-          </div>
-          {selectedPkg && !activePackage.hasIncompletePackage && (
-            <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Package className="size-3.5 shrink-0" />
-              {selectedPkg.sessionsIncluded} sessions included
-              {selectedPkg.description ? ` · ${selectedPkg.description}` : ""}
+          {error && (
+            <p className="rounded-lg bg-destructive/10 px-2.5 py-1.5 text-[11px] font-medium text-destructive">
+              {error}
             </p>
           )}
-        </Field>
-
-        <Field
-          label="OPD / session fee"
-          htmlFor="opd-fee"
-          hint={`Session or package fee. Leave 0 if free. In ${currency}.`}
-        >
-          <Input
-            id="opd-fee"
-            type="number"
-            inputMode="decimal"
-            min={0}
-            step="0.01"
-            value={fee}
-            onChange={(e) => setFee(e.target.value)}
-          />
-        </Field>
-
-        <Field
-          label="Extra services (charged separately)"
-          htmlFor="opd-extra-services"
-          hint="Optional add-ons like Ortho, Sports, TENS, or Ultrasound billed on top of the session fee."
-        >
-          <div
-            id="opd-extra-services"
-            className="max-h-40 space-y-1.5 overflow-y-auto rounded-xl border border-border bg-secondary/30 p-2.5"
-          >
-            {services.length === 0 ? (
-              <p className="py-2 text-center text-xs text-muted-foreground">
-                No extra services created yet. Add services like Ortho or Sports in OPD settings.
-              </p>
-            ) : (
-              services.map((svc) => {
-                const checked = selectedServiceIds.includes(svc.id);
-                return (
-                  <label
-                    key={svc.id}
-                    className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition hover:bg-background"
-                  >
-                    <span className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleService(svc.id)}
-                        className="size-4 rounded border-input"
-                      />
-                      <span className="font-medium">{svc.name}</span>
-                    </span>
-                    <span className="font-semibold tabular-nums text-muted-foreground">
-                      +{money(Number(svc.rate), currency)}
-                    </span>
-                  </label>
-                );
-              })
-            )}
-          </div>
-        </Field>
-
-        <Field
-          label="Treatment given"
-          htmlFor="opd-notes"
-          hint="What you did this visit — modality, exercises, manual therapy…"
-        >
-          <Textarea
-            id="opd-notes"
-            rows={3}
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-            placeholder="e.g. Ultrasound to right shoulder, shoulder mobility exercises ×3"
-          />
-        </Field>
-
-        <div className="rounded-xl border bg-secondary/50 p-3 text-xs">
-          <div className="flex justify-between text-muted-foreground">
-            <span>Session / package fee</span>
-            <span className="font-medium tabular-nums">{money(sessionFeeNum, currency)}</span>
-          </div>
-          <div className="mt-1 flex justify-between text-muted-foreground">
-            <span>Extra services ({selectedServiceIds.length})</span>
-            <span className="font-medium tabular-nums">+{money(extraServicesTotal, currency)}</span>
-          </div>
-          <div className="mt-2 flex items-baseline justify-between border-t pt-2">
-            <span className="font-semibold text-foreground">Estimated OPD charge</span>
-            <span className="font-display text-base font-bold tabular-nums">
-              {money(totalPreview, currency)}
-            </span>
-          </div>
         </div>
+      ) : (
+        <div className="space-y-2 text-xs">
+          <Field
+            label="Daily services used & times (bed charge excluded)"
+            htmlFor="opd-extra-services"
+            hint={
+              isAdmitted
+                ? "Patient remains admitted in IPD until Discharge is clicked."
+                : "Search services, toggle Selected only, and set Times per service."
+            }
+          >
+            <div className="mb-1.5 flex items-center gap-1.5">
+              <div className="relative flex-1">
+                <Input
+                  type="text"
+                  value={serviceSearch}
+                  onChange={(e) => setServiceSearch(e.target.value)}
+                  placeholder="Search service..."
+                  aria-label="Search daily services"
+                  className="h-7 pr-6 text-[11px]"
+                />
+                {serviceSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setServiceSearch("")}
+                    aria-label="Clear service search"
+                    className="absolute top-1/2 right-1.5 -translate-y-1/2 text-[11px] text-muted-foreground hover:text-foreground"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
 
-        {error && (
-          <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">
-            {error}
-          </p>
-        )}
-      </div>
+              <button
+                type="button"
+                onClick={() => setSelectedOnly((prev) => !prev)}
+                className={cn(
+                  "h-7 shrink-0 rounded-md border px-2 text-[11px] font-medium transition",
+                  selectedOnly
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "border-border bg-background text-foreground hover:bg-secondary/70",
+                )}
+              >
+                Selected only ({selectedEntries.length})
+              </button>
+            </div>
+
+            <div
+              id="opd-extra-services"
+              className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-border bg-secondary/30 p-1.5"
+            >
+              {visibleServices.length === 0 ? (
+                <p className="py-2 text-center text-[11px] text-muted-foreground">
+                  {services.length === 0
+                    ? "No services created yet. Add services like Ortho or Sports in OPD settings."
+                    : selectedOnly
+                      ? "No selected services match your filter."
+                      : `No services found for "${serviceSearch.trim()}".`}
+                </p>
+              ) : (
+                visibleServices.map((svc) => {
+                  const entry = serviceState[svc.id];
+                  const checked = Boolean(entry?.checked);
+                  const times = Math.max(1, Math.floor(Number(entry?.times) || 1));
+                  const rate = Number(svc.rate) || 0;
+                  const lineTotal = round2(rate * times);
+
+                  return (
+                    <div
+                      key={svc.id}
+                      className={cn(
+                        "flex items-center justify-between gap-2 rounded-md px-2 py-1 text-[11px] transition",
+                        checked ? "bg-background ring-1 ring-primary/25" : "hover:bg-background/80",
+                      )}
+                    >
+                      <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleService(svc.id)}
+                          className="size-3.5 shrink-0 rounded border-input"
+                        />
+                        <span className="truncate font-medium" title={svc.name}>
+                          {svc.name}
+                        </span>
+                      </label>
+
+                      <div className="flex shrink-0 items-center gap-2">
+                        <label className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                          <span>Times</span>
+                          <Input
+                            type="number"
+                            min={1}
+                            step={1}
+                            inputMode="numeric"
+                            aria-label={`Times for ${svc.name}`}
+                            value={times}
+                            onChange={(e) => updateServiceTimes(svc.id, e.target.value)}
+                            className="h-6 w-12 px-1 text-center text-[11px] font-semibold tabular-nums"
+                          />
+                        </label>
+
+                        <div className="w-20 text-right leading-tight tabular-nums">
+                          <div className="text-[11px] font-semibold text-foreground">
+                            +{money(lineTotal, currency)}
+                          </div>
+                          <div className="text-[9.5px] text-muted-foreground">
+                            {money(rate, currency)} × {times}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </Field>
+
+          <Field
+            label="Treatment given today"
+            htmlFor="opd-notes"
+            hint="Modality, exercises, manual therapy…"
+          >
+            <Textarea
+              id="opd-notes"
+              rows={2}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="e.g. Ultrasound to right shoulder, shoulder mobility exercises ×3"
+              className="text-[11px]"
+            />
+          </Field>
+
+          <div className="rounded-lg border bg-secondary/50 px-2.5 py-1.5 text-[11px]">
+            <div className="flex items-baseline justify-between">
+              <span className="font-semibold text-foreground">
+                Selected ({selectedEntries.length}) · {totalTimesCount} times
+              </span>
+              <span className="font-display text-sm font-bold tabular-nums">
+                {money(selectedServicesTotal, currency)}
+              </span>
+            </div>
+          </div>
+
+          {error && (
+            <p className="rounded-lg bg-destructive/10 px-2.5 py-1.5 text-[11px] font-medium text-destructive">
+              {error}
+            </p>
+          )}
+        </div>
+      )}
     </Modal>
   );
 }
 
-// ── Completed OPD & Bill ────────────────────────────────────────────────────
+// ── Completed OPD & Bill (IPD invoice layout without bed charge) ─────────────
 
 export function CompleteOpdDialog({
   open,
@@ -517,6 +673,7 @@ export function CompleteOpdDialog({
   patientName,
   currency,
   currentOpdFee = 0,
+  isOwner = false,
   onDone,
 }: {
   open: boolean;
@@ -525,6 +682,7 @@ export function CompleteOpdDialog({
   patientName: string;
   currency: string;
   currentOpdFee?: number;
+  isOwner?: boolean;
   onDone?: (billId: string) => void;
 }) {
   const utils = trpc.useUtils();
@@ -532,7 +690,7 @@ export function CompleteOpdDialog({
   const servicesQuery = trpc.opd.listServices.useQuery(undefined, { enabled: open });
   const patientQuery = trpc.patients.get.useQuery({ id: patientId }, { enabled: open });
 
-  const [sessionFee, setSessionFee] = useState(String(currentOpdFee));
+  const [completedAt, setCompletedAt] = useState(todayISO());
   const [addServiceId, setAddServiceId] = useState("");
   const [otherCharges, setOtherCharges] = useState("0");
   const [discount, setDiscount] = useState("0");
@@ -540,7 +698,26 @@ export function CompleteOpdDialog({
   const [error, setError] = useState<string | null>(null);
 
   const unbilledItems = unbilledQuery.data ?? [];
-  const services = servicesQuery.data ?? [];
+  const services = useMemo(
+    () =>
+      (servicesQuery.data ?? []).filter(
+        (svc) => !/\b(bed|room\s*charge|ward\s*charge|ipd\s*room)\b/i.test(svc.name),
+      ),
+    [servicesQuery.data],
+  );
+
+  const startedAt = useMemo(() => {
+    const visits = (patientQuery.data?.opdVisits ?? []) as Array<Record<string, any>>;
+    const visitDates = visits
+      .map((v) => String(v.visitedAt ?? v.createdAt ?? v.date ?? "").slice(0, 10))
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+      .sort();
+    if (visitDates.length > 0) return visitDates[0];
+    const reg = String(patientQuery.data?.patient?.registeredAt ?? "").slice(0, 10);
+    return /^\d{4}-\d{2}-\d{2}$/.test(reg) ? reg : null;
+  }, [patientQuery.data]);
+
+  const opdDays = startedAt ? billingDays(startedAt, completedAt) : 0;
 
   const activePackage = useMemo(
     () =>
@@ -552,12 +729,45 @@ export function CompleteOpdDialog({
     [patientQuery.data],
   );
 
-  const hasUnbilledPackageItems = useMemo(
-    () => unbilledItems.some((item) => item.itemType === "package"),
-    [unbilledItems],
-  );
+  const hasMultiDayPackage = useMemo(() => {
+    const pkgList = (patientQuery.data?.opdPackages ?? []) as Array<Record<string, any>>;
+    const visitList = (patientQuery.data?.opdVisits ?? []) as Array<Record<string, any>>;
+    const hasPkgDays = pkgList.some((pkg) => {
+      const daysCount = Number(
+        pkg.days ?? pkg.totalDays ?? pkg.sessionsIncluded ?? pkg.sessions ?? 0,
+      );
+      return daysCount >= 7 || isMultiDayPackageLabel(String(pkg.name ?? pkg.packageName ?? ""));
+    });
+    const hasVisitPkgText = visitList.some((v) =>
+      isMultiDayPackageLabel(
+        `${String(v.packageName ?? "")} ${String(v.treatmentNotes ?? "")} ${String(v.notes ?? "")}`,
+      ),
+    );
+    const hasUnbilledPkg = unbilledItems.some(
+      (item) =>
+        item.itemType === "package" || isMultiDayPackageLabel(String(item.itemName ?? "")),
+    );
+    return (
+      hasPkgDays ||
+      hasVisitPkgText ||
+      hasUnbilledPkg ||
+      Number(activePackage.totalDays ?? 0) >= 7
+    );
+  }, [patientQuery.data, unbilledItems, activePackage.totalDays]);
 
-  const packageBillingBlocked = activePackage.hasIncompletePackage && hasUnbilledPackageItems;
+  const isPackageCompleted = useMemo(() => {
+    if (!hasMultiDayPackage) return true;
+    const totalDays = Number(activePackage.totalDays ?? 0);
+    const completedDays = Number(activePackage.completedDays ?? 0);
+    const remainingDays = Number(activePackage.remainingDays ?? 0);
+    if (totalDays > 0) {
+      return remainingDays <= 0 && completedDays >= totalDays;
+    }
+    return !activePackage.hasIncompletePackage;
+  }, [hasMultiDayPackage, activePackage]);
+
+  const isEarlyStopIncompletePackage = hasMultiDayPackage && !isPackageCompleted;
+  const staffBlockedForEarlyStop = isEarlyStopIncompletePackage && !isOwner;
 
   const advanceReceipts = useMemo(() => {
     const list = (patientQuery.data?.receipts ?? []).filter(
@@ -573,33 +783,45 @@ export function CompleteOpdDialog({
     [advanceReceipts],
   );
 
-  const unbilledPackageOrVisitTotal = useMemo(
-    () =>
-      unbilledItems
-        .filter((item) => item.itemType !== "service")
-        .reduce((sum, item) => sum + (Number(item.lineTotal) || 0), 0),
-    [unbilledItems],
-  );
-
-  const unbilledExtraServicesTotal = useMemo(
-    () =>
-      unbilledItems
-        .filter((item) => item.itemType === "service")
-        .reduce((sum, item) => sum + (Number(item.lineTotal) || 0), 0),
+  const unbilledItemsTotal = useMemo(
+    () => round2(unbilledItems.reduce((sum, item) => sum + (Number(item.lineTotal) || 0), 0)),
     [unbilledItems],
   );
 
   useEffect(() => {
     if (!open) return;
     setError(null);
-    const initialBase = unbilledPackageOrVisitTotal > 0 ? unbilledPackageOrVisitTotal : currentOpdFee || 0;
-    setSessionFee(String(initialBase));
-  }, [open, currentOpdFee, unbilledPackageOrVisitTotal]);
+    setCompletedAt(todayISO());
+    setOtherCharges("0");
+    setDiscount("0");
+    setNotes("");
+    setAddServiceId("");
+  }, [open, patientId]);
 
   const addItem = trpc.opd.addItem.useMutation({
     onSuccess: async () => {
       setAddServiceId("");
       await utils.opd.listUnbilledItems.invalidate({ patientId });
+    },
+    onError: (e) => setError(e.message),
+  });
+
+  const opdRouter = trpc.opd as unknown as {
+    deleteItem?: {
+      useMutation: typeof trpc.opd.addItem.useMutation;
+    };
+    removeItem?: {
+      useMutation: typeof trpc.opd.addItem.useMutation;
+    };
+  };
+
+  const deleteItemMutation = (opdRouter.deleteItem ?? opdRouter.removeItem)?.useMutation({
+    onSuccess: async () => {
+      setError(null);
+      await Promise.all([
+        utils.opd.listUnbilledItems.invalidate({ patientId }),
+        utils.patients.get.invalidate({ id: patientId }),
+      ]);
     },
     onError: (e) => setError(e.message),
   });
@@ -622,28 +844,34 @@ export function CompleteOpdDialog({
     onError: (e) => setError(e.message),
   });
 
-  const baseFee = Number(sessionFee) || 0;
-  const effectiveOpdFee = baseFee + unbilledExtraServicesTotal;
+  const effectiveOpdFee =
+    unbilledItems.length > 0 ? unbilledItemsTotal : round2(currentOpdFee);
+  const otherChargesNum = Math.max(0, Number(otherCharges) || 0);
+  const discountNum = Math.max(0, Number(discount) || 0);
 
+  // Room / bed charge is intentionally excluded (0) for OPD invoices.
   const totals = calcBill({
     days: 0,
     ratePerDay: 0,
     foodIncluded: false,
     foodRatePerDay: 0,
     opdFee: effectiveOpdFee,
-    otherCharges: Number(otherCharges) || 0,
-    discount: Number(discount) || 0,
+    otherCharges: otherChargesNum,
+    discount: discountNum,
   });
 
   const advanceDeducted = round2(Math.min(totals.total, availableAdvanceTotal));
   const netPayable = dueOf(totals.total, advanceDeducted);
+
+  const pkgTotalDays = Math.max(1, Number(activePackage.totalDays) || 7);
+  const pkgDoneDays = Math.max(0, Math.min(pkgTotalDays, Number(activePackage.completedDays) || 0));
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       title="Completed OPD — Issue bill"
-      description={`${patientName} · combine OPD session fee with extra services`}
+      description={`${patientName} · OPD invoice & services breakdown (bed charge excluded)`}
       footer={
         <div className="flex gap-2">
           <Button variant="ghost" className="flex-1" onClick={onClose} disabled={createBill.isPending}>
@@ -651,11 +879,11 @@ export function CompleteOpdDialog({
           </Button>
           <Button
             className="flex-[1.5]"
-            disabled={createBill.isPending || packageBillingBlocked}
+            disabled={createBill.isPending || staffBlockedForEarlyStop}
             onClick={() => {
-              if (packageBillingBlocked) {
+              if (staffBlockedForEarlyStop) {
                 setError(
-                  `Cannot issue package bill until "${activePackage.activePackageName ?? "OPD Package"}" is completed (${activePackage.remainingDays} days remaining).`,
+                  "Package days are not completed. Only the owner can issue a bill when a patient stops early.",
                 );
                 return;
               }
@@ -663,8 +891,8 @@ export function CompleteOpdDialog({
               createBill.mutate({
                 patientId,
                 opdFee: effectiveOpdFee,
-                otherCharges: Number(otherCharges) || 0,
-                discount: Number(discount) || 0,
+                otherCharges: otherChargesNum,
+                discount: discountNum,
                 notes: notes.trim() || null,
               });
             }}
@@ -672,7 +900,7 @@ export function CompleteOpdDialog({
             {createBill.isPending ? (
               <Loader2 className="size-4 animate-spin" />
             ) : (
-              <CheckCircle2 className="size-4" />
+              <ReceiptText className="size-4" />
             )}
             Issue OPD bill
           </Button>
@@ -680,81 +908,127 @@ export function CompleteOpdDialog({
       }
     >
       <div className="space-y-4">
-        {packageBillingBlocked && (
-          <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-xs text-amber-900">
-            <AlertCircle className="mt-0.5 size-4 shrink-0 text-amber-700" />
-            <div>
-              <p className="font-semibold">
-                Package billing locked: {activePackage.activePackageName ?? "OPD Package"} has{" "}
-                {activePackage.remainingDays} day{activePackage.remainingDays === 1 ? "" : "s"}{" "}
-                remaining ({activePackage.completedDays}/{activePackage.totalDays} days completed).
-              </p>
-              <p className="mt-0.5 text-[11px] text-amber-800">
-                The package bill can only be issued once all package days are completed.
-              </p>
-            </div>
+        {isEarlyStopIncompletePackage && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50/90 p-3 text-xs text-amber-950">
+            <p className="font-semibold">
+              {activePackage.activePackageName ?? "OPD Package"} incomplete ({pkgDoneDays}/
+              {pkgTotalDays} days completed)
+            </p>
+            <p className="mt-0.5 text-[11px] text-amber-800">
+              {staffBlockedForEarlyStop
+                ? "Patient stopped before completing all package days. Only the owner can issue a bill."
+                : "Package ended early before all days were completed."}
+            </p>
           </div>
         )}
 
+        {startedAt ? (
+          <div className="grid grid-cols-2 gap-2">
+            <div className="rounded-xl border bg-secondary/50 p-3">
+              <p className="text-caption">OPD started</p>
+              <p className="mt-0.5 flex items-center gap-1.5 text-sm font-semibold">
+                <CalendarDays className="size-3.5 text-muted-foreground" />
+                {formatDate(startedAt)}
+              </p>
+            </div>
+            <div className="rounded-xl border bg-primary/5 p-3">
+              <p className="text-caption">OPD duration</p>
+              <p className="font-display mt-0.5 text-lg leading-none font-bold text-primary">
+                {opdDays} day{opdDays === 1 ? "" : "s"}
+              </p>
+            </div>
+          </div>
+        ) : (
+          <p className="rounded-xl border bg-muted/40 p-3 text-xs text-muted-foreground">
+            OPD invoice · bed charge is not applicable for OPD.
+          </p>
+        )}
+
         <Field
-          label="OPD / session fee"
-          htmlFor="complete-opd-fee"
-          hint={`Base OPD visit or package fee in ${currency}.`}
+          label="Billing / completion date (BS)"
+          htmlFor="opd-complete-date"
+          hint="Nepali calendar date · changing this automatically updates OPD duration."
         >
-          <Input
-            id="complete-opd-fee"
-            type="number"
-            inputMode="decimal"
-            min={0}
-            step="0.01"
-            value={sessionFee}
-            onChange={(e) => setSessionFee(e.target.value)}
+          <NepaliDateInput
+            value={completedAt}
+            min={startedAt ?? undefined}
+            max={todayISO()}
+            onChange={(nextAd) => setCompletedAt(nextAd)}
           />
         </Field>
 
         <div className="space-y-2 rounded-xl border border-border bg-secondary/30 p-3">
-          <p className="text-xs font-semibold">Extra services (Ortho, Sports, modalities)</p>
-          <div className="flex gap-2">
-            <select
-              value={addServiceId}
-              onChange={(e) => setAddServiceId(e.target.value)}
-              className="h-9 flex-1 rounded-lg border border-input bg-background px-2.5 text-xs"
-            >
-              <option value="">Select extra service to add…</option>
-              {services.map((svc) => (
-                <option key={svc.id} value={svc.id}>
-                  {svc.name} ({money(Number(svc.rate), currency)})
-                </option>
-              ))}
-            </select>
-            <Button
-              type="button"
-              size="sm"
-              disabled={!addServiceId || addItem.isPending}
-              onClick={() => {
-                if (!addServiceId) return;
-                addItem.mutate({
-                  patientId,
-                  itemType: "service",
-                  serviceId: addServiceId,
-                  quantity: 1,
-                });
-              }}
-            >
-              <Plus className="size-3.5" /> Add
-            </Button>
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-semibold">OPD services & items used</p>
+            <span className="text-xs font-bold tabular-nums">
+              {money(effectiveOpdFee, currency)}
+            </span>
           </div>
+          {services.length > 0 && (
+            <div className="flex gap-2">
+              <select
+                value={addServiceId}
+                onChange={(e) => setAddServiceId(e.target.value)}
+                disabled={staffBlockedForEarlyStop}
+                className="h-9 flex-1 rounded-lg border border-input bg-background px-2.5 text-xs"
+              >
+                <option value="">Select service to include…</option>
+                {services.map((svc) => (
+                  <option key={svc.id} value={svc.id}>
+                    {svc.name} ({money(Number(svc.rate), currency)})
+                  </option>
+                ))}
+              </select>
+              <Button
+                type="button"
+                size="sm"
+                disabled={!addServiceId || addItem.isPending || staffBlockedForEarlyStop}
+                onClick={() => {
+                  if (!addServiceId) return;
+                  addItem.mutate({
+                    patientId,
+                    itemType: "service",
+                    serviceId: addServiceId,
+                    quantity: 1,
+                  });
+                }}
+              >
+                <Plus className="size-3.5" /> Add
+              </Button>
+            </div>
+          )}
 
           {unbilledItems.length > 0 && (
-            <ul className="mt-2 space-y-1 border-t border-border/60 pt-2 text-xs">
+            <ul className="space-y-1 border-t border-border/60 pt-2 text-xs">
               {unbilledItems.map((item) => (
-                <li key={item.id} className="flex justify-between">
-                  <span>
+                <li key={item.id} className="flex items-center justify-between gap-2">
+                  <span className="truncate">
                     {item.itemName} ×{item.quantity}
                   </span>
-                  <span className="font-medium tabular-nums">
-                    {money(Number(item.lineTotal), currency)}
-                  </span>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="font-medium tabular-nums">
+                      {money(Number(item.lineTotal), currency)}
+                    </span>
+                    {isOwner && deleteItemMutation && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          deleteItemMutation.mutate({
+                            id: item.id,
+                            itemId: item.id,
+                            patientId,
+                            itemName: item.itemName,
+                          } as Parameters<typeof deleteItemMutation.mutate>[0])
+                        }
+                        disabled={deleteItemMutation.isPending}
+                        aria-label={`Delete ${item.itemName}`}
+                        title={`Delete ${item.itemName}`}
+                        className="rounded p-1 text-muted-foreground transition hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </li>
               ))}
             </ul>
@@ -762,7 +1036,11 @@ export function CompleteOpdDialog({
         </div>
 
         <div className="grid grid-cols-2 gap-3">
-          <Field label="Other charges" htmlFor="opd-bill-other" hint={currency}>
+          <Field
+            label="Other services charges"
+            htmlFor="opd-bill-other"
+            hint={`Total additional charges (${currency})`}
+          >
             <Input
               id="opd-bill-other"
               type="number"
@@ -771,6 +1049,7 @@ export function CompleteOpdDialog({
               step="0.01"
               value={otherCharges}
               onChange={(e) => setOtherCharges(e.target.value)}
+              disabled={staffBlockedForEarlyStop}
             />
           </Field>
           <Field label="Discount" htmlFor="opd-bill-disc" hint={currency}>
@@ -782,45 +1061,60 @@ export function CompleteOpdDialog({
               step="0.01"
               value={discount}
               onChange={(e) => setDiscount(e.target.value)}
+              disabled={staffBlockedForEarlyStop}
             />
           </Field>
         </div>
 
-        <Field label="Bill note" htmlFor="opd-bill-notes" hint="Shown on the OPD invoice.">
+        <Field label="Bill note" htmlFor="opd-bill-notes" hint="Shown on the printed OPD invoice.">
           <Textarea
             id="opd-bill-notes"
             rows={2}
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
-            placeholder="Optional summary of OPD treatment & extra services"
+            placeholder="Optional summary of OPD treatment & services"
+            disabled={staffBlockedForEarlyStop}
           />
         </Field>
 
-        <div className="rounded-xl border bg-card p-3.5 text-xs">
-          <p className="text-caption mb-2 flex items-center gap-1.5">
-            <BadgeIndianRupee className="size-3.5" /> OPD Bill preview
+        <div className="rounded-xl border bg-card p-3.5">
+          <p className="text-caption mb-2.5 flex items-center gap-1.5">
+            <BadgeIndianRupee className="size-3.5" /> OPD Bill invoice preview
           </p>
-          <dl className="space-y-1.5">
-            <div className="flex justify-between">
-              <dt className="text-muted-foreground">Session / package fee</dt>
-              <dd className="font-medium tabular-nums">{money(baseFee, currency)}</dd>
-            </div>
-            {unbilledExtraServicesTotal > 0 && (
+          <dl className="space-y-1.5 text-xs">
+            {unbilledItems.length > 0 ? (
+              unbilledItems.map((item) => (
+                <div key={item.id} className="flex justify-between">
+                  <dt className="text-muted-foreground">
+                    {item.itemName} ×{item.quantity}
+                  </dt>
+                  <dd className="font-medium tabular-nums">
+                    {money(Number(item.lineTotal), currency)}
+                  </dd>
+                </div>
+              ))
+            ) : (
+              effectiveOpdFee > 0 && (
+                <div className="flex justify-between">
+                  <dt className="text-muted-foreground">Logged OPD services / fee</dt>
+                  <dd className="font-medium tabular-nums">
+                    {money(effectiveOpdFee, currency)}
+                  </dd>
+                </div>
+              )
+            )}
+            {otherChargesNum > 0 && (
               <div className="flex justify-between">
-                <dt className="text-muted-foreground">Extra OPD services</dt>
-                <dd className="font-medium tabular-nums">+{money(unbilledExtraServicesTotal, currency)}</dd>
+                <dt className="text-muted-foreground">Other services charges</dt>
+                <dd className="font-medium tabular-nums">
+                  {money(otherChargesNum, currency)}
+                </dd>
               </div>
             )}
-            {(Number(otherCharges) || 0) > 0 && (
-              <div className="flex justify-between">
-                <dt className="text-muted-foreground">Other charges</dt>
-                <dd className="font-medium tabular-nums">{money(Number(otherCharges), currency)}</dd>
-              </div>
-            )}
-            {(Number(discount) || 0) > 0 && (
+            {discountNum > 0 && (
               <div className="flex justify-between text-emerald-700">
                 <dt>Discount</dt>
-                <dd className="font-medium tabular-nums">−{money(Number(discount), currency)}</dd>
+                <dd className="font-medium tabular-nums">−{money(discountNum, currency)}</dd>
               </div>
             )}
             <div className="flex justify-between border-t border-border/60 pt-1.5">
@@ -830,7 +1124,9 @@ export function CompleteOpdDialog({
             {advanceDeducted > 0 && (
               <div className="flex justify-between text-emerald-700">
                 <dt>Advance</dt>
-                <dd className="font-semibold tabular-nums">−{money(advanceDeducted, currency)}</dd>
+                <dd className="font-semibold tabular-nums">
+                  −{money(advanceDeducted, currency)}
+                </dd>
               </div>
             )}
             <div className="mt-1 flex items-baseline justify-between border-t pt-2">
@@ -852,16 +1148,16 @@ export function CompleteOpdDialog({
   );
 }
 
-// ── IPD admission ───────────────────────────────────────────────────────────
+// ── IPD admission (room + with/without food only; charges entered at discharge)
 
 export function AdmitDialog({
   open,
   onClose,
   patientId,
   patientName,
-  currency,
-  defaultRateWithFood,
-  defaultRateWithoutFood,
+  currency: _currency,
+  defaultRateWithFood: _defaultRateWithFood,
+  defaultRateWithoutFood: _defaultRateWithoutFood,
   canManageRoomOptions = true,
   onDone,
 }: {
@@ -880,13 +1176,10 @@ export function AdmitDialog({
   const [selectedRoomId, setSelectedRoomId] = useState<string>(() => loadRoomOptions()[0]?.id ?? "");
   const [manageRoomsOpen, setManageRoomsOpen] = useState(false);
   const [newRoomLabel, setNewRoomLabel] = useState("");
-  const [newRoomRate, setNewRoomRate] = useState("");
 
   const [food, setFood] = useState<"with" | "without">("without");
   const [visitorFood, setVisitorFood] = useState(false);
   const [admittedAt, setAdmittedAt] = useState(todayISO());
-  const [rate, setRate] = useState("");
-  const [foodRate, setFoodRate] = useState("");
   const [bed, setBed] = useState("");
   const [notes, setNotes] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -895,24 +1188,21 @@ export function AdmitDialog({
     persistRoomOptions(roomOptions);
   }, [roomOptions]);
 
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setAdmittedAt(todayISO());
+    setFood("without");
+    setVisitorFood(false);
+    setBed("");
+    setNotes("");
+    setManageRoomsOpen(false);
+  }, [open, patientId]);
+
   const selectedRoom = useMemo(
     () => roomOptions.find((r) => r.id === selectedRoomId) ?? roomOptions[0] ?? null,
     [roomOptions, selectedRoomId],
   );
-
-  const suggestedRate =
-    selectedRoom && selectedRoom.ratePerDay > 0
-      ? selectedRoom.ratePerDay
-      : food === "with"
-        ? defaultRateWithFood
-        : defaultRateWithoutFood;
-
-  const rateValue = rate === "" ? (suggestedRate ? String(suggestedRate) : "") : rate;
-
-  function handleSelectRoom(option: RoomTypeOption) {
-    setSelectedRoomId(option.id);
-    setRate(option.ratePerDay > 0 ? String(option.ratePerDay) : "");
-  }
 
   function handleAddRoomOption() {
     const trimmed = newRoomLabel.trim();
@@ -925,14 +1215,11 @@ export function AdmitDialog({
     const created: RoomTypeOption = {
       id,
       label: trimmed,
-      ratePerDay: Math.max(0, Number(newRoomRate) || 0),
     };
     const next = [...roomOptions, created];
     setRoomOptions(next);
     setSelectedRoomId(created.id);
-    setRate(created.ratePerDay > 0 ? String(created.ratePerDay) : "");
     setNewRoomLabel("");
-    setNewRoomRate("");
   }
 
   function handleRemoveRoomOption(id: string) {
@@ -941,7 +1228,6 @@ export function AdmitDialog({
     setRoomOptions(next);
     if (selectedRoomId === id && next[0]) {
       setSelectedRoomId(next[0].id);
-      setRate(next[0].ratePerDay > 0 ? String(next[0].ratePerDay) : "");
     }
   }
 
@@ -953,8 +1239,6 @@ export function AdmitDialog({
         utils.dashboard.clinic.invalidate(),
         utils.reports.clinicSummary.invalidate(),
       ]);
-      setRate("");
-      setFoodRate("");
       setVisitorFood(false);
       setBed("");
       setNotes("");
@@ -965,27 +1249,14 @@ export function AdmitDialog({
     onError: (e) => setError(e.message),
   });
 
-  const singleFoodRate = food === "with" ? Number(foodRate) || 0 : 0;
-  const effectiveFoodRatePerDay =
-    food === "with" ? singleFoodRate * (visitorFood ? 2 : 1) : 0;
-
   const days = billingDays(admittedAt, todayISO());
-  const preview = calcBill({
-    days: 1,
-    ratePerDay: Number(rateValue) || 0,
-    foodIncluded: food === "with",
-    foodRatePerDay: effectiveFoodRatePerDay,
-    opdFee: 0,
-    otherCharges: 0,
-    discount: 0,
-  });
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       title="Admit to IPD"
-      description={`${patientName} · in-patient admission`}
+      description={`${patientName} · select room & food option (charges set at discharge)`}
       footer={
         <div className="flex gap-2">
           <Button variant="ghost" className="flex-1" onClick={onClose} disabled={admit.isPending}>
@@ -1012,7 +1283,7 @@ export function AdmitDialog({
                   : "";
               const finalNotes =
                 food === "with" && visitorFood
-                  ? [baseNotes, "Food: Patient + Visitor (2 persons/day)", VISITOR_FOOD_TAG]
+                  ? [baseNotes, "Food: Patient + Visitor", VISITOR_FOOD_TAG]
                       .filter(Boolean)
                       .join(" · ")
                   : baseNotes || null;
@@ -1021,17 +1292,21 @@ export function AdmitDialog({
                 patientId,
                 admittedAt,
                 roomType,
-                ratePerDay: Number(rateValue) || 0,
+                ratePerDay: 0,
                 foodIncluded: food === "with",
-                foodRatePerDay: effectiveFoodRatePerDay,
+                foodRatePerDay: 0,
                 visitorFood: food === "with" && visitorFood,
                 bedWard: finalBedWard,
                 admittingNotes: finalNotes,
               } as Parameters<typeof admit.mutate>[0]);
             }}
           >
-            {admit.isPending ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
-            Admit patient
+            {admit.isPending ? (
+              <Loader2 className="size-4 animate-spin" />
+            ) : (
+              <Check className="size-4" />
+            )}
+            Save admission
           </Button>
         </div>
       }
@@ -1061,7 +1336,7 @@ export function AdmitDialog({
                 <button
                   key={option.id}
                   type="button"
-                  onClick={() => handleSelectRoom(option)}
+                  onClick={() => setSelectedRoomId(option.id)}
                   className={cn(
                     "flex flex-col justify-between rounded-xl border p-2.5 text-left transition",
                     isSelected
@@ -1072,8 +1347,8 @@ export function AdmitDialog({
                   <span className="text-xs font-bold leading-snug text-foreground">
                     {option.label}
                   </span>
-                  <span className="mt-1 text-[11px] font-medium tabular-nums text-muted-foreground">
-                    {option.ratePerDay > 0 ? `${money(option.ratePerDay, currency)} / day` : "Custom rate"}
+                  <span className="mt-1 text-[11px] font-medium text-muted-foreground">
+                    Room rate set at discharge
                   </span>
                 </button>
               );
@@ -1082,38 +1357,21 @@ export function AdmitDialog({
 
           {canManageRoomOptions && manageRoomsOpen && (
             <div className="space-y-3 rounded-xl border border-dashed border-border bg-secondary/30 p-3">
-              <p className="text-xs font-semibold text-foreground">
-                Add new room option (Owner)
-              </p>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                <div className="sm:col-span-2">
-                  <Input
-                    value={newRoomLabel}
-                    onChange={(e) => setNewRoomLabel(e.target.value)}
-                    placeholder="e.g. AC with attach bathroom"
-                    className="h-9 rounded-lg bg-background text-xs"
-                  />
-                </div>
-                <div>
-                  <Input
-                    type="number"
-                    min={0}
-                    step="0.01"
-                    value={newRoomRate}
-                    onChange={(e) => setNewRoomRate(e.target.value)}
-                    placeholder="Rate / day"
-                    className="h-9 rounded-lg bg-background text-xs"
-                  />
-                </div>
-              </div>
-              <div className="flex justify-end">
+              <p className="text-xs font-semibold text-foreground">Add new room option</p>
+              <div className="flex gap-2">
+                <Input
+                  value={newRoomLabel}
+                  onChange={(e) => setNewRoomLabel(e.target.value)}
+                  placeholder="e.g. AC with attach bathroom"
+                  className="h-9 flex-1 rounded-lg bg-background text-xs"
+                />
                 <Button
                   type="button"
                   size="sm"
                   onClick={handleAddRoomOption}
-                  className="h-8 rounded-lg px-3 text-xs"
+                  className="h-9 rounded-lg px-3 text-xs"
                 >
-                  <Plus className="size-3.5" /> Add room option
+                  <Plus className="size-3.5" /> Add
                 </Button>
               </div>
 
@@ -1126,12 +1384,7 @@ export function AdmitDialog({
                     key={opt.id}
                     className="flex items-center justify-between rounded-lg bg-background px-2.5 py-1.5 text-xs"
                   >
-                    <span className="font-medium">
-                      {opt.label}{" "}
-                      <span className="text-muted-foreground">
-                        ({money(opt.ratePerDay, currency)}/day)
-                      </span>
-                    </span>
+                    <span className="font-medium">{opt.label}</span>
                     {roomOptions.length > 1 && (
                       <button
                         type="button"
@@ -1148,7 +1401,10 @@ export function AdmitDialog({
           )}
         </div>
 
-        <Field label="Food facility" hint="Billed per admitted day. Food can only be chosen at admission.">
+        <Field
+          label="Food facility"
+          hint="Choose whether food is included or not. Rates are entered at discharge."
+        >
           <Segmented
             value={food}
             onChange={(v) => {
@@ -1156,7 +1412,6 @@ export function AdmitDialog({
               if (v === "without") {
                 setVisitorFood(false);
               }
-              setRate("");
             }}
             options={[
               { value: "without", label: "Without food", hint: "Room only" },
@@ -1168,7 +1423,7 @@ export function AdmitDialog({
         {food === "with" && (
           <div className="space-y-2.5 rounded-xl border border-amber-200 bg-amber-50/70 p-3">
             <p className="flex items-center gap-1.5 text-xs font-semibold text-amber-800">
-              <UtensilsCrossed className="size-3.5" /> Food is charged per day, on top of the room rate
+              <UtensilsCrossed className="size-3.5" /> Food option selected
             </p>
             <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-amber-200/80 bg-background/90 p-2.5 text-xs transition hover:bg-background">
               <input
@@ -1183,60 +1438,17 @@ export function AdmitDialog({
                   Visitor (guardian) also taking food
                 </span>
                 <span className="mt-0.5 block text-[11px] text-muted-foreground">
-                  Applies food rate for 2 persons/day ({money(singleFoodRate, currency)} patient +{" "}
-                  {money(singleFoodRate, currency)} visitor ={" "}
-                  <strong className="text-foreground">
-                    {money(effectiveFoodRatePerDay, currency)}/day
-                  </strong>
-                  ) and lists &ldquo;Food for visitor&rdquo; separately on the bill.
+                  Food rate for patient and visitor will be entered when issuing the bill.
                 </span>
               </span>
             </label>
           </div>
         )}
 
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="Room rate / day" htmlFor="adm-rate" hint={currency}>
-            <Input
-              id="adm-rate"
-              type="number"
-              inputMode="decimal"
-              min={0}
-              step="0.01"
-              value={rateValue}
-              onChange={(e) => setRate(e.target.value)}
-              placeholder="0"
-            />
-          </Field>
-          <Field
-            label="Food rate / day (per person)"
-            htmlFor="adm-food"
-            hint={
-              food === "with"
-                ? visitorFood
-                  ? `2 persons = ${money(effectiveFoodRatePerDay, currency)}/day`
-                  : currency
-                : "Not applicable"
-            }
-          >
-            <Input
-              id="adm-food"
-              type="number"
-              inputMode="decimal"
-              min={0}
-              step="0.01"
-              value={foodRate}
-              onChange={(e) => setFoodRate(e.target.value)}
-              placeholder="0"
-              disabled={food !== "with"}
-            />
-          </Field>
-        </div>
-
         <Field
           label="Admission date (BS)"
           htmlFor="adm-date"
-          hint={`Nepali calendar date · Today = day ${days}.`}
+          hint={`Nepali calendar date · Day count starts at day ${days} today.`}
         >
           <NepaliDateInput
             value={admittedAt}
@@ -1245,8 +1457,13 @@ export function AdmitDialog({
           />
         </Field>
 
-        <Field label="Bed / ward" htmlFor="adm-bed" hint="Optional — helps the ward find the patient.">
-          <Input id="adm-bed" value={bed} onChange={(e) => setBed(e.target.value)} placeholder="e.g. Bed 3 · Physio ward" />
+        <Field label="Bed / ward" htmlFor="adm-bed" hint="Optional — helps locate the patient.">
+          <Input
+            id="adm-bed"
+            value={bed}
+            onChange={(e) => setBed(e.target.value)}
+            placeholder="e.g. Bed 3 · Physio ward"
+          />
         </Field>
 
         <Field label="Admitting notes" htmlFor="adm-notes" hint="Diagnosis, precautions, plan.">
@@ -1259,27 +1476,29 @@ export function AdmitDialog({
           />
         </Field>
 
-        <div className="rounded-xl border bg-secondary/50 p-3.5">
-          <p className="text-caption mb-2">Charged per day</p>
-          <div className="flex items-baseline justify-between">
-            <span className="text-xs text-muted-foreground">
-              {selectedRoom ? selectedRoom.label : "Room"}
-              {food === "with" ? (visitorFood ? " + food (patient & visitor)" : " + food") : ""}
-            </span>
-            <span className="font-display text-lg font-bold">
-              {money(preview.subtotal, currency)}
-              <span className="text-xs font-medium text-muted-foreground"> / day</span>
-            </span>
-          </div>
+        <div className="rounded-xl border bg-secondary/50 p-3 text-xs text-muted-foreground">
+          Selected: <strong className="text-foreground">{selectedRoom?.label ?? "Room"}</strong> ·{" "}
+          <strong className="text-foreground">
+            {food === "with"
+              ? visitorFood
+                ? "With food (Patient + Visitor)"
+                : "With food"
+              : "Without food"}
+          </strong>
+          . Bed rate and daily service charges are entered at discharge.
         </div>
 
-        {error && <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">{error}</p>}
+        {error && (
+          <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">
+            {error}
+          </p>
+        )}
       </div>
     </Modal>
   );
 }
 
-// ── Discharge ───────────────────────────────────────────────────────────────
+// ── Discharge & Issue Bill (auto days, room rate & service charges input here)
 
 export function DischargeDialog({
   open,
@@ -1290,9 +1509,9 @@ export function DischargeDialog({
   admittedAt,
   ratePerDay,
   foodIncluded,
-  foodRatePerDay,
-  visitorFood: visitorFoodProp,
-  admittingNotes,
+  foodRatePerDay: _foodRatePerDay,
+  visitorFood: _visitorFoodProp,
+  admittingNotes: _admittingNotes,
   opdTotal,
   onDone,
 }: {
@@ -1312,18 +1531,14 @@ export function DischargeDialog({
 }) {
   const utils = trpc.useUtils();
   const patientQuery = trpc.patients.get.useQuery({ id: patientId }, { enabled: open });
-
-  const initialVisitorFood = useMemo(() => {
-    if (typeof visitorFoodProp === "boolean") return visitorFoodProp;
-    const raw = patientQuery.data as Record<string, any> | undefined;
-    const adm = raw?.admission ?? raw?.patient?.admission;
-    if (typeof adm?.visitorFood === "boolean") return adm.visitorFood;
-    const noteText = String(admittingNotes ?? adm?.admittingNotes ?? "");
-    return noteText.includes(VISITOR_FOOD_TAG);
-  }, [visitorFoodProp, admittingNotes, patientQuery.data]);
+  const unbilledQuery = trpc.opd.listUnbilledItems.useQuery({ patientId }, { enabled: open });
+  const servicesQuery = trpc.opd.listServices.useQuery(undefined, { enabled: open });
 
   const [dischargedAt, setDischargedAt] = useState(todayISO());
-  const [visitorFood, setVisitorFood] = useState<boolean>(initialVisitorFood);
+  const [roomRateInput, setRoomRateInput] = useState(
+    ratePerDay && ratePerDay > 0 ? String(ratePerDay) : "",
+  );
+  const [addServiceId, setAddServiceId] = useState("");
   const [other, setOther] = useState("0");
   const [discount, setDiscount] = useState("0");
   const [notes, setNotes] = useState("");
@@ -1331,9 +1546,24 @@ export function DischargeDialog({
 
   useEffect(() => {
     if (open) {
-      setVisitorFood(initialVisitorFood);
+      setError(null);
+      setDischargedAt(todayISO());
+      setRoomRateInput(ratePerDay && ratePerDay > 0 ? String(ratePerDay) : "");
+      setOther("0");
+      setDiscount("0");
+      setNotes("");
+      setAddServiceId("");
     }
-  }, [open, initialVisitorFood]);
+  }, [open, patientId, ratePerDay]);
+
+  const unbilledItems = unbilledQuery.data ?? [];
+  const services = useMemo(
+    () =>
+      (servicesQuery.data ?? []).filter(
+        (svc) => !/\b(bed|room\s*charge|ward\s*charge|ipd\s*room)\b/i.test(svc.name),
+      ),
+    [servicesQuery.data],
+  );
 
   const advanceReceipts = useMemo(() => {
     const list = (patientQuery.data?.receipts ?? []).filter(
@@ -1349,29 +1579,34 @@ export function DischargeDialog({
     [advanceReceipts],
   );
 
-  const storedFoodRate = Number(foodRatePerDay) || 0;
-  const perPersonFoodRate =
-    initialVisitorFood && storedFoodRate > 0 ? round2(storedFoodRate / 2) : storedFoodRate;
-  const activeFoodRatePerDay = foodIncluded
-    ? round2(perPersonFoodRate * (visitorFood ? 2 : 1))
-    : 0;
-
   const days = admittedAt ? billingDays(admittedAt, dischargedAt) : 0;
+  const effectiveRoomRate = Math.max(0, Number(roomRateInput) || 0);
+  const extraServicesCharges = Math.max(0, Number(other) || 0);
+  const discountNum = Math.max(0, Number(discount) || 0);
+
   const totals = calcBill({
     days,
-    ratePerDay: ratePerDay ?? 0,
-    foodIncluded: !!foodIncluded,
-    foodRatePerDay: activeFoodRatePerDay,
+    ratePerDay: effectiveRoomRate,
+    foodIncluded: false,
+    foodRatePerDay: 0,
     opdFee: opdTotal ?? 0,
-    otherCharges: Number(other) || 0,
-    discount: Number(discount) || 0,
+    otherCharges: extraServicesCharges,
+    discount: discountNum,
   });
-
-  const patientFoodTotal = foodIncluded ? round2(days * perPersonFoodRate) : 0;
-  const visitorFoodTotal = foodIncluded && visitorFood ? round2(days * perPersonFoodRate) : 0;
 
   const advanceDeducted = round2(Math.min(totals.total, availableAdvanceTotal));
   const netPayable = dueOf(totals.total, advanceDeducted);
+
+  const addItem = trpc.opd.addItem.useMutation({
+    onSuccess: async () => {
+      setAddServiceId("");
+      await Promise.all([
+        utils.opd.listUnbilledItems.invalidate({ patientId }),
+        utils.patients.get.invalidate({ id: patientId }),
+      ]);
+    },
+    onError: (e) => setError(e.message),
+  });
 
   const discharge = trpc.bills.discharge.useMutation({
     onSuccess: async (res) => {
@@ -1394,7 +1629,7 @@ export function DischargeDialog({
       open={open}
       onClose={onClose}
       title="Discharge & issue bill"
-      description={`${patientName} · the bill is created when you confirm`}
+      description={`${patientName} · enter bed rate and service charges for ${days} day${days === 1 ? "" : "s"}`}
       footer={
         <div className="flex gap-2">
           <Button variant="ghost" className="flex-1" onClick={onClose} disabled={discharge.isPending}>
@@ -1405,24 +1640,23 @@ export function DischargeDialog({
             disabled={discharge.isPending}
             onClick={() => {
               setError(null);
-              const trimmedNotes = notes.trim();
-              const finalNotes =
-                foodIncluded && visitorFood
-                  ? [trimmedNotes, VISITOR_FOOD_TAG].filter(Boolean).join(" ")
-                  : trimmedNotes || null;
-
               discharge.mutate({
                 patientId,
                 dischargedAt,
-                otherCharges: Number(other) || 0,
-                discount: Number(discount) || 0,
-                visitorFood: Boolean(foodIncluded && visitorFood),
-                foodRatePerDay: activeFoodRatePerDay,
-                notes: finalNotes,
+                ratePerDay: effectiveRoomRate,
+                otherCharges: extraServicesCharges,
+                discount: discountNum,
+                visitorFood: false,
+                foodRatePerDay: 0,
+                notes: notes.trim() || null,
               } as Parameters<typeof discharge.mutate>[0]);
             }}
           >
-            {discharge.isPending ? <Loader2 className="size-4 animate-spin" /> : <ReceiptText className="size-4" />}
+            {discharge.isPending ? (
+              <Loader2 className="size-4 animate-spin" />
+            ) : (
+              <ReceiptText className="size-4" />
+            )}
             Discharge & bill
           </Button>
         </div>
@@ -1439,7 +1673,7 @@ export function DischargeDialog({
               </p>
             </div>
             <div className="rounded-xl border bg-primary/5 p-3">
-              <p className="text-caption">Days charged</p>
+              <p className="text-caption">Bed days (automatic)</p>
               <p className="font-display mt-0.5 text-lg leading-none font-bold text-primary">
                 {days} day{days === 1 ? "" : "s"}
               </p>
@@ -1447,14 +1681,14 @@ export function DischargeDialog({
           </div>
         ) : (
           <p className="rounded-xl border bg-muted/40 p-3 text-xs text-muted-foreground">
-            No active admission — this will bill the OPD visits only.
+            No active admission — this will bill the logged services only.
           </p>
         )}
 
         <Field
           label="Discharge date (BS)"
           htmlFor="dc-date"
-          hint="Nepali calendar date · changing this recalculates the days charged."
+          hint="Nepali calendar date · changing this automatically recalculates bed days."
         >
           <NepaliDateInput
             value={dischargedAt}
@@ -1464,38 +1698,113 @@ export function DischargeDialog({
           />
         </Field>
 
-        {foodIncluded && (
-          <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/70 p-3 text-xs transition hover:bg-amber-50">
-            <input
-              type="checkbox"
-              checked={visitorFood}
-              onChange={(e) => setVisitorFood(e.target.checked)}
-              className="mt-0.5 size-4 rounded border-input accent-primary"
+        {admittedAt && (
+          <Field
+            label="Room / bed rate per day"
+            htmlFor="dc-room-rate"
+            hint={`Multiplied by ${days} day${days === 1 ? "" : "s"} in ${currency}.`}
+          >
+            <Input
+              id="dc-room-rate"
+              type="number"
+              inputMode="decimal"
+              min={0}
+              step="0.01"
+              value={roomRateInput}
+              onChange={(e) => setRoomRateInput(e.target.value)}
+              placeholder="Enter room rate / day"
             />
-            <span className="min-w-0 flex-1">
-              <span className="flex items-center gap-1.5 font-semibold text-amber-900">
-                <Users className="size-3.5 text-amber-700" />
-                Visitor (guardian) also took food
-              </span>
-              <span className="mt-0.5 block text-[11px] text-amber-800/90">
-                Applies food rate ({money(perPersonFoodRate, currency)}/day) for 2 persons and
-                shows &ldquo;Food for visitor&rdquo; separately on the bill.
-              </span>
-            </span>
-          </label>
+          </Field>
         )}
 
+        <div className="space-y-2 rounded-xl border border-border bg-secondary/30 p-3">
+          <p className="text-xs font-semibold">Services used by patient</p>
+          {services.length > 0 && (
+            <div className="flex gap-2">
+              <select
+                value={addServiceId}
+                onChange={(e) => setAddServiceId(e.target.value)}
+                className="h-9 flex-1 rounded-lg border border-input bg-background px-2.5 text-xs"
+              >
+                <option value="">Select service to include…</option>
+                {services.map((svc) => (
+                  <option key={svc.id} value={svc.id}>
+                    {svc.name} ({money(Number(svc.rate), currency)})
+                  </option>
+                ))}
+              </select>
+              <Button
+                type="button"
+                size="sm"
+                disabled={!addServiceId || addItem.isPending}
+                onClick={() => {
+                  if (!addServiceId) return;
+                  addItem.mutate({
+                    patientId,
+                    itemType: "service",
+                    serviceId: addServiceId,
+                    quantity: 1,
+                  });
+                }}
+              >
+                <Plus className="size-3.5" /> Add
+              </Button>
+            </div>
+          )}
+
+          {unbilledItems.length > 0 && (
+            <ul className="space-y-1 border-t border-border/60 pt-2 text-xs">
+              {unbilledItems.map((item) => (
+                <li key={item.id} className="flex justify-between">
+                  <span>
+                    {item.itemName} ×{item.quantity}
+                  </span>
+                  <span className="font-medium tabular-nums">
+                    {money(Number(item.lineTotal), currency)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
         <div className="grid grid-cols-2 gap-3">
-          <Field label="Other charges" htmlFor="dc-other" hint={currency}>
-            <Input id="dc-other" type="number" inputMode="decimal" min={0} step="0.01" value={other} onChange={(e) => setOther(e.target.value)} />
+          <Field
+            label="Other services charges"
+            htmlFor="dc-other"
+            hint={`Total charges for services used (${currency})`}
+          >
+            <Input
+              id="dc-other"
+              type="number"
+              inputMode="decimal"
+              min={0}
+              step="0.01"
+              value={other}
+              onChange={(e) => setOther(e.target.value)}
+            />
           </Field>
           <Field label="Discount" htmlFor="dc-disc" hint={currency}>
-            <Input id="dc-disc" type="number" inputMode="decimal" min={0} step="0.01" value={discount} onChange={(e) => setDiscount(e.target.value)} />
+            <Input
+              id="dc-disc"
+              type="number"
+              inputMode="decimal"
+              min={0}
+              step="0.01"
+              value={discount}
+              onChange={(e) => setDiscount(e.target.value)}
+            />
           </Field>
         </div>
 
         <Field label="Bill note" htmlFor="dc-notes" hint="Shown on the printed bill.">
-          <Textarea id="dc-notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" />
+          <Textarea
+            id="dc-notes"
+            rows={2}
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            placeholder="Optional"
+          />
         </Field>
 
         <div className="rounded-xl border bg-card p-3.5">
@@ -1505,42 +1814,28 @@ export function DischargeDialog({
           <dl className="space-y-1.5 text-xs">
             {admittedAt && (
               <div className="flex justify-between">
-                <dt className="text-muted-foreground">Room ({days} × {money(ratePerDay ?? 0, currency)})</dt>
+                <dt className="text-muted-foreground">
+                  Room / bed ({days} × {money(effectiveRoomRate, currency)})
+                </dt>
                 <dd className="font-medium tabular-nums">{money(totals.roomTotal, currency)}</dd>
-              </div>
-            )}
-            {foodIncluded && patientFoodTotal > 0 && (
-              <div className="flex justify-between">
-                <dt className="text-muted-foreground">
-                  Food — patient ({days} × {money(perPersonFoodRate, currency)})
-                </dt>
-                <dd className="font-medium tabular-nums">{money(patientFoodTotal, currency)}</dd>
-              </div>
-            )}
-            {foodIncluded && visitorFood && visitorFoodTotal > 0 && (
-              <div className="flex justify-between">
-                <dt className="text-muted-foreground">
-                  Food for visitor ({days} × {money(perPersonFoodRate, currency)})
-                </dt>
-                <dd className="font-medium tabular-nums">{money(visitorFoodTotal, currency)}</dd>
               </div>
             )}
             {(opdTotal ?? 0) > 0 && (
               <div className="flex justify-between">
-                <dt className="text-muted-foreground">OPD visits</dt>
+                <dt className="text-muted-foreground">Logged services / visits</dt>
                 <dd className="font-medium tabular-nums">{money(opdTotal ?? 0, currency)}</dd>
               </div>
             )}
-            {(Number(other) || 0) > 0 && (
+            {extraServicesCharges > 0 && (
               <div className="flex justify-between">
-                <dt className="text-muted-foreground">Other charges</dt>
-                <dd className="font-medium tabular-nums">{money(Number(other), currency)}</dd>
+                <dt className="text-muted-foreground">Other services charges</dt>
+                <dd className="font-medium tabular-nums">{money(extraServicesCharges, currency)}</dd>
               </div>
             )}
-            {(Number(discount) || 0) > 0 && (
+            {discountNum > 0 && (
               <div className="flex justify-between text-emerald-700">
                 <dt>Discount</dt>
-                <dd className="font-medium tabular-nums">−{money(Number(discount), currency)}</dd>
+                <dd className="font-medium tabular-nums">−{money(discountNum, currency)}</dd>
               </div>
             )}
             <div className="flex justify-between border-t border-border/60 pt-1.5">
@@ -1555,12 +1850,18 @@ export function DischargeDialog({
             )}
             <div className="mt-1 flex items-baseline justify-between border-t pt-2">
               <dt className="text-sm font-semibold">Net payable / due</dt>
-              <dd className="font-display text-lg font-bold tabular-nums">{money(netPayable, currency)}</dd>
+              <dd className="font-display text-lg font-bold tabular-nums">
+                {money(netPayable, currency)}
+              </dd>
             </div>
           </dl>
         </div>
 
-        {error && <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">{error}</p>}
+        {error && (
+          <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">
+            {error}
+          </p>
+        )}
       </div>
     </Modal>
   );

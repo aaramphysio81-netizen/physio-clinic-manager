@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useParams } from "wouter";
 import { ArrowLeft, CheckCircle2, Loader2, Printer, Trash2, Wallet, X } from "lucide-react";
 import { trpc } from "@/_core/trpc";
@@ -26,6 +26,67 @@ type BillOpdItem = {
   unitPrice: number;
   lineTotal: number;
 };
+
+type ParsedServiceDetail = {
+  name: string;
+  times: number;
+  amountLabel?: string;
+};
+
+function parseServicesFromText(rawText?: string | null): ParsedServiceDetail[] {
+  if (!rawText) return [];
+  const match = rawText.match(/Services:\s*([^\n·]+(?:\s*·\s*[^·\n]+)*)/i);
+  const sourceSegment = match ? match[1] : rawText;
+
+  const results: ParsedServiceDetail[] = [];
+  const parts = sourceSegment.split(/,\s*(?=[A-Za-z0-9\u0900-\u097F])/);
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const itemMatch = trimmed.match(/^(.+?)\s*[×x]\s*(\d+)(?:\s*\(([^)]+)\))?$/i);
+    if (itemMatch) {
+      results.push({
+        name: itemMatch[1].trim(),
+        times: Math.max(1, Number(itemMatch[2]) || 1),
+        amountLabel: itemMatch[3]?.trim(),
+      });
+    }
+  }
+  return results;
+}
+
+function mergeDuplicateItems(items: BillOpdItem[]): BillOpdItem[] {
+  const merged = new Map<string, BillOpdItem>();
+  for (const item of items) {
+    const cleanName = item.itemName.trim() || "Service";
+    const key = `${item.itemType}::${cleanName.toLowerCase()}`;
+    const qty = Math.max(1, Number(item.quantity) || 1);
+    const lineTotal = round2(Number(item.lineTotal) || 0);
+    const unitPrice = Number(item.unitPrice) || 0;
+
+    const existing = merged.get(key);
+    if (existing) {
+      const nextQty = existing.quantity + qty;
+      const nextTotal = round2(existing.lineTotal + lineTotal);
+      merged.set(key, {
+        ...existing,
+        itemName: cleanName,
+        quantity: nextQty,
+        lineTotal: nextTotal,
+        unitPrice: nextQty > 0 ? round2(nextTotal / nextQty) : unitPrice,
+      });
+    } else {
+      merged.set(key, {
+        ...item,
+        itemName: cleanName,
+        quantity: qty,
+        unitPrice,
+        lineTotal,
+      });
+    }
+  }
+  return [...merged.values()];
+}
 
 type ReceiptDialogProps = {
   open: boolean;
@@ -191,6 +252,18 @@ export default function BillView() {
     },
   });
 
+  const parsedFallbackServices = useMemo(() => {
+    if (!bill.data) return [];
+    const dataAny = bill.data as Record<string, any>;
+    const b = dataAny.bill ?? {};
+    const visits = Array.isArray(dataAny.opdVisits) ? dataAny.opdVisits : [];
+    const visitNotes = visits
+      .map((v: Record<string, any>) => String(v?.treatmentNotes ?? v?.notes ?? ""))
+      .join("\n");
+    const combinedText = [b?.notes, visitNotes].filter(Boolean).join("\n");
+    return parseServicesFromText(combinedText);
+  }, [bill.data]);
+
   if (bill.isLoading) {
     return (
       <div className="mx-auto max-w-2xl space-y-4">
@@ -229,10 +302,15 @@ export default function BillView() {
 
   const billAny = b as typeof b & {
     opdItems?: BillOpdItem[];
+    items?: BillOpdItem[];
   };
-  const opdItems = Array.isArray(billAny.opdItems) ? billAny.opdItems : [];
-  const packageItems = opdItems.filter((i) => i.itemType === "package");
-  const serviceItems = opdItems.filter((i) => i.itemType !== "package");
+  const opdItems = Array.isArray(billAny.opdItems)
+    ? billAny.opdItems
+    : Array.isArray(billAny.items)
+      ? billAny.items
+      : [];
+  const packageItems = mergeDuplicateItems(opdItems.filter((i) => i.itemType === "package"));
+  const serviceItems = mergeDuplicateItems(opdItems.filter((i) => i.itemType !== "package"));
   const accountedOpdItemsTotal = opdItems.reduce((sum, i) => sum + (Number(i.lineTotal) || 0), 0);
   const remainingOpdFee = Math.max(0, (Number(b.opdFee) || 0) - accountedOpdItemsTotal);
 
@@ -383,7 +461,7 @@ export default function BillView() {
               )}
               {packageItems.map((pkg) => (
                 <tr key={pkg.id}>
-                  <td className="py-2.5">OPD package · {pkg.itemName}</td>
+                  <td className="py-2.5">{pkg.itemName}</td>
                   <td className="py-2.5 text-right tabular-nums">{pkg.quantity}</td>
                   <td className="py-2.5 text-right tabular-nums">
                     {money(pkg.unitPrice, currency)}
@@ -395,7 +473,7 @@ export default function BillView() {
               ))}
               {serviceItems.map((svc) => (
                 <tr key={svc.id}>
-                  <td className="py-2.5">Extra OPD service · {svc.itemName}</td>
+                  <td className="py-2.5">{svc.itemName}</td>
                   <td className="py-2.5 text-right tabular-nums">{svc.quantity}</td>
                   <td className="py-2.5 text-right tabular-nums">
                     {money(svc.unitPrice, currency)}
@@ -407,12 +485,24 @@ export default function BillView() {
               ))}
               {remainingOpdFee > 0 && (
                 <tr>
-                  <td className="py-2.5">OPD / treatment visits</td>
-                  <td className="py-2.5 text-right tabular-nums">1</td>
-                  <td className="py-2.5 text-right tabular-nums">
+                  <td className="py-2.5">
+                    <div>OPD / treatment visits</div>
+                    {serviceItems.length === 0 && parsedFallbackServices.length > 0 && (
+                      <ul className="mt-1 space-y-0.5 text-xs text-muted-foreground">
+                        {parsedFallbackServices.map((item, idx) => (
+                          <li key={`${item.name}-${idx}`}>
+                            • {item.name} ×{item.times}
+                            {item.amountLabel ? ` (${item.amountLabel})` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </td>
+                  <td className="py-2.5 align-top text-right tabular-nums">1</td>
+                  <td className="py-2.5 align-top text-right tabular-nums">
                     {money(remainingOpdFee, currency)}
                   </td>
-                  <td className="py-2.5 text-right font-semibold tabular-nums">
+                  <td className="py-2.5 align-top text-right font-semibold tabular-nums">
                     {money(remainingOpdFee, currency)}
                   </td>
                 </tr>

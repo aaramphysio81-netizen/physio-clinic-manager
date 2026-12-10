@@ -68,13 +68,25 @@ export const EQUITY_CODE = "3000";
 export const REVENUE_CODE = "4000";
 export const EXPENSE_CODE = "5000";
 
+const BANK_METHODS = new Set([
+  "card",
+  "upi",
+  "bank",
+  "bank_transfer",
+  "transfer",
+  "fonepay",
+  "connectips",
+  "qr",
+]);
+
 /** Which cash/bank account a payment method lands in. */
 export function accountForMethod(method: string): string {
-  return method === "card" || method === "upi" || method === "bank" ? BANK_CODE : CASH_CODE;
+  const normalized = (method ?? "").trim().toLowerCase();
+  return BANK_METHODS.has(normalized) ? BANK_CODE : CASH_CODE;
 }
 
 export function accountForPaidFrom(paidFrom: string | null | undefined): string {
-  return paidFrom === "bank" ? BANK_CODE : CASH_CODE;
+  return (paidFrom ?? "").trim().toLowerCase() === "bank" ? BANK_CODE : CASH_CODE;
 }
 
 export const LIABILITY_KINDS = [

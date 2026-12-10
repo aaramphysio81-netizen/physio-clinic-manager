@@ -227,7 +227,7 @@ const MS_PER_DAY = 86_400_000;
 function parseAdToUtcMidnightMs(input: string | Date): number | null {
   if (input instanceof Date) {
     if (Number.isNaN(input.getTime())) return null;
-    return Date.UTC(input.getUTCFullYear(), input.getUTCMonth(), input.getUTCDate());
+    return Date.UTC(input.getFullYear(), input.getMonth(), input.getDate());
   }
   const trimmed = input.trim();
   const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -236,7 +236,7 @@ function parseAdToUtcMidnightMs(input: string | Date): number | null {
   }
   const parsed = new Date(trimmed);
   if (Number.isNaN(parsed.getTime())) return null;
-  return Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate());
+  return Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
 }
 
 export function adToBs(input: string | Date) {
@@ -247,7 +247,6 @@ export function adToBs(input: string | Date) {
   let year = ANCHOR_BS_YEAR;
 
   if (diffDays >= 0) {
-    // Align forward day offset so 2026-12-06 maps to 20 Mangsir 2083
     diffDays = Math.max(0, diffDays - 1);
     while (BS_MONTH_DAYS[year]) {
       const daysInYear = BS_MONTH_DAYS[year].reduce((a, b) => a + b, 0);
@@ -335,6 +334,17 @@ export function bsToAd(year: number, month: number, day: number): string | null 
   const m = String(adDate.getUTCMonth() + 1).padStart(2, "0");
   const d = String(adDate.getUTCDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
+}
+
+/** Convert a BS date range into inclusive AD start/end ISO strings (`YYYY-MM-DD`). */
+export function bsRangeToAd(
+  start: { year: number; month: number; day: number },
+  end: { year: number; month: number; day: number },
+): { fromAd: string | null; toAd: string | null } {
+  return {
+    fromAd: bsToAd(start.year, start.month, start.day),
+    toAd: bsToAd(end.year, end.month, end.day),
+  };
 }
 
 /** Returns the 1 Shrawan (month 4, day 1) AD start date for a BS fiscal year code like "2084/85". */
@@ -473,7 +483,8 @@ export function getPatientPackageStatus(
   fallbackStartDate?: unknown,
   todayStr: string = todayISO(),
 ): ActivePackageStatus {
-  for (const pkg of packages) {
+  for (let idx = 0; idx < packages.length; idx += 1) {
+    const pkg = packages[idx];
     const pkgName = String(pkg.packageName ?? pkg.name ?? "OPD Package");
     const total = Number(
       pkg.sessionsIncluded ??
@@ -497,7 +508,7 @@ export function getPatientPackageStatus(
       pkg.startDate ??
       pkg.lastVisitAt ??
       pkg.createdAt ??
-      opdVisits[0]?.visitDate ??
+      (idx === 0 ? opdVisits[0]?.visitDate : undefined) ??
       fallbackStartDate;
 
     const { daysCompleted, daysRemaining, isCompleted } = computeInclusivePackageDays({

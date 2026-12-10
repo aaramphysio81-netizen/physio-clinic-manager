@@ -995,6 +995,7 @@ export async function getPatientDetail(ownerId: string, patientId: string) {
   const todayStr = todayISO();
 
   const packageByVisitId = new Map<string, { packageId: string | null; packageName: string }>();
+  const itemsByVisitId = new Map<string, string[]>();
 
   const groupedPackages = new Map<
     string,
@@ -1009,13 +1010,28 @@ export async function getPatientDetail(ownerId: string, patientId: string) {
   >();
 
   for (const item of opdItemRows) {
-    if (item.itemType !== "package") continue;
-
     const pkg = item.packageId ? pkgById.get(item.packageId) : undefined;
     const nameDaysMatch = item.itemName.match(/\((\d+)d\)\s*$/i);
     const fallbackDays = nameDaysMatch ? Math.max(1, Number(nameDaysMatch[1]) || 1) : 1;
     const baseName =
       (pkg?.name ?? item.itemName.replace(/\s*\(\d+d\)\s*$/i, "")).trim() || "OPD Package";
+
+    if (item.opdVisitId) {
+      const rawLabel =
+        item.itemType === "package"
+          ? baseName
+          : item.itemName.trim().toLowerCase() === "opd session fee"
+            ? "OPD Consultation"
+            : item.itemName.replace(/\s*\(\d+d\)\s*$/i, "").trim();
+      if (rawLabel) {
+        const list = itemsByVisitId.get(item.opdVisitId) ?? [];
+        if (!list.includes(rawLabel)) list.push(rawLabel);
+        itemsByVisitId.set(item.opdVisitId, list);
+      }
+    }
+
+    if (item.itemType !== "package") continue;
+
     const key = item.packageId ?? `name:${baseName.toLowerCase()}`;
 
     const rawSessions = pkg?.sessionsIncluded ?? fallbackDays;
@@ -1159,6 +1175,7 @@ export async function getPatientDetail(ownerId: string, patientId: string) {
         sessionsPlanned: v.sessionsPlanned,
         packageId: linkedPkg?.packageId ?? null,
         packageName: linkedPkg?.packageName ?? null,
+        serviceNames: itemsByVisitId.get(v.id) ?? [],
       };
     }),
     opdPackages: opdPackagesSummary,
@@ -1420,6 +1437,42 @@ export async function createOpdService(
   return row;
 }
 
+export async function updateOpdService(
+  ownerId: string,
+  serviceId: string,
+  input: { name?: string; description?: string | null; rate?: number },
+) {
+  const patch: Partial<typeof opdServices.$inferInsert> = {};
+  if (input.name !== undefined) patch.name = input.name.trim();
+  if (input.description !== undefined) patch.description = input.description;
+  if (input.rate !== undefined) patch.rate = str(input.rate);
+
+  if (Object.keys(patch).length === 0) {
+    const [existing] = await db
+      .select()
+      .from(opdServices)
+      .where(and(eq(opdServices.id, serviceId), eq(opdServices.ownerId, ownerId)))
+      .limit(1);
+    return existing ?? null;
+  }
+
+  const [row] = await db
+    .update(opdServices)
+    .set(patch)
+    .where(and(eq(opdServices.id, serviceId), eq(opdServices.ownerId, ownerId)))
+    .returning();
+  return row ?? null;
+}
+
+export async function deleteOpdService(ownerId: string, serviceId: string) {
+  const [row] = await db
+    .update(opdServices)
+    .set({ isActive: false })
+    .where(and(eq(opdServices.id, serviceId), eq(opdServices.ownerId, ownerId)))
+    .returning();
+  return row ?? null;
+}
+
 export async function listOpdPackages(ownerId: string) {
   return db
     .select()
@@ -1513,7 +1566,7 @@ export async function addOpdPatientItem(
 }
 
 export async function listUnbilledOpdItems(ownerId: string, patientId: string) {
-  return db
+  const rows = await db
     .select()
     .from(opdPatientItems)
     .where(
@@ -1524,9 +1577,67 @@ export async function listUnbilledOpdItems(ownerId: string, patientId: string) {
       ),
     )
     .orderBy(asc(opdPatientItems.createdAt));
+
+  const merged = new Map<
+    string,
+    (typeof rows)[number] & { mergedIds: string[] }
+  >();
+
+  for (const row of rows) {
+    const cleanName = row.itemName.trim().toLowerCase();
+    const key = `${row.itemType}::${row.serviceId ?? cleanName}::${cleanName}`;
+    const qty = Math.max(1, Number(row.quantity) || 1);
+    const lineTotal = round2(num(row.lineTotal));
+    const unitPrice = num(row.unitPrice);
+
+    const existing = merged.get(key);
+    if (!existing) {
+      merged.set(key, {
+        ...row,
+        quantity: qty,
+        unitPrice: str(unitPrice),
+        lineTotal: str(lineTotal),
+        mergedIds: [row.id],
+      });
+    } else {
+      const nextQty = Number(existing.quantity) + qty;
+      const nextLineTotal = round2(num(existing.lineTotal) + lineTotal);
+      const nextUnitPrice =
+        nextQty > 0 ? round2(nextLineTotal / nextQty) : unitPrice;
+
+      existing.quantity = nextQty;
+      existing.unitPrice = str(nextUnitPrice);
+      existing.lineTotal = str(nextLineTotal);
+      existing.mergedIds.push(row.id);
+    }
+  }
+
+  return [...merged.values()];
 }
 
 export async function removeOpdPatientItem(ownerId: string, itemId: string) {
+  const [target] = await db
+    .select()
+    .from(opdPatientItems)
+    .where(and(eq(opdPatientItems.id, itemId), eq(opdPatientItems.ownerId, ownerId)))
+    .limit(1);
+
+  if (!target) return false;
+
+  if (!target.billId) {
+    await db
+      .delete(opdPatientItems)
+      .where(
+        and(
+          eq(opdPatientItems.ownerId, ownerId),
+          eq(opdPatientItems.patientId, target.patientId),
+          eq(opdPatientItems.itemName, target.itemName),
+          isNull(opdPatientItems.billId),
+        ),
+      );
+    return true;
+  }
+
   const [row] = await db
     .delete(opdPatientItems)
     .where(and(eq(opdPatientItems.id, itemId), eq(opdPatientItems.ownerId, ownerId)))
@@ -1543,10 +1654,26 @@ export async function sendToOpd(
     sessionsPlanned?: number | null;
     packageId?: string | null;
     serviceIds?: string[];
+    serviceTimes?: Record<string, number>;
+    keepInIpd?: boolean;
   },
 ) {
   const patient = await getPatient(ownerId, patientId);
   if (!patient) return null;
+
+  const [activeAdm] = await db
+    .select({ id: admissions.id })
+    .from(admissions)
+    .where(
+      and(
+        eq(admissions.ownerId, ownerId),
+        eq(admissions.patientId, patientId),
+        eq(admissions.status, "active"),
+      ),
+    )
+    .limit(1);
+
+  const isIpdContext = Boolean(input.keepInIpd || activeAdm || patient.stage === "ipd");
 
   const pkgProgressList = await getPatientPackageProgressList(
     ownerId,
@@ -1582,13 +1709,13 @@ export async function sendToOpd(
     if (packageSessions === null) packageSessions = pkg.sessionsIncluded;
   }
 
-  const sessionFee = isContinuingExistingPackage
-    ? round2(input.fee ?? 0)
-    : input.fee !== undefined
-      ? round2(input.fee)
-      : round2(packagePrice);
+  // Do not auto-add an "OPD session fee" line item; only apply an explicit package price if assigning a new package.
+  const packageCharge =
+    selectedPkg && !isContinuingExistingPackage
+      ? round2(input.fee !== undefined ? input.fee : packagePrice)
+      : 0;
 
-  const selectedServices: (typeof opdServices.$inferSelect)[] = [];
+  const selectedServices: { svc: typeof opdServices.$inferSelect; qty: number }[] = [];
   if (input.serviceIds && input.serviceIds.length > 0) {
     const uniqueIds = [...new Set(input.serviceIds)];
     const svcRows = await db
@@ -1603,12 +1730,18 @@ export async function sendToOpd(
       );
     for (const id of uniqueIds) {
       const found = svcRows.find((s) => s.id === id);
-      if (found) selectedServices.push(found);
+      if (found) {
+        const rawQty = input.serviceTimes?.[id] ?? 1;
+        const qty = Math.max(1, Math.min(200, Math.floor(Number(rawQty) || 1)));
+        selectedServices.push({ svc: found, qty });
+      }
     }
   }
 
-  const servicesTotal = round2(selectedServices.reduce((sum, s) => sum + num(s.rate), 0));
-  const totalVisitCharge = round2(sessionFee + servicesTotal);
+  const servicesTotal = round2(
+    selectedServices.reduce((sum, entry) => sum + num(entry.svc.rate) * entry.qty, 0),
+  );
+  const totalVisitCharge = round2(packageCharge + servicesTotal);
 
   const [visit] = await db
     .insert(opdVisits)
@@ -1628,38 +1761,25 @@ export async function sendToOpd(
       itemType: "package",
       packageId: selectedPkg.id,
       quantity: 1,
-      customUnitPrice: sessionFee,
-    });
-  } else if (sessionFee > 0) {
-    await db.insert(opdPatientItems).values({
-      ownerId,
-      patientId,
-      opdVisitId: visit.id,
-      itemType: "service",
-      serviceId: null,
-      packageId: null,
-      itemName: "OPD session fee",
-      quantity: 1,
-      unitPrice: str(sessionFee),
-      lineTotal: str(sessionFee),
-      billId: null,
+      customUnitPrice: packageCharge,
     });
   }
 
-  for (const svc of selectedServices) {
+  for (const { svc, qty } of selectedServices) {
     await addOpdPatientItem(ownerId, {
       patientId,
       opdVisitId: visit.id,
       itemType: "service",
       serviceId: svc.id,
-      quantity: 1,
+      quantity: qty,
     });
   }
 
-  if (patient.stage !== "opd") {
+  const nextStage: Stage = isIpdContext ? "ipd" : "opd";
+  if (patient.stage !== nextStage) {
     await db
       .update(patients)
-      .set({ stage: "opd", updatedAt: new Date() })
+      .set({ stage: nextStage, updatedAt: new Date() })
       .where(and(eq(patients.id, patientId), eq(patients.ownerId, ownerId)));
   }
   return visit;
@@ -1960,6 +2080,7 @@ export async function dischargeAndBill(
   patientId: string,
   input: {
     dischargedAt?: string;
+    ratePerDay?: number;
     otherCharges?: number;
     discount?: number;
     opdFee?: number;
@@ -1985,15 +2106,23 @@ export async function dischargeAndBill(
     )
     .limit(1);
 
-  const opdRows = await db
-    .select()
-    .from(opdVisits)
-    .where(and(eq(opdVisits.ownerId, ownerId), eq(opdVisits.patientId, patientId)));
+  const [opdRows, unbilledItems] = await Promise.all([
+    db
+      .select()
+      .from(opdVisits)
+      .where(and(eq(opdVisits.ownerId, ownerId), eq(opdVisits.patientId, patientId))),
+    listUnbilledOpdItems(ownerId, patientId),
+  ]);
   const opdTotal = round2(opdRows.reduce((s, v) => s + num(v.fee), 0));
 
   const dischargedAt = input.dischargedAt || todayISO();
   const days = adm ? billingDays(adm.admittedAt, dischargedAt) : 0;
-  const ratePerDay = adm ? num(adm.ratePerDay) : 0;
+  const ratePerDay =
+    input.ratePerDay !== undefined
+      ? round2(input.ratePerDay)
+      : adm
+        ? num(adm.ratePerDay)
+        : 0;
   const foodIncluded = adm ? adm.foodIncluded : false;
 
   const admittedWithVisitor = Boolean(
@@ -2032,12 +2161,17 @@ export async function dischargeAndBill(
 
   const billNo = await nextBillNo(ownerId);
   const billId = crypto.randomUUID();
+  const itemIds = unbilledItems.map((i) => i.id);
 
   const [, inserted] = await atomic((d) => [
     adm
       ? d
           .update(admissions)
-          .set({ dischargedAt, status: "closed" })
+          .set({
+            dischargedAt,
+            status: "closed",
+            ratePerDay: str(ratePerDay),
+          })
           .where(and(eq(admissions.id, adm.id), eq(admissions.ownerId, ownerId)))
       : d.select({ id: patients.id }).from(patients).where(eq(patients.id, patientId)),
     d
@@ -2062,6 +2196,12 @@ export async function dischargeAndBill(
         notes: finalBillNotes,
       })
       .returning(),
+    itemIds.length > 0
+      ? d
+          .update(opdPatientItems)
+          .set({ billId })
+          .where(and(eq(opdPatientItems.ownerId, ownerId), inArray(opdPatientItems.id, itemIds)))
+      : d.select({ id: patients.id }).from(patients).where(eq(patients.id, patientId)),
     d
       .update(patients)
       .set({ stage: "discharged", updatedAt: new Date() })
@@ -2155,7 +2295,7 @@ export async function getBill(ownerId: string, billId: string) {
     .limit(1);
   if (!b) return null;
 
-  const [[p], receiptRows, opdItemRows, s] = await Promise.all([
+  const [[p], receiptRows, opdItemRows, opdVisitRows, s] = await Promise.all([
     db
       .select()
       .from(patients)
@@ -2171,11 +2311,56 @@ export async function getBill(ownerId: string, billId: string) {
       .from(opdPatientItems)
       .where(and(eq(opdPatientItems.billId, billId), eq(opdPatientItems.ownerId, ownerId)))
       .orderBy(asc(opdPatientItems.createdAt)),
+    db
+      .select()
+      .from(opdVisits)
+      .where(and(eq(opdVisits.patientId, b.patientId), eq(opdVisits.ownerId, ownerId)))
+      .orderBy(desc(opdVisits.visitAt)),
     getSettings(ownerId),
   ]);
 
   const paid = round2(receiptRows.reduce((sum, r) => sum + num(r.amount), 0));
   const total = num(b.total);
+
+  // Merge duplicate service names so each service appears once with summed quantity and lineTotal
+  const mergedMap = new Map<
+    string,
+    {
+      id: string;
+      itemType: string;
+      itemName: string;
+      quantity: number;
+      unitPrice: number;
+      lineTotal: number;
+    }
+  >();
+
+  for (const item of opdItemRows) {
+    const cleanName = item.itemName.trim() || "Service";
+    const unitPrice = num(item.unitPrice);
+    const qty = Math.max(1, Number(item.quantity) || 1);
+    const lineTotal = round2(num(item.lineTotal));
+    const key = `${item.itemType}::${cleanName.toLowerCase()}`;
+
+    const existing = mergedMap.get(key);
+    if (existing) {
+      existing.quantity += qty;
+      existing.lineTotal = round2(existing.lineTotal + lineTotal);
+      existing.unitPrice =
+        existing.quantity > 0 ? round2(existing.lineTotal / existing.quantity) : unitPrice;
+    } else {
+      mergedMap.set(key, {
+        id: item.id,
+        itemType: item.itemType,
+        itemName: cleanName,
+        quantity: qty,
+        unitPrice,
+        lineTotal,
+      });
+    }
+  }
+
+  const dedupedOpdItems = [...mergedMap.values()];
 
   return {
     bill: {
@@ -2196,15 +2381,15 @@ export async function getBill(ownerId: string, billId: string) {
       total,
       notes: b.notes,
       issuedAt: new Date(b.issuedAt).toISOString(),
-      opdItems: opdItemRows.map((item) => ({
-        id: item.id,
-        itemType: item.itemType,
-        itemName: item.itemName,
-        quantity: item.quantity,
-        unitPrice: num(item.unitPrice),
-        lineTotal: num(item.lineTotal),
-      })),
+      opdItems: dedupedOpdItems,
     },
+    opdVisits: opdVisitRows.map((v) => ({
+      id: v.id,
+      visitAt: new Date(v.visitAt).toISOString(),
+      fee: num(v.fee),
+      treatmentNotes: v.treatmentNotes,
+      sessionsPlanned: v.sessionsPlanned,
+    })),
     patient: p
       ? {
           id: p.id,

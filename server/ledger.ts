@@ -156,6 +156,7 @@ async function ensurePartyLedger(ownerId: string, partyName: string) {
 export async function createLedger(
   ownerId: string,
   input: {
+    code?: string;
     name: string;
     type: string;
     group?: string | null;
@@ -176,9 +177,13 @@ export async function createLedger(
     .from(ledgers)
     .where(eq(ledgers.ownerId, ownerId));
   const used = new Set(existingCodes.map((r) => r.code));
-  let n = start;
-  while (used.has(String(n))) n += 1;
-  const code = String(n);
+
+  let code = input.code?.trim() || "";
+  if (!code || used.has(code)) {
+    let n = start;
+    while (used.has(String(n))) n += 1;
+    code = String(n);
+  }
 
   const isCashBank = Boolean(
     input.isCashBank ?? (normalizedType === "asset" && /cash|bank/i.test(input.name)),
