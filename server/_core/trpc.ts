@@ -11,8 +11,14 @@ export const APP_ROLES = ["owner", "admin", "staff", "viewer"] as const;
 export type AppRole = (typeof APP_ROLES)[number];
 
 export function normalizeAppRole(role?: string | null): AppRole {
-  if (role === "owner" || role === "admin" || role === "staff" || role === "viewer") {
-    return role;
+  const normalized = role?.trim().toLowerCase();
+  if (
+    normalized === "owner" ||
+    normalized === "admin" ||
+    normalized === "staff" ||
+    normalized === "viewer"
+  ) {
+    return normalized;
   }
   return "viewer";
 }
@@ -46,9 +52,15 @@ const t = initTRPC.context<AppContext>().create({
   transformer: superjson,
   errorFormatter({ shape, error }) {
     if (error.code !== "INTERNAL_SERVER_ERROR") return shape;
-    console.error("[trpc] unhandled error", error.cause ?? error);
+    const underlying = error.cause ?? error;
+    console.error("[trpc] unhandled error", underlying);
     const { stack: _stack, ...data } = shape.data;
-    return { ...shape, message: OPAQUE_SERVER_ERROR, data };
+    const isProduction = process.env.NODE_ENV === "production";
+    const detail =
+      !isProduction && underlying instanceof Error && underlying.message
+        ? `${OPAQUE_SERVER_ERROR} (${underlying.message})`
+        : OPAQUE_SERVER_ERROR;
+    return { ...shape, message: detail, data };
   },
 });
 
@@ -91,7 +103,7 @@ export const accountingEditorProcedure = protectedProcedure.use(({ ctx, next }) 
 });
 
 export const adminProcedure = protectedProcedure.use(({ ctx, next }) => {
-  if (ctx.user.role !== "admin") throw new TRPCError({ code: "FORBIDDEN" });
+  if (ctx.role !== "admin") throw new TRPCError({ code: "FORBIDDEN" });
   return next({ ctx });
 });
 

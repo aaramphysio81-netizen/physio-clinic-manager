@@ -3,7 +3,13 @@ import { db } from "./db";
 import { authProvider } from "./auth";
 
 export async function createContext(c: HonoContext) {
-  const user = await authProvider().getSession(c);
+  let user = null;
+  try {
+    user = await authProvider().getSession(c);
+  } catch (err) {
+    console.error("[context] failed to resolve session user:", err);
+    user = null;
+  }
   return { c, db, user };
 }
 

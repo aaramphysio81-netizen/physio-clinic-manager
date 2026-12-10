@@ -1,7 +1,7 @@
 import "dotenv/config"; // load .env into process.env before env.ts reads it.
 // No-op when .env is absent (platform injects real env) and never overrides
 // already-set vars — so it's safe in prod. MUST stay the first import.
-import { exec } from "node:child_process";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
@@ -13,7 +13,7 @@ import { getJob } from "./jobs";
 import { mountClient } from "./serve";
 import { env } from "./env";
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 // Single app instance: tRPC API + scoped storage proxy + job callbacks + (prod) SPA.
 export const app = new Hono();
@@ -34,14 +34,14 @@ app.post("/api/dev/git-push", async (c) => {
 
   try {
     const body = await c.req.json().catch(() => ({}));
-    const rawMsg = typeof body.message === "string" && body.message.trim()
-      ? body.message.trim()
-      : "Update clinic app from localhost";
-    const safeMsg = rawMsg.replace(/"/g, '\\"');
+    const commitMessage =
+      typeof body.message === "string" && body.message.trim()
+        ? body.message.trim()
+        : "Update clinic app from localhost";
 
-    await execAsync("git add .");
+    await execFileAsync("git", ["add", "."]);
     try {
-      await execAsync(`git commit -m "${safeMsg}"`);
+      await execFileAsync("git", ["commit", "-m", commitMessage]);
     } catch (commitErr: any) {
       const out = `${commitErr.stdout || ""} ${commitErr.stderr || ""}`;
       if (!out.includes("nothing to commit")) {
@@ -50,7 +50,7 @@ app.post("/api/dev/git-push", async (c) => {
     }
 
     // Push current checked-out branch to origin (works whether branch is main or master)
-    const { stdout, stderr } = await execAsync("git push origin HEAD");
+    const { stdout, stderr } = await execFileAsync("git", ["push", "origin", "HEAD"]);
 
     return c.json({
       success: true,
@@ -59,7 +59,7 @@ app.post("/api/dev/git-push", async (c) => {
   } catch (err: any) {
     return c.json(
       { success: false, error: err.stderr || err.message || "Git push failed" },
-      500
+      500,
     );
   }
 });

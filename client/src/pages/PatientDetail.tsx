@@ -87,23 +87,36 @@ function PatientReceiptModal({
     }
   }, [open, defaultAmount, billId]);
 
+  const handleReceiptSuccess = async () => {
+    await Promise.all([
+      utils.patients.get.invalidate({ id: patientId }),
+      utils.patients.list.invalidate(),
+      utils.bills.list.invalidate(),
+      utils.dashboard.clinic.invalidate(),
+      utils.accounting.overview.invalidate(),
+      utils.accounting.journal.invalidate(),
+      utils.accounting.trial.invalidate(),
+      ...(billId ? [utils.bills.get.invalidate({ id: billId })] : []),
+    ]);
+    onDone();
+    onClose();
+  };
+
   const addReceipt = trpc.bills.addReceipt.useMutation({
-    onSuccess: async () => {
-      await Promise.all([
-        utils.patients.get.invalidate({ id: patientId }),
-        utils.patients.list.invalidate(),
-        utils.bills.list.invalidate(),
-        utils.dashboard.clinic.invalidate(),
-        utils.accounting.overview.invalidate(),
-        ...(billId ? [utils.bills.get.invalidate({ id: billId })] : []),
-      ]);
-      onDone();
-      onClose();
-    },
+    onSuccess: handleReceiptSuccess,
     onError: (err) => {
       setErrorMsg(err.message);
     },
   });
+
+  const addAdvanceReceipt = trpc.bills.addAdvanceReceipt.useMutation({
+    onSuccess: handleReceiptSuccess,
+    onError: (err) => {
+      setErrorMsg(err.message);
+    },
+  });
+
+  const isSaving = addReceipt.isPending || addAdvanceReceipt.isPending;
 
   if (!open) return null;
 
@@ -116,13 +129,27 @@ function PatientReceiptModal({
       return;
     }
 
-    addReceipt.mutate({
-      patientId,
-      ...(billId ? { billId } : {}),
-      amount: parsed,
-      method,
-      reference: reference.trim() || undefined,
-    } as Parameters<typeof addReceipt.mutate>[0]);
+    const trimmedRef = reference.trim() || undefined;
+
+    if (billId) {
+      addReceipt.mutate({
+        billId,
+        amount: parsed,
+        method,
+        reference: trimmedRef,
+        notes: trimmedRef,
+        receivedAt: todayISO(),
+      });
+    } else {
+      addAdvanceReceipt.mutate({
+        patientId,
+        amount: parsed,
+        method,
+        reference: trimmedRef,
+        notes: trimmedRef,
+        receivedAt: todayISO(),
+      });
+    }
   }
 
   return (
@@ -196,8 +223,8 @@ function PatientReceiptModal({
             <Button type="button" variant="outline" size="sm" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" disabled={addReceipt.isPending}>
-              {addReceipt.isPending && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
+            <Button type="submit" size="sm" disabled={isSaving}>
+              {isSaving && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
               Save receipt
             </Button>
           </div>
