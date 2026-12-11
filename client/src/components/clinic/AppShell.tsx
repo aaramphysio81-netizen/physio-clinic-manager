@@ -67,6 +67,7 @@ function HeaderClock() {
 
 function LocalGitPushButton() {
   const [status, setStatus] = useState<"idle" | "pushing" | "pushed">("idle");
+  const pushToLiveMutation = trpc.deployment.pushToLive.useMutation();
 
   const isLocalhost =
     typeof window !== "undefined" &&
@@ -76,33 +77,31 @@ function LocalGitPushButton() {
   if (!isLocalhost) return null;
 
   async function handlePushToLive() {
-    if (status === "pushing") return;
+    if (status === "pushing" || pushToLiveMutation.isPending) return;
 
     const note = window.prompt(
       "Commit message for GitHub & Vercel deploy:",
-      "Update clinic app"
+      "Update clinic app",
     );
-    if (note === null) return; // Cancelled
+    if (note === null) return;
 
     setStatus("pushing");
     try {
-      const res = await fetch("/api/dev/git-push", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: note }),
+      const result = await pushToLiveMutation.mutateAsync({
+        commitMessage: note.trim() || "Update clinic app",
       });
-      const data = await res.json();
 
-      if (res.ok && data.success) {
-        setStatus("pushed");
-        window.setTimeout(() => setStatus("idle"), 5000);
-      } else {
-        setStatus("idle");
-        window.alert(`Git push failed:\n${data.error || "Unknown error"}`);
+      setStatus("pushed");
+      window.setTimeout(() => setStatus("idle"), 5000);
+
+      if (result?.message) {
+        console.info("[Push to Live]", result.message);
       }
     } catch (err) {
       setStatus("idle");
-      window.alert(`Request failed:\n${String(err)}`);
+      const message =
+        err instanceof Error ? err.message : String(err || "Unknown error");
+      window.alert(`Git push failed:\n${message}`);
     }
   }
 
@@ -111,16 +110,16 @@ function LocalGitPushButton() {
       type="button"
       size="sm"
       onClick={handlePushToLive}
-      disabled={status === "pushing"}
+      disabled={status === "pushing" || pushToLiveMutation.isPending}
       title="Commit all local changes and push to GitHub (triggers Vercel deployment)"
       className={cn(
         "h-7 gap-1.5 rounded-full px-2.5 text-[11px] font-semibold shadow-sm transition",
         status === "pushed"
           ? "bg-emerald-600 text-white hover:bg-emerald-600"
-          : "bg-primary text-primary-foreground hover:bg-primary/90"
+          : "bg-primary text-primary-foreground hover:bg-primary/90",
       )}
     >
-      {status === "pushing" ? (
+      {status === "pushing" || pushToLiveMutation.isPending ? (
         <>
           <Loader2 className="size-3.5 animate-spin" />
           <span>Pushing...</span>

@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
+import { promisify } from "node:util";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { compare, hash as bcryptHash } from "bcryptjs";
@@ -30,6 +32,47 @@ import {
   StorageError,
 } from "./_core/storage";
 import * as q from "./db";
+
+const execFileAsync = promisify(execFile);
+
+async function pushCodeToGitHub(commitMessage?: string) {
+  const cwd = process.cwd();
+
+  await execFileAsync("git", ["add", "-A"], { cwd });
+
+  const { stdout: statusOut } = await execFileAsync("git", ["status", "--porcelain"], { cwd });
+  const hasChanges = statusOut.trim().length > 0;
+
+  if (hasChanges) {
+    const message =
+      commitMessage?.trim() || `chore: push to live (${new Date().toISOString()})`;
+    await execFileAsync("git", ["commit", "-m", message], { cwd });
+  }
+
+  const { stdout: branchOut } = await execFileAsync(
+    "git",
+    ["rev-parse", "--abbrev-ref", "HEAD"],
+    { cwd },
+  );
+  const branch = branchOut.trim() || "main";
+
+  const { stdout: pushOut, stderr: pushErr } = await execFileAsync(
+    "git",
+    ["push", "origin", branch],
+    { cwd, timeout: 60_000 },
+  );
+
+  return {
+    ok: true,
+    pushed: true,
+    branch,
+    hadNewCommit: hasChanges,
+    message: hasChanges
+      ? `Committed and pushed code to ${branch}. Vercel deployment triggered.`
+      : `Working tree already committed; pushed ${branch} to GitHub.`,
+    output: (pushOut || pushErr).trim(),
+  };
+}
 
 const roleEnum = z.enum(["owner", "admin", "staff", "viewer"]);
 
@@ -1334,6 +1377,29 @@ const dashboardRouter = router({
   }),
 });
 
+const deploymentRouter = router({
+  pushToLive: ownerProcedure
+    .input(
+      z
+        .object({
+          commitMessage: z.string().trim().max(200).optional(),
+        })
+        .optional(),
+    )
+    .mutation(async ({ input }) => {
+      try {
+        return await pushCodeToGitHub(input?.commitMessage);
+      } catch (e: unknown) {
+        const err = e as { message?: string; stderr?: string; stdout?: string };
+        const detail = (err?.stderr || err?.stdout || err?.message || "Git push failed").trim();
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: detail,
+        });
+      }
+    }),
+});
+
 export function sanitizeBasename(name: string): string {
   const last = name.split(/[/\\]/).pop() ?? "";
   const dot = last.lastIndexOf(".");
@@ -1410,6 +1476,7 @@ export const appRouter = router({
   reports: reportsRouter,
   settings: settingsRouter,
   dashboard: dashboardRouter,
+  deployment: deploymentRouter,
   files: filesRouter,
 });
 
