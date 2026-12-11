@@ -524,7 +524,6 @@ const opdRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      // Prevent automatic OPD session fee generation when services are logged without a package.
       const normalizedInput = {
         ...input,
         fee: !input.packageId && (input.serviceIds?.length ?? 0) > 0 ? 0 : input.fee,
@@ -637,6 +636,47 @@ const opdRouter = router({
       }),
     )
     .mutation(({ ctx, input }) => q.createOpdPackage(ctx.clinicOwnerId, input)),
+
+  updatePackage: ownerProcedure
+    .input(
+      z.object({
+        id: z.uuid(),
+        name: z.string().trim().min(2, "Enter a package name").max(120).optional(),
+        description: z.string().trim().max(500).nullable().optional(),
+        sessionsIncluded: z.number().int().min(1).max(500).optional(),
+        price: money.optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const { id, ...rest } = input;
+        const row = await q.updateOpdPackage(ctx.clinicOwnerId, id, rest);
+        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Package not found." });
+        return row;
+      } catch (e) {
+        if (e instanceof TRPCError) throw e;
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: e instanceof Error ? e.message : "Could not update package.",
+        });
+      }
+    }),
+
+  deletePackage: ownerProcedure
+    .input(z.object({ id: z.uuid() }))
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const deleted = await q.deleteOpdPackage(ctx.clinicOwnerId, input.id);
+        if (!deleted) throw new TRPCError({ code: "NOT_FOUND", message: "Package not found." });
+        return { ok: true, id: input.id };
+      } catch (e) {
+        if (e instanceof TRPCError) throw e;
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: e instanceof Error ? e.message : "Could not delete package.",
+        });
+      }
+    }),
 
   addItem: activeMemberProcedure
     .input(
@@ -1259,8 +1299,8 @@ const settingsRouter = router({
       z.object({
         clinicName: z.string().trim().min(1).max(120),
         currency: z.string().trim().min(1).max(8),
-        defaultRateWithFood: money,
-        defaultRateWithoutFood: money,
+        defaultRateWithFood: money.optional(),
+        defaultRateWithoutFood: money.optional(),
       }),
     )
     .mutation(({ ctx, input }) => q.saveSettings(ctx.clinicOwnerId, input)),

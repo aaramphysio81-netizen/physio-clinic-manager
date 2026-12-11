@@ -470,6 +470,12 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
   const bills = (raw?.bills ?? patient.bills ?? []) as Array<Record<string, any>>;
   const receipts = (raw?.receipts ?? patient.receipts ?? []) as Array<Record<string, any>>;
   const opdVisits = visitsForPkg;
+  const opdFeeTotal = Number(raw?.opdFeeTotal ?? patient.opdFeeTotal ?? 0);
+
+  const hasOpdServicesOrVisits =
+    unbilledList.length > 0 ||
+    opdVisits.some((v) => Number(v.fee ?? v.amount ?? v.charge ?? v.total ?? 0) > 0) ||
+    opdFeeTotal > 0;
 
   const rawHistory = (raw?.history ??
     raw?.events ??
@@ -553,7 +559,6 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
   const billedTotal = Number(raw?.billedTotal ?? patient.billedTotal ?? billsSum);
   const receivedTotal = Number(raw?.receivedTotal ?? patient.receivedTotal ?? receiptsSum);
   const dueTotal = Number(raw?.due ?? patient.due ?? Math.max(0, billedTotal - receivedTotal));
-  const opdFeeTotal = Number(raw?.opdFeeTotal ?? patient.opdFeeTotal ?? 0);
 
   const advanceCount = receipts.filter((r) => !r.billId).length;
   const initials =
@@ -710,15 +715,23 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
                     Complete OPD & issue bill
                   </h2>
                   <p className="text-[0.64rem] text-muted-foreground">
-                    {isIncompleteMultiDayPackage
-                      ? `Early discontinuation (${pkgStatus.completedDays}/${pkgStatus.totalDays} days completed) — owner billing`
-                      : "Issue OPD bill with session/package fee and extra services"}
+                    {!hasOpdServicesOrVisits
+                      ? "Add at least one OPD service first to issue an OPD bill."
+                      : isIncompleteMultiDayPackage
+                        ? `Early discontinuation (${pkgStatus.completedDays}/${pkgStatus.totalDays} days completed) — owner billing`
+                        : "Issue OPD bill with session/package fee and extra services"}
                   </p>
                 </div>
                 <Button
                   type="button"
                   size="sm"
-                  className="h-7 gap-1.5 rounded-lg bg-teal-700 px-3 text-[0.68rem] font-semibold text-white hover:bg-teal-800"
+                  disabled={!hasOpdServicesOrVisits}
+                  title={
+                    hasOpdServicesOrVisits
+                      ? "Issue OPD bill"
+                      : "Add at least one OPD service first"
+                  }
+                  className="h-7 gap-1.5 rounded-lg bg-teal-700 px-3 text-[0.68rem] font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50"
                   onClick={() => setDialog({ kind: "complete_opd" })}
                 >
                   <ReceiptText className="size-3" /> Complete OPD & issue bill

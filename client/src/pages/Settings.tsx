@@ -58,6 +58,14 @@ type EditableOpdService = {
   rate: string | number;
 };
 
+type EditableOpdPackage = {
+  id: string;
+  name: string;
+  description: string | null;
+  sessionsIncluded: number;
+  price: string | number;
+};
+
 type ClinicBackupPayload = {
   app: "Physio Clinic Manager";
   schemaVersion: 1;
@@ -402,8 +410,6 @@ export default function Settings() {
 
   const [clinicName, setClinicName] = useState("");
   const [currency, setCurrency] = useState("NPR");
-  const [withFood, setWithFood] = useState("");
-  const [withoutFood, setWithoutFood] = useState("");
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -433,7 +439,7 @@ export default function Settings() {
   const [editUserErr, setEditUserErr] = useState<string | null>(null);
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
 
-  // Add OPD Package modal & form state
+  // Add / Edit / Delete OPD Package state
   const [addPkgOpen, setAddPkgOpen] = useState(false);
   const [pkgName, setPkgName] = useState("");
   const [pkgDays, setPkgDays] = useState("7");
@@ -441,6 +447,14 @@ export default function Settings() {
   const [pkgDesc, setPkgDesc] = useState("");
   const [pkgErr, setPkgErr] = useState<string | null>(null);
   const [pkgMsg, setPkgMsg] = useState<string | null>(null);
+
+  const [editingPackage, setEditingPackage] = useState<EditableOpdPackage | null>(null);
+  const [editPkgName, setEditPkgName] = useState("");
+  const [editPkgDays, setEditPkgDays] = useState("7");
+  const [editPkgPrice, setEditPkgPrice] = useState("");
+  const [editPkgDesc, setEditPkgDesc] = useState("");
+  const [editPkgErr, setEditPkgErr] = useState<string | null>(null);
+  const [confirmDeletePackageId, setConfirmDeletePackageId] = useState<string | null>(null);
 
   // Add / Edit / Delete Extra OPD Service state (e.g., Ortho, Sports)
   const [addSvcOpen, setAddSvcOpen] = useState(false);
@@ -532,10 +546,48 @@ export default function Settings() {
       setPkgPrice("");
       setPkgDesc("");
       setAddPkgOpen(false);
-      await utils.opd.listPackages.invalidate();
+      await Promise.all([
+        utils.opd.listPackages.invalidate(),
+        utils.reports.packages.invalidate(),
+      ]);
     },
     onError: (e) => {
       setPkgMsg(null);
+      setPkgErr(e.message);
+    },
+  });
+
+  const updatePackage = trpc.opd.updatePackage.useMutation({
+    onSuccess: async (updated) => {
+      setEditPkgErr(null);
+      setPkgErr(null);
+      setEditingPackage(null);
+      setPkgMsg(
+        `Updated "${updated.name}" (${updated.sessionsIncluded} days · ${activeCurrency} ${Number(updated.price)}).`,
+      );
+      await Promise.all([
+        utils.opd.listPackages.invalidate(),
+        utils.reports.packages.invalidate(),
+      ]);
+    },
+    onError: (e) => {
+      setEditPkgErr(e.message);
+    },
+  });
+
+  const deletePackage = trpc.opd.deletePackage.useMutation({
+    onSuccess: async () => {
+      setPkgErr(null);
+      setConfirmDeletePackageId(null);
+      setPkgMsg("Deleted OPD package.");
+      await Promise.all([
+        utils.opd.listPackages.invalidate(),
+        utils.reports.packages.invalidate(),
+      ]);
+    },
+    onError: (e) => {
+      setPkgMsg(null);
+      setConfirmDeletePackageId(null);
       setPkgErr(e.message);
     },
   });
@@ -615,6 +667,44 @@ export default function Settings() {
       setPwErr(e.message);
     },
   });
+
+  function openEditPackageModal(pkg: EditableOpdPackage) {
+    if (!isStrictOwner) return;
+    setEditPkgErr(null);
+    setConfirmDeletePackageId(null);
+    setEditingPackage(pkg);
+    setEditPkgName(pkg.name);
+    setEditPkgDays(String(pkg.sessionsIncluded || 1));
+    setEditPkgPrice(String(Number(pkg.price) || 0));
+    setEditPkgDesc(pkg.description ?? "");
+  }
+
+  function onSaveEditedPackage(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingPackage || !isStrictOwner) return;
+    setEditPkgErr(null);
+
+    const parsedDays = Number(editPkgDays);
+    const parsedPrice = Number(editPkgPrice);
+
+    if (!editPkgName.trim() || editPkgName.trim().length < 2) {
+      return setEditPkgErr("Package name must be at least 2 characters.");
+    }
+    if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 500) {
+      return setEditPkgErr("Enter a valid number of days/sessions (1 to 500).");
+    }
+    if (Number.isNaN(parsedPrice) || parsedPrice < 0) {
+      return setEditPkgErr("Enter a valid package rate.");
+    }
+
+    updatePackage.mutate({
+      id: editingPackage.id,
+      name: editPkgName.trim(),
+      sessionsIncluded: parsedDays,
+      price: parsedPrice,
+      description: editPkgDesc.trim() || null,
+    });
+  }
 
   function openEditServiceModal(svc: EditableOpdService) {
     if (!isStrictOwner) return;
@@ -785,8 +875,6 @@ export default function Settings() {
     if (!settings.data) return;
     setClinicName(settings.data.clinicName);
     setCurrency(settings.data.currency);
-    setWithFood(String(Number(settings.data.defaultRateWithFood)));
-    setWithoutFood(String(Number(settings.data.defaultRateWithoutFood)));
   }, [settings.data]);
 
   const save = trpc.settings.save.useMutation({
@@ -810,6 +898,7 @@ export default function Settings() {
   const ownerCount = (usersQuery.data ?? []).filter((u) => u.role === "owner").length;
   const isBusyWithUsers =
     updateUserRole.isPending || updateUser.isPending || deleteUser.isPending;
+  const isBusyWithPackages = updatePackage.isPending || deletePackage.isPending;
   const isBusyWithServices = updateService.isPending || deleteService.isPending;
 
   return (
@@ -819,7 +908,7 @@ export default function Settings() {
         title="Clinic settings"
         subtitle={
           canEditSettings
-            ? "Your clinic name, fiscal year rollover, currency and the default IPD rates used when admitting."
+            ? "Your clinic name, fiscal year rollover, and currency."
             : "Read-only view. Only Owner and Admin accounts can modify clinic settings."
         }
       />
@@ -832,8 +921,6 @@ export default function Settings() {
           save.mutate({
             clinicName: clinicName.trim() || "My Physio Clinic",
             currency,
-            defaultRateWithFood: Number(withFood) || 0,
-            defaultRateWithoutFood: Number(withoutFood) || 0,
           });
         }}
         className="space-y-4"
@@ -873,38 +960,6 @@ export default function Settings() {
                 onFiscalYearChanged={handleFiscalYearChanged}
               />
             </div>
-          </div>
-        </Panel>
-
-        <Panel
-          title="Default IPD rates"
-          hint="Pre-filled when you admit a patient — you can still change them per patient."
-        >
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="With food / day" htmlFor="s-with" hint={currency}>
-              <Input
-                id="s-with"
-                type="number"
-                inputMode="decimal"
-                min={0}
-                step="0.01"
-                value={withFood}
-                onChange={(e) => setWithFood(e.target.value)}
-                disabled={!canEditSettings}
-              />
-            </Field>
-            <Field label="Without food / day" htmlFor="s-without" hint={currency}>
-              <Input
-                id="s-without"
-                type="number"
-                inputMode="decimal"
-                min={0}
-                step="0.01"
-                value={withoutFood}
-                onChange={(e) => setWithoutFood(e.target.value)}
-                disabled={!canEditSettings}
-              />
-            </Field>
           </div>
         </Panel>
 
@@ -994,6 +1049,12 @@ export default function Settings() {
             </p>
           )}
 
+          {pkgErr && (
+            <p className="rounded-xl bg-destructive/10 px-3.5 py-2.5 text-sm font-medium text-destructive">
+              {pkgErr}
+            </p>
+          )}
+
           {packagesQuery.isLoading ? (
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <Loader2 className="size-3.5 animate-spin" /> Loading OPD packages...
@@ -1004,24 +1065,91 @@ export default function Settings() {
             </p>
           ) : (packagesQuery.data?.length ?? 0) > 0 ? (
             <div className="divide-y rounded-xl border">
-              {packagesQuery.data?.map((pkg) => (
-                <div
-                  key={pkg.id}
-                  className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
-                >
-                  <div className="min-w-0">
-                    <p className="truncate font-medium">{pkg.name}</p>
-                    <p className="truncate text-xs text-muted-foreground">
-                      {pkg.sessionsIncluded}{" "}
-                      {pkg.sessionsIncluded === 1 ? "day/session" : "days/sessions"}
-                      {pkg.description ? ` · ${pkg.description}` : ""}
-                    </p>
+              {packagesQuery.data?.map((pkg) => {
+                const isConfirmingDelete = confirmDeletePackageId === pkg.id;
+
+                return (
+                  <div
+                    key={pkg.id}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-medium">{pkg.name}</p>
+                      <p className="truncate text-xs text-muted-foreground">
+                        {pkg.sessionsIncluded}{" "}
+                        {pkg.sessionsIncluded === 1 ? "day/session" : "days/sessions"}
+                        {pkg.description ? ` · ${pkg.description}` : ""}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold">
+                        {activeCurrency} {Number(pkg.price)}
+                      </span>
+
+                      {isStrictOwner && (
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-8 rounded-lg px-2.5 text-xs"
+                            disabled={isBusyWithPackages}
+                            onClick={() => openEditPackageModal(pkg)}
+                          >
+                            <Pencil className="size-3.5" /> Edit
+                          </Button>
+
+                          {isConfirmingDelete ? (
+                            <div className="flex items-center gap-1">
+                              <Button
+                                type="button"
+                                variant="destructive"
+                                size="sm"
+                                className="h-8 rounded-lg px-2.5 text-xs"
+                                disabled={deletePackage.isPending}
+                                onClick={() => deletePackage.mutate({ id: pkg.id })}
+                              >
+                                {deletePackage.isPending ? (
+                                  <Loader2 className="size-3.5 animate-spin" />
+                                ) : (
+                                  "Confirm"
+                                )}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-8 rounded-lg px-2 text-xs"
+                                disabled={deletePackage.isPending}
+                                onClick={() => setConfirmDeletePackageId(null)}
+                              >
+                                Cancel
+                              </Button>
+                            </div>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              aria-label={`Delete ${pkg.name}`}
+                              title="Delete package"
+                              className="h-8 rounded-lg px-2 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                              disabled={isBusyWithPackages}
+                              onClick={() => {
+                                setPkgErr(null);
+                                setConfirmDeletePackageId(pkg.id);
+                              }}
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                  <span className="font-semibold">
-                    {activeCurrency} {Number(pkg.price)}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : null}
         </div>
@@ -1479,6 +1607,105 @@ export default function Settings() {
           </div>
         </Panel>
       </form>
+
+      {editingPackage && isStrictOwner && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-2xl border bg-background p-5 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold">Edit OPD package</h3>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Update the package title, number of days/sessions, rate, or description.
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="size-8 rounded-lg p-0"
+                onClick={() => setEditingPackage(null)}
+                aria-label="Close modal"
+              >
+                <X className="size-4" />
+              </Button>
+            </div>
+
+            <form onSubmit={onSaveEditedPackage} className="mt-4 space-y-3.5">
+              <Field label="Package name" htmlFor="epkg-name">
+                <Input
+                  id="epkg-name"
+                  value={editPkgName}
+                  onChange={(e) => setEditPkgName(e.target.value)}
+                  placeholder="e.g. 7-Day OPD Package"
+                  required
+                />
+              </Field>
+
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Days / sessions" htmlFor="epkg-days" hint="e.g. 7 or 15">
+                  <Input
+                    id="epkg-days"
+                    type="number"
+                    min={1}
+                    max={500}
+                    value={editPkgDays}
+                    onChange={(e) => setEditPkgDays(e.target.value)}
+                    required
+                  />
+                </Field>
+
+                <Field label="Package rate" htmlFor="epkg-price" hint={activeCurrency}>
+                  <Input
+                    id="epkg-price"
+                    type="number"
+                    inputMode="decimal"
+                    min={0}
+                    step="0.01"
+                    value={editPkgPrice}
+                    onChange={(e) => setEditPkgPrice(e.target.value)}
+                    placeholder="2500"
+                    required
+                  />
+                </Field>
+              </div>
+
+              <Field label="Description" htmlFor="epkg-desc" hint="Optional">
+                <Input
+                  id="epkg-desc"
+                  value={editPkgDesc}
+                  onChange={(e) => setEditPkgDesc(e.target.value)}
+                  placeholder="e.g. Daily OPD physiotherapy sessions"
+                />
+              </Field>
+
+              {editPkgErr && (
+                <p className="rounded-xl bg-destructive/10 px-3.5 py-2.5 text-sm font-medium text-destructive">
+                  {editPkgErr}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="rounded-xl"
+                  onClick={() => setEditingPackage(null)}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" className="rounded-xl" disabled={updatePackage.isPending}>
+                  {updatePackage.isPending ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <Save className="size-4" />
+                  )}
+                  {updatePackage.isPending ? "Saving..." : "Save changes"}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {editingService && isStrictOwner && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">

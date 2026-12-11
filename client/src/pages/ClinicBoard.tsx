@@ -556,7 +556,9 @@ function ClinicReportTab({ currency }: { currency: string }) {
       {/* Period filter bar */}
       <div className="card-soft flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card p-3">
         <div>
-          <h2 className="font-display text-sm font-bold sm:text-base">Clinic financial &amp; IPD report</h2>
+          <h2 className="font-display text-sm font-bold sm:text-base">
+            Clinic financial &amp; IPD report
+          </h2>
           <p className="text-xs text-muted-foreground">
             Separate revenue by each clinical service, package, food, room &amp; consultation plus live IPD occupancy.
           </p>
@@ -1351,8 +1353,6 @@ export default function ClinicBoard() {
             patientId={dialog.patient.id}
             patientName={dialog.patient.fullName}
             currency={currency}
-            defaultRateWithFood={Number(settings.data?.defaultRateWithFood ?? 0)}
-            defaultRateWithoutFood={Number(settings.data?.defaultRateWithoutFood ?? 0)}
             onDone={refresh}
           />
         )}

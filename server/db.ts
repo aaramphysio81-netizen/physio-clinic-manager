@@ -93,6 +93,31 @@ const toLocalDateISO = (value: unknown): string | null => {
   return `${y}-${m}-${d}`;
 };
 
+async function deleteEntryFor(
+  ownerId: string,
+  sourceType: "invoice" | "receipt" | "expense" | "liability" | "transfer" | "opening",
+  sourceId: string,
+) {
+  const rows = await db
+    .select({ id: journalEntries.id })
+    .from(journalEntries)
+    .where(
+      and(
+        eq(journalEntries.ownerId, ownerId),
+        eq(journalEntries.sourceType, sourceType),
+        eq(journalEntries.sourceId, sourceId),
+      ),
+    );
+  if (rows.length === 0) return;
+  const ids = rows.map((r) => r.id);
+  await db
+    .delete(journalLines)
+    .where(and(eq(journalLines.ownerId, ownerId), inArray(journalLines.entryId, ids)));
+  await db
+    .delete(journalEntries)
+    .where(and(eq(journalEntries.ownerId, ownerId), inArray(journalEntries.id, ids)));
+}
+
 export type FiscalYearRecord = {
   code: string;
   label: string;
@@ -745,8 +770,8 @@ export async function saveSettings(
   input: {
     clinicName: string;
     currency: string;
-    defaultRateWithFood: number;
-    defaultRateWithoutFood: number;
+    defaultRateWithFood?: number;
+    defaultRateWithoutFood?: number;
   },
 ) {
   const current = await getSettings(ownerId);
@@ -754,14 +779,23 @@ export async function saveSettings(
   const fyStore = extractFyStoreFromText(existingNotes);
   const nextNotes = fyStore ? embedFyStoreInText(existingNotes, fyStore) : (existingNotes ?? null);
 
+  const rateWithFood =
+    input.defaultRateWithFood !== undefined
+      ? input.defaultRateWithFood
+      : num(current?.defaultRateWithFood);
+  const rateWithoutFood =
+    input.defaultRateWithoutFood !== undefined
+      ? input.defaultRateWithoutFood
+      : num(current?.defaultRateWithoutFood);
+
   await db
     .insert(settings)
     .values({
       ownerId,
       clinicName: input.clinicName,
       currency: input.currency,
-      defaultRateWithFood: str(input.defaultRateWithFood),
-      defaultRateWithoutFood: str(input.defaultRateWithoutFood),
+      defaultRateWithFood: str(rateWithFood),
+      defaultRateWithoutFood: str(rateWithoutFood),
       updatedAt: new Date(),
     })
     .onConflictDoUpdate({
@@ -769,8 +803,8 @@ export async function saveSettings(
       set: {
         clinicName: input.clinicName,
         currency: input.currency,
-        defaultRateWithFood: str(input.defaultRateWithFood),
-        defaultRateWithoutFood: str(input.defaultRateWithoutFood),
+        defaultRateWithFood: str(rateWithFood),
+        defaultRateWithoutFood: str(rateWithoutFood),
         ...(nextNotes !== null ? ({ notes: nextNotes } as Record<string, unknown>) : {}),
         updatedAt: new Date(),
       },
@@ -1033,7 +1067,6 @@ export async function getPatientDetail(ownerId: string, patientId: string) {
     if (item.itemType !== "package") continue;
 
     const key = item.packageId ?? `name:${baseName.toLowerCase()}`;
-
     const rawSessions = pkg?.sessionsIncluded ?? fallbackDays;
     const sessionsPerUnit = Math.max(1, Number(rawSessions) || 1);
     const qty = Math.max(1, Number(item.quantity) || 1);
@@ -1496,11 +1529,63 @@ export async function createOpdPackage(
       ownerId,
       name: input.name.trim(),
       description: input.description ?? null,
-      sessionsIncluded: input.sessionsIncluded,
-      price: str(input.price),
+      sessionsIncluded: Math.max(1, Math.floor(Number(input.sessionsIncluded) || 1)),
+      price: str(Math.max(0, round2(input.price))),
     })
     .returning();
   return row;
+}
+
+export async function updateOpdPackage(
+  ownerId: string,
+  packageId: string,
+  input: {
+    name?: string;
+    description?: string | null;
+    sessionsIncluded?: number;
+    price?: number;
+  },
+) {
+  const patch: Partial<typeof opdPackages.$inferInsert> = {};
+  if (input.name !== undefined) patch.name = input.name.trim();
+  if (input.description !== undefined) patch.description = input.description;
+  if (input.sessionsIncluded !== undefined) {
+    patch.sessionsIncluded = Math.max(1, Math.floor(Number(input.sessionsIncluded) || 1));
+  }
+  if (input.price !== undefined) {
+    patch.price = str(Math.max(0, round2(input.price)));
+  }
+
+  if (Object.keys(patch).length === 0) {
+    const [existing] = await db
+      .select()
+      .from(opdPackages)
+      .where(and(eq(opdPackages.id, packageId), eq(opdPackages.ownerId, ownerId)))
+      .limit(1);
+    return existing ?? null;
+  }
+
+  const [row] = await db
+    .update(opdPackages)
+    .set(patch)
+    .where(and(eq(opdPackages.id, packageId), eq(opdPackages.ownerId, ownerId)))
+    .returning();
+  return row ?? null;
+}
+
+export async function deleteOpdPackage(ownerId: string, packageId: string) {
+  const [row] = await db
+    .update(opdPackages)
+    .set({ isActive: false })
+    .where(
+      and(
+        eq(opdPackages.id, packageId),
+        eq(opdPackages.ownerId, ownerId),
+        eq(opdPackages.isActive, true),
+      ),
+    )
+    .returning();
+  return row ?? null;
 }
 
 export async function addOpdPatientItem(
@@ -1709,7 +1794,6 @@ export async function sendToOpd(
     if (packageSessions === null) packageSessions = pkg.sessionsIncluded;
   }
 
-  // Do not auto-add an "OPD session fee" line item; only apply an explicit package price if assigning a new package.
   const packageCharge =
     selectedPkg && !isContinuingExistingPackage
       ? round2(input.fee !== undefined ? input.fee : packagePrice)
@@ -1900,6 +1984,16 @@ export async function createOpdBill(
   const targetVisit =
     (input.opdVisitId ? visitRows.find((v) => v.id === input.opdVisitId) : undefined) ?? visitRows[0];
 
+  const hasUnbilledOpdItems = unbilledItems.length > 0;
+  const hasVisitFee = Boolean(targetVisit && num(targetVisit.fee) > 0);
+  const hasExplicitFee = input.opdFee !== undefined && round2(input.opdFee) > 0;
+
+  if (!hasUnbilledOpdItems && !hasVisitFee && !hasExplicitFee) {
+    throw new Error(
+      "Add at least one OPD service or package before completing OPD and issuing a bill.",
+    );
+  }
+
   const pkgItemsTotal = round2(
     unbilledItems
       .filter((item) => item.itemType === "package")
@@ -1947,7 +2041,11 @@ export async function createOpdBill(
 
   const billNo = await nextBillNo(ownerId);
   const billId = crypto.randomUUID();
-  const itemIds = unbilledItems.map((i) => i.id);
+  const itemIds = unbilledItems.flatMap((i) =>
+    "mergedIds" in i && Array.isArray(i.mergedIds) ? i.mergedIds : [i.id],
+  );
+
+  const shouldMoveOutOfOpd = patient.stage === "opd";
 
   const [inserted] = await atomic((d) => [
     d
@@ -1977,6 +2075,12 @@ export async function createOpdBill(
           .update(opdPatientItems)
           .set({ billId })
           .where(and(eq(opdPatientItems.ownerId, ownerId), inArray(opdPatientItems.id, itemIds)))
+      : d.select({ id: patients.id }).from(patients).where(eq(patients.id, input.patientId)),
+    shouldMoveOutOfOpd
+      ? d
+          .update(patients)
+          .set({ stage: "discharged", updatedAt: new Date() })
+          .where(and(eq(patients.id, input.patientId), eq(patients.ownerId, ownerId)))
       : d.select({ id: patients.id }).from(patients).where(eq(patients.id, input.patientId)),
   ]);
 
@@ -2161,7 +2265,9 @@ export async function dischargeAndBill(
 
   const billNo = await nextBillNo(ownerId);
   const billId = crypto.randomUUID();
-  const itemIds = unbilledItems.map((i) => i.id);
+  const itemIds = unbilledItems.flatMap((i) =>
+    "mergedIds" in i && Array.isArray(i.mergedIds) ? i.mergedIds : [i.id],
+  );
 
   const [, inserted] = await atomic((d) => [
     adm
@@ -2322,7 +2428,6 @@ export async function getBill(ownerId: string, billId: string) {
   const paid = round2(receiptRows.reduce((sum, r) => sum + num(r.amount), 0));
   const total = num(b.total);
 
-  // Merge duplicate service names so each service appears once with summed quantity and lineTotal
   const mergedMap = new Map<
     string,
     {
@@ -2518,31 +2623,6 @@ export async function removeReceipt(ownerId: string, receiptId: string) {
   if (!row) return null;
   await deleteEntryFor(ownerId, "receipt", receiptId);
   return row;
-}
-
-async function deleteEntryFor(
-  ownerId: string,
-  sourceType: "invoice" | "receipt" | "expense" | "liability" | "transfer" | "opening",
-  sourceId: string,
-) {
-  const rows = await db
-    .select({ id: journalEntries.id })
-    .from(journalEntries)
-    .where(
-      and(
-        eq(journalEntries.ownerId, ownerId),
-        eq(journalEntries.sourceType, sourceType),
-        eq(journalEntries.sourceId, sourceId),
-      ),
-    );
-  if (rows.length === 0) return;
-  const ids = rows.map((r) => r.id);
-  await db
-    .delete(journalLines)
-    .where(and(eq(journalLines.ownerId, ownerId), inArray(journalLines.entryId, ids)));
-  await db
-    .delete(journalEntries)
-    .where(and(eq(journalEntries.ownerId, ownerId), inArray(journalEntries.id, ids)));
 }
 
 export async function listExpenses(ownerId: string, from?: string, to?: string) {
@@ -3365,10 +3445,12 @@ export async function listSalesBills(ownerId: string) {
 }
 
 export async function getDashboard(ownerId: string) {
-  const [rows, admRows, opdVisitRows, receiptsToday] = await Promise.all([
+  const [rows, admRows, opdVisitRows, opdItemRows, billRows, receiptsToday] = await Promise.all([
     listPatients(ownerId),
     db.select().from(admissions).where(eq(admissions.ownerId, ownerId)),
     db.select().from(opdVisits).where(eq(opdVisits.ownerId, ownerId)),
+    db.select().from(opdPatientItems).where(eq(opdPatientItems.ownerId, ownerId)),
+    db.select().from(bills).where(eq(bills.ownerId, ownerId)),
     db.select().from(receipts).where(eq(receipts.ownerId, ownerId)),
   ]);
 
@@ -3376,13 +3458,29 @@ export async function getDashboard(ownerId: string) {
   const bucket = (stage: Stage) => rows.filter((r) => r.stage === stage);
   const sameDay = (value: unknown) => toLocalDateISO(value) === today;
 
-  const todayOpdVisits = opdVisitRows.filter((v) => sameDay(v.visitAt));
+  const patientsWithUnbilledOpd = new Set(
+    opdItemRows.filter((item) => !item.billId).map((item) => item.patientId),
+  );
+  const patientsBilledToday = new Set(
+    billRows.filter((b) => sameDay(b.issuedAt)).map((b) => b.patientId),
+  );
+
+  const activeOpdPatients = bucket("opd").filter(
+    (p) =>
+      p.stage === "opd" &&
+      !(patientsBilledToday.has(p.id) && !patientsWithUnbilledOpd.has(p.id)),
+  );
+  const activeOpdPatientIds = new Set(activeOpdPatients.map((p) => p.id));
+
+  const todayOpdVisits = opdVisitRows.filter(
+    (v) => sameDay(v.visitAt) && activeOpdPatientIds.has(v.patientId),
+  );
   const opdTodayPatientIds = Array.from(new Set(todayOpdVisits.map((v) => v.patientId)));
 
   return {
     stages: {
       registered: bucket("registered"),
-      opd: bucket("opd"),
+      opd: activeOpdPatients,
       ipd: bucket("ipd"),
       discharged: bucket("discharged"),
     },
