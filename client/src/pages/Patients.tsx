@@ -1,11 +1,17 @@
+// File: src/pages/Patients.tsx
 import { useEffect, useMemo, useState } from "react";
-import { Link, useSearch } from "wouter";
-import { Plus, Search, Users } from "lucide-react";
+import { Link, useLocation, useSearch } from "wouter";
+import { PackagePlus, Plus, Search, Users } from "lucide-react";
 import { trpc } from "@/_core/trpc";
+import { useAuth } from "@/_core/useAuth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { EmptyState, ErrorState, Pill, SkeletonList } from "@/components/clinic/ui";
-import { STAGE_META, formatDate, money, type Stage } from "@shared/clinic";
+import { buildRegisterPackageHref } from "@/lib/patientLinks";
+import { STAGE_META, STAGES, formatDate, money, type Stage } from "@shared/clinic";
+import { canPerformActivity } from "@shared/constants";
+
+const PENDING_STAGE_KEY = "__clinic_selected_stage__";
 
 const STAGE_FILTERS: Array<{ value: "all" | Stage; label: string }> = [
   { value: "all", label: "All" },
@@ -15,48 +21,162 @@ const STAGE_FILTERS: Array<{ value: "all" | Stage; label: string }> = [
   { value: "discharged", label: "Discharged" },
 ];
 
-function parseStageFromSearch(searchString: string): "all" | Stage {
-  const raw = new URLSearchParams(searchString).get("stage")?.trim().toLowerCase();
-  if (raw && raw in STAGE_META) {
-    return raw as Stage;
+function parseStageValue(raw: string | null | undefined): "all" | Stage | null {
+  const normalized = raw?.trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized === "all") return "all";
+  if (normalized in STAGE_META) {
+    return normalized as Stage;
   }
+  return null;
+}
+
+function resolveInitialStage(searchString: string): "all" | Stage {
+  const fromWouter = parseStageValue(new URLSearchParams(searchString).get("stage"));
+  if (fromWouter) return fromWouter;
+
+  if (typeof window !== "undefined") {
+    const fromWindowSearch = parseStageValue(
+      new URLSearchParams(window.location.search).get("stage"),
+    );
+    if (fromWindowSearch) return fromWindowSearch;
+
+    const fromWindowGlobal = parseStageValue(
+      String((window as unknown as Record<string, unknown>)[PENDING_STAGE_KEY] ?? ""),
+    );
+    if (fromWindowGlobal) return fromWindowGlobal;
+
+    try {
+      const fromStorage = parseStageValue(window.sessionStorage.getItem(PENDING_STAGE_KEY));
+      if (fromStorage) return fromStorage;
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   return "all";
 }
 
+function hasActiveAdmissionRecord(patient: Record<string, any>): boolean {
+  if (patient.hasActiveAdmission === true || patient.activeAdmission === true) {
+    return true;
+  }
+  const adm = patient.admission;
+  if (adm && typeof adm === "object") {
+    const status = String(adm.status ?? "").trim().toLowerCase();
+    if (status === "active" || (!status && !adm.dischargedAt)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveEffectiveStage(patient: Record<string, any>): Stage {
+  const hasActiveIpd = hasActiveAdmissionRecord(patient);
+  if (hasActiveIpd) {
+    return "ipd";
+  }
+
+  const rawStage = String(patient.stage ?? "").trim().toLowerCase();
+  const baseStage: Stage = rawStage in STAGE_META ? (rawStage as Stage) : "registered";
+
+  // If an OPD bill was already issued and the patient is not admitted in IPD,
+  // treat them as discharged rather than leaving them lingering in active OPD.
+  const billedTotal = Number(patient.billedTotal ?? 0);
+  const opdFeeTotal = Number(patient.opdFeeTotal ?? 0);
+  if (baseStage === "opd" && (billedTotal > 0 || opdFeeTotal > 0)) {
+    return "discharged";
+  }
+
+  return baseStage;
+}
+
 export default function Patients() {
+  const { user } = useAuth();
+  const canAct = canPerformActivity(user?.role);
+
   const search = useSearch();
-  const [stageFilter, setStageFilter] = useState<"all" | Stage>(() => parseStageFromSearch(search));
+  const [, navigate] = useLocation();
+  const [stageFilter, setStageFilter] = useState<"all" | Stage>(() =>
+    resolveInitialStage(search),
+  );
   const [queryText, setQueryText] = useState("");
 
   useEffect(() => {
-    setStageFilter(parseStageFromSearch(search));
+    const nextStage = resolveInitialStage(search);
+    setStageFilter(nextStage);
+    try {
+      window.sessionStorage.removeItem(PENDING_STAGE_KEY);
+      delete (window as unknown as Record<string, unknown>)[PENDING_STAGE_KEY];
+    } catch {
+      // ignore
+    }
   }, [search]);
+
+  useEffect(() => {
+    function handleStageEvent(event: Event) {
+      const custom = event as CustomEvent<string>;
+      const parsed = parseStageValue(custom.detail);
+      if (parsed) {
+        setStageFilter(parsed);
+      }
+    }
+    window.addEventListener("clinic:stage-change", handleStageEvent);
+    return () => window.removeEventListener("clinic:stage-change", handleStageEvent);
+  }, []);
+
+  function handleSelectStage(next: "all" | Stage) {
+    setStageFilter(next);
+    navigate(next === "all" ? "/patients" : `/patients?stage=${next}`, { replace: true });
+  }
 
   const patientsQuery = trpc.patients.list.useQuery(undefined, { staleTime: 30_000 });
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
   const currency = settings.data?.currency ?? "NPR";
 
-  const filteredPatients = useMemo(() => {
+  const patientsWithStage = useMemo(() => {
     const list = patientsQuery.data ?? [];
+    return list.map((patient) => ({
+      patient,
+      effectiveStage: resolveEffectiveStage(patient as Record<string, any>),
+    }));
+  }, [patientsQuery.data]);
+
+  const stageCounts = useMemo(() => {
+    const counts: Record<"all" | Stage, number> = {
+      all: patientsWithStage.length,
+      registered: 0,
+      opd: 0,
+      ipd: 0,
+      discharged: 0,
+    };
+    for (const item of patientsWithStage) {
+      if (STAGES.includes(item.effectiveStage)) {
+        counts[item.effectiveStage] += 1;
+      }
+    }
+    return counts;
+  }, [patientsWithStage]);
+
+  const filteredPatients = useMemo(() => {
     const normalizedSearch = queryText.trim().toLowerCase();
 
-    return list.filter((patient) => {
-      const patientStage =
-        (patient.stage as Stage) in STAGE_META ? (patient.stage as Stage) : "registered";
+    return patientsWithStage
+      .filter(({ patient, effectiveStage }) => {
+        if (stageFilter !== "all" && effectiveStage !== stageFilter) {
+          return false;
+        }
 
-      if (stageFilter !== "all" && patientStage !== stageFilter) {
-        return false;
-      }
+        if (!normalizedSearch) return true;
 
-      if (!normalizedSearch) return true;
-
-      return (
-        String(patient.fullName ?? "").toLowerCase().includes(normalizedSearch) ||
-        String(patient.code ?? "").toLowerCase().includes(normalizedSearch) ||
-        String(patient.phone ?? "").toLowerCase().includes(normalizedSearch)
-      );
-    });
-  }, [patientsQuery.data, stageFilter, queryText]);
+        return (
+          String(patient.fullName ?? "").toLowerCase().includes(normalizedSearch) ||
+          String(patient.code ?? "").toLowerCase().includes(normalizedSearch) ||
+          String(patient.phone ?? "").toLowerCase().includes(normalizedSearch)
+        );
+      })
+      .map(({ patient, effectiveStage }) => ({ patient, effectiveStage }));
+  }, [patientsWithStage, stageFilter, queryText]);
 
   if (patientsQuery.isLoading) {
     return (
@@ -77,6 +197,8 @@ export default function Patients() {
     );
   }
 
+  const returnPath = stageFilter === "all" ? "/patients" : `/patients?stage=${stageFilter}`;
+
   return (
     <div className="mx-auto max-w-[1520px] space-y-2.5 px-2 py-2 sm:px-3">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card px-3 py-2">
@@ -87,32 +209,36 @@ export default function Patients() {
               Patients{stageFilter !== "all" ? ` · ${STAGE_META[stageFilter].label}` : ""}
             </h1>
             <p className="text-xs text-muted-foreground">
-              Showing {filteredPatients.length} of {(patientsQuery.data ?? []).length} patients
+              Showing {filteredPatients.length} of {patientsWithStage.length} patients
             </p>
           </div>
         </div>
 
-        <Button asChild size="sm" className="h-7 gap-1 px-2.5 text-xs">
-          <Link to="/patients/new">
-            <Plus className="size-3.5" /> New patient
-          </Link>
-        </Button>
+        {canAct && (
+          <Button asChild size="sm" className="h-7 gap-1 px-2.5 text-xs">
+            <Link to="/patients/new">
+              <Plus className="size-3.5" /> New patient
+            </Link>
+          </Button>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card px-3 py-2">
         <div className="flex flex-wrap items-center gap-1">
           {STAGE_FILTERS.map((item) => {
             const active = stageFilter === item.value;
+            const count = stageCounts[item.value] ?? 0;
             return (
               <Button
                 key={item.value}
                 type="button"
                 size="sm"
                 variant={active ? "default" : "outline"}
-                className="h-6 px-2.5 text-xs"
-                onClick={() => setStageFilter(item.value)}
+                className="h-6 gap-1 px-2.5 text-xs"
+                onClick={() => handleSelectStage(item.value)}
               >
-                {item.label}
+                <span>{item.label}</span>
+                <span className="tabular-nums opacity-80">({count})</span>
               </Button>
             );
           })}
@@ -136,12 +262,13 @@ export default function Patients() {
         />
       ) : (
         <div className="divide-y rounded-xl border bg-card">
-          {filteredPatients.map((patient) => {
-            const st: Stage =
-              (patient.stage as Stage) in STAGE_META
-                ? (patient.stage as Stage)
-                : "registered";
-            const meta = STAGE_META[st];
+          {filteredPatients.map(({ patient, effectiveStage }) => {
+            const meta = STAGE_META[effectiveStage];
+            const registerPackageHref = buildRegisterPackageHref({
+              patientId: String(patient.id),
+              patientName: String(patient.fullName ?? ""),
+              returnTo: returnPath,
+            });
 
             return (
               <div
@@ -167,13 +294,20 @@ export default function Patients() {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-3 tabular-nums">
+                <div className="flex items-center gap-2 sm:gap-3 tabular-nums">
                   <div className="text-right">
                     <p className="text-[0.6rem] text-muted-foreground uppercase">Due</p>
                     <p className="font-bold text-rose-600">
                       {money(Number(patient.due ?? 0), currency)}
                     </p>
                   </div>
+                  {canAct && (
+                    <Button asChild size="sm" variant="outline" className="h-6 gap-1 px-2 text-xs">
+                      <Link to={registerPackageHref}>
+                        <PackagePlus className="size-3" /> Register package
+                      </Link>
+                    </Button>
+                  )}
                   <Button asChild size="sm" variant="outline" className="h-6 px-2 text-xs">
                     <Link to={`/patients/${patient.id}`}>Open</Link>
                   </Button>

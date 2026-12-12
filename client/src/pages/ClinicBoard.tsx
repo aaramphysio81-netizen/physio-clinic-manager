@@ -1,3 +1,4 @@
+// File: src/pages/ClinicBoard.tsx (or wherever ClinicBoard lives)
 import { useMemo, useState } from "react";
 import { Link, useLocation } from "wouter";
 import {
@@ -7,6 +8,7 @@ import {
   CheckCircle2,
   ClipboardList,
   PackageCheck,
+  PackagePlus,
   Plus,
   ReceiptText,
   Search,
@@ -23,6 +25,7 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { ErrorState, PageHeader, Pill, SkeletonList } from "@/components/clinic/ui";
 import { AdmitDialog, DischargeDialog, OpdDialog } from "@/components/clinic/actions";
+import { buildRegisterPackageHref } from "@/lib/patientLinks";
 import {
   STAGE_META,
   STAGES,
@@ -116,10 +119,13 @@ type BoardDataWithOpdIds = {
     activeIpd?: number;
     totalPatients?: number;
     totalSales?: number;
+    netBilledTotal?: number;
+    totalBilled?: number;
     totalDue?: number;
     receivedToday?: number;
   };
   opdTodayPatientIds?: string[];
+  todayOpdActivitiesCount?: number;
 };
 
 const PENDING_STAGE_KEY = "__clinic_selected_stage__";
@@ -553,7 +559,6 @@ function ClinicReportTab({ currency }: { currency: string }) {
 
   return (
     <div className="space-y-3">
-      {/* Period filter bar */}
       <div className="card-soft flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card p-3">
         <div>
           <h2 className="font-display text-sm font-bold sm:text-base">
@@ -597,7 +602,6 @@ function ClinicReportTab({ currency }: { currency: string }) {
 
       {!summaryQuery.isLoading && !summaryQuery.isError && data && (
         <>
-          {/* Income from different sources */}
           <section
             aria-label="Income by source"
             className="card-soft space-y-3 rounded-xl border border-border bg-card p-3 sm:p-4"
@@ -655,7 +659,6 @@ function ClinicReportTab({ currency }: { currency: string }) {
             </div>
           </section>
 
-          {/* IPD Room Occupancy: AC / Non-AC x With Food / Without Food */}
           <section
             aria-label="IPD room occupancy report"
             className="card-soft space-y-3 rounded-xl border border-border bg-card p-3 sm:p-4"
@@ -775,8 +778,6 @@ function ClinicReportTab({ currency }: { currency: string }) {
               </div>
             )}
           </section>
-
-          <PackageSessionTracker />
         </>
       )}
     </div>
@@ -802,6 +803,10 @@ export default function ClinicBoard() {
   const [duesModalOpen, setDuesModalOpen] = useState(false);
 
   const currency = settings.data?.currency ?? "NPR";
+  const settingsRecord = (settings.data ?? {}) as Record<string, unknown>;
+  const defaultRateWithFood = Number(settingsRecord.ipdRateWithFood ?? 1500) || 1500;
+  const defaultRateWithoutFood = Number(settingsRecord.ipdRateWithoutFood ?? 1000) || 1000;
+
   const boardData = board.data as BoardDataWithOpdIds | undefined;
   const stats = boardData?.stats;
 
@@ -849,9 +854,25 @@ export default function ClinicBoard() {
     );
 
     const opdIds = boardData?.opdTodayPatientIds;
-    const opdTodayMatches = Array.isArray(opdIds)
-      ? opdIds.map((id) => byId.get(id)).filter((p): p is PatientRow => Boolean(p))
-      : (stagesMap.opd ?? []).filter((p) => isSameLocalDayAsToday(p.updatedAt, today));
+    const uniqueOpdIds = Array.isArray(opdIds) ? Array.from(new Set(opdIds)) : [];
+    const opdTodayMatches =
+      uniqueOpdIds.length > 0
+        ? uniqueOpdIds.map((id) => byId.get(id)).filter((p): p is PatientRow => Boolean(p))
+        : (stagesMap.opd ?? []).filter((p) => isSameLocalDayAsToday(p.updatedAt, today));
+
+    const opdTodayPatientsCount =
+      typeof stats?.opdToday === "number"
+        ? stats.opdToday
+        : uniqueOpdIds.length > 0
+          ? uniqueOpdIds.length
+          : opdTodayMatches.length > 0
+            ? opdTodayMatches.length
+            : stagesMap.opd.length;
+
+    const opdVisitsTodayCount =
+      typeof boardData?.todayOpdActivitiesCount === "number"
+        ? boardData.todayOpdActivitiesCount
+        : opdTodayPatientsCount;
 
     const ipdPatients = stagesMap.ipd ?? [];
     const dischargedPatients = stagesMap.discharged ?? [];
@@ -859,12 +880,17 @@ export default function ClinicBoard() {
       .filter((p) => Number(p.due ?? 0) > 0)
       .sort((a, b) => Number(b.due ?? 0) - Number(a.due ?? 0));
 
+    const totalSalesValue = Number(
+      stats?.totalSales ?? stats?.netBilledTotal ?? stats?.totalBilled ?? 0,
+    );
+
     return {
       registeredTodayCount: stats?.registeredToday ?? registeredTodayMatches.length,
-      opdTodayCount: stats?.opdToday ?? opdTodayMatches.length,
+      opdTodayCount: opdTodayPatientsCount,
+      opdVisitsTodayCount,
       admittedNowCount: stats?.activeIpd ?? ipdPatients.length,
       dischargedCount: dischargedPatients.length,
-      totalSales: Number(stats?.totalSales ?? 0),
+      totalSales: totalSalesValue,
       duePatients,
       ipdPatients,
     };
@@ -919,7 +945,6 @@ export default function ClinicBoard() {
           />
         </div>
 
-        {/* Dashboard View Tabs: Patient Board vs Report */}
         <div className="flex items-center gap-1.5 border-b border-border pb-2" role="tablist">
           <button
             type="button"
@@ -955,7 +980,6 @@ export default function ClinicBoard() {
           <ClinicReportTab currency={currency} />
         ) : (
           <>
-            {/* Top Summary Boxes */}
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6 sm:gap-2.5">
               <button
                 type="button"
@@ -998,7 +1022,8 @@ export default function ClinicBoard() {
                       {counts.opdTodayCount}
                     </p>
                     <p className="mt-1 truncate text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] text-muted-foreground">
-                      Treatment visits logged
+                      {counts.opdVisitsTodayCount}{" "}
+                      {counts.opdVisitsTodayCount === 1 ? "activity" : "activities"} logged today
                     </p>
                   </div>
                   <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-teal-100 text-teal-700">
@@ -1083,7 +1108,6 @@ export default function ClinicBoard() {
                 </div>
               </button>
 
-              {/* Total Sales box right before Outstanding Dues */}
               <button
                 type="button"
                 onClick={() => navigate("/billing")}
@@ -1139,7 +1163,6 @@ export default function ClinicBoard() {
               </button>
             </div>
 
-            {/* Search */}
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
@@ -1170,6 +1193,11 @@ export default function ClinicBoard() {
                 ) : (
                   searchResults.map((p) => {
                     const meta = getStageMeta(p.stage);
+                    const pkgHref = buildRegisterPackageHref({
+                      patientId: p.id,
+                      patientName: p.fullName,
+                      returnTo: "/clinic",
+                    });
                     return (
                       <div
                         key={p.id}
@@ -1187,7 +1215,12 @@ export default function ClinicBoard() {
                           <p className="text-[0.7rem] text-muted-foreground">{p.code}</p>
                         </Link>
                         {canAct && (
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Button asChild size="sm" variant="outline" className="h-7 rounded-lg px-2 text-xs">
+                              <Link to={pkgHref}>
+                                <PackagePlus className="mr-1 size-3" /> Package
+                              </Link>
+                            </Button>
                             {p.stage !== "discharged" && (
                               <Button
                                 size="sm"
@@ -1231,12 +1264,10 @@ export default function ClinicBoard() {
               <ErrorState message={board.error.message} onRetry={() => board.refetch()} />
             )}
 
-            {/* Clinic Package Session Tracker */}
             <PackageSessionTracker />
           </>
         )}
 
-        {/* Outstanding Dues Modal */}
         {duesModalOpen && (
           <div
             className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
@@ -1278,6 +1309,11 @@ export default function ClinicBoard() {
                 ) : (
                   counts.duePatients.map((p) => {
                     const meta = getStageMeta(p.stage);
+                    const pkgHref = buildRegisterPackageHref({
+                      patientId: p.id,
+                      patientName: p.fullName,
+                      returnTo: "/clinic",
+                    });
                     return (
                       <div
                         key={p.id}
@@ -1298,10 +1334,17 @@ export default function ClinicBoard() {
                           </p>
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5">
                           <span className="text-xs font-bold text-rose-600">
                             {money(Number(p.due ?? 0), currency)}
                           </span>
+                          {canAct && (
+                            <Button asChild size="sm" variant="ghost" className="h-7 rounded-lg px-2 text-xs">
+                              <Link to={pkgHref} onClick={() => setDuesModalOpen(false)}>
+                                Package
+                              </Link>
+                            </Button>
+                          )}
                           <Button asChild size="sm" variant="outline" className="h-7 rounded-lg px-2 text-xs">
                             <Link
                               to={
@@ -1335,7 +1378,6 @@ export default function ClinicBoard() {
           </div>
         )}
 
-        {/* Dialogs */}
         {canAct && dialog?.kind === "opd" && (
           <OpdDialog
             open
@@ -1353,6 +1395,8 @@ export default function ClinicBoard() {
             patientId={dialog.patient.id}
             patientName={dialog.patient.fullName}
             currency={currency}
+            defaultRateWithFood={defaultRateWithFood}
+            defaultRateWithoutFood={defaultRateWithoutFood}
             onDone={refresh}
           />
         )}

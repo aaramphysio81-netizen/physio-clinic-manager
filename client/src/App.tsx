@@ -1,3 +1,4 @@
+import type { ReactElement, ReactNode } from "react";
 import { Route, Switch, useLocation, Redirect, Link } from "wouter";
 import Protected from "./_core/Protected";
 import Login from "./pages/Login";
@@ -15,10 +16,19 @@ import Settings from "./pages/Settings";
 import { AppShell } from "./components/clinic/AppShell";
 import { DepartmentProvider, hasStoredDepartment } from "./components/clinic/department";
 
+function getStoredDepartmentSafely(): string | null {
+  try {
+    if (!hasStoredDepartment()) return null;
+    return window.localStorage.getItem("physio.department");
+  } catch {
+    return null;
+  }
+}
+
 /** `/` — resume the last department, or ask which one to open. */
 function Root() {
-  if (hasStoredDepartment()) {
-    const stored = localStorage.getItem("physio.department");
+  const stored = getStoredDepartmentSafely();
+  if (stored) {
     if (stored === "accounting") return <Redirect to="/accounting" />;
     if (stored === "stock") return <Redirect to="/stock" />;
     if (stored === "sales_purchase") return <Redirect to="/sales" />;
@@ -28,16 +38,10 @@ function Root() {
 }
 
 /** Every signed-in page shares the shell (header, left navigation, tab bar). */
-function Shell({
-  children,
-  routeKey,
-}: {
-  children: React.ReactNode;
-  routeKey?: string;
-}) {
+function Shell({ children }: { children: ReactNode }) {
   return (
     <Protected>
-      <AppShell key={routeKey}>{children}</AppShell>
+      <AppShell>{children}</AppShell>
     </Protected>
   );
 }
@@ -46,8 +50,13 @@ export default function App() {
   const [location] = useLocation();
   const currentPath = location.split("?")[0] || "/";
 
+  const ProviderWithOptionalPath = DepartmentProvider as unknown as (props: {
+    children: ReactNode;
+    path?: string;
+  }) => ReactElement;
+
   return (
-    <DepartmentProvider path={currentPath}>
+    <ProviderWithOptionalPath path={currentPath}>
       <Switch>
         <Route path="/login" component={Login} />
         <Route path="/signup" component={Signup} />
@@ -59,89 +68,110 @@ export default function App() {
         </Route>
 
         <Route path="/clinic">
-          <Shell routeKey="/clinic">
+          <Shell>
             <ClinicBoard />
           </Shell>
         </Route>
 
         {/* Legacy alias — the scaffold's Home links here. */}
         <Route path="/dashboard">
-          <Shell routeKey="/dashboard">
+          <Shell>
             <ClinicBoard />
           </Shell>
         </Route>
 
         <Route path="/patients/new">
-          <Shell routeKey="/patients/new">
+          <Shell>
             <NewPatient />
           </Shell>
         </Route>
 
+        <Route path="/patients/:id/register-package">
+          {(params) => {
+            const id = params?.id ?? "";
+            return (
+              <Shell>
+                <PatientDetail
+                  key={`patient-${id}`}
+                  patientIdProp={id}
+                  autoOpenPackage
+                />
+              </Shell>
+            );
+          }}
+        </Route>
+
         <Route path="/patients/:id/bill/:billId">
-          {(routeProps) => (
-            <Shell
-              routeKey={`/patients/${routeProps?.params?.id ?? ""}/bill/${routeProps?.params?.billId ?? ""}`}
-            >
-              <BillView
-                patientId={routeProps?.params?.id ?? ""}
-                billId={routeProps?.params?.billId ?? ""}
-              />
-            </Shell>
-          )}
+          {(params) => {
+            const id = params?.id ?? "";
+            const billId = params?.billId ?? "";
+            return (
+              <Shell>
+                <BillView key={`bill-${id}-${billId}`} />
+              </Shell>
+            );
+          }}
         </Route>
 
         <Route path="/patients/:id">
-          {(routeProps) => (
-            <Shell routeKey={`/patients/${routeProps?.params?.id ?? ""}`}>
-              <PatientDetail patientIdProp={routeProps?.params?.id ?? ""} />
-            </Shell>
-          )}
+          {(params) => {
+            const id = params?.id ?? "";
+            return (
+              <Shell>
+                <PatientDetail
+                  key={`patient-${id}`}
+                  patientIdProp={id}
+                  autoOpenPackage={false}
+                />
+              </Shell>
+            );
+          }}
         </Route>
 
         <Route path="/patients">
-          <Shell routeKey="/patients">
+          <Shell>
             <Patients />
           </Shell>
         </Route>
 
         <Route path="/billing">
-          <Shell routeKey="/billing">
+          <Shell>
             <Billing />
           </Shell>
         </Route>
 
         <Route path="/sales">
-          <Shell routeKey="/sales">
-            <SalesPurchase mode="sales_purchase" />
+          <Shell>
+            <SalesPurchase />
           </Shell>
         </Route>
 
         <Route path="/purchase">
-          <Shell routeKey="/purchase">
-            <SalesPurchase mode="sales_purchase" />
+          <Shell>
+            <SalesPurchase />
           </Shell>
         </Route>
 
         <Route path="/sales-purchase">
-          <Shell routeKey="/sales-purchase">
-            <SalesPurchase mode="sales_purchase" />
+          <Shell>
+            <SalesPurchase />
           </Shell>
         </Route>
 
         <Route path="/stock">
-          <Shell routeKey="/stock">
-            <SalesPurchase mode="stock" />
+          <Shell>
+            <SalesPurchase />
           </Shell>
         </Route>
 
         <Route path="/accounting">
-          <Shell routeKey="/accounting">
+          <Shell>
             <Accounting />
           </Shell>
         </Route>
 
         <Route path="/settings">
-          <Shell routeKey="/settings">
+          <Shell>
             <Settings />
           </Shell>
         </Route>
@@ -149,9 +179,11 @@ export default function App() {
         <Route>
           <div className="mx-auto flex min-h-screen max-w-md flex-col items-center justify-center gap-3 p-8 text-center">
             <p className="font-display text-2xl font-bold tracking-tight">Page not found</p>
-            <p className="text-sm text-muted-foreground">That page doesn't exist in this app.</p>
+            <p className="text-sm text-muted-foreground">
+              That page doesn&apos;t exist in this app.
+            </p>
             <Link
-              to="/clinic"
+              href="/clinic"
               className="text-sm font-semibold text-primary underline underline-offset-4"
             >
               Go to the patient board
@@ -159,6 +191,6 @@ export default function App() {
           </div>
         </Route>
       </Switch>
-    </DepartmentProvider>
+    </ProviderWithOptionalPath>
   );
 }

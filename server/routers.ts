@@ -1,3 +1,4 @@
+// File: server/routers.ts
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import { promisify } from "node:util";
@@ -32,11 +33,185 @@ import {
   StorageError,
 } from "./_core/storage";
 import * as q from "./db";
+import { recordSalePayment } from "./ledger";
 
 const execFileAsync = promisify(execFile);
 
+const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
+const idempotencyCache = new Map<
+  string,
+  { expiresAt: number; inFlight?: Promise<unknown>; value?: unknown }
+>();
+
+function pruneExpiredIdempotencyEntries(now: number) {
+  if (idempotencyCache.size < 200) return;
+  for (const [key, entry] of idempotencyCache.entries()) {
+    if (entry.expiresAt <= now && !entry.inFlight) {
+      idempotencyCache.delete(key);
+    }
+  }
+}
+
+async function runIdempotent<T>(
+  scopeKey: string,
+  idempotencyKey: string | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const cleanKey = idempotencyKey?.trim();
+  if (!cleanKey) {
+    return await fn();
+  }
+
+  const now = Date.now();
+  pruneExpiredIdempotencyEntries(now);
+
+  const cacheKey = `${scopeKey}:${cleanKey}`;
+  const existing = idempotencyCache.get(cacheKey);
+  if (existing && existing.expiresAt > now) {
+    if (existing.inFlight) {
+      return (await existing.inFlight) as T;
+    }
+    if ("value" in existing) {
+      return existing.value as T;
+    }
+  }
+
+  const promise = (async () => {
+    try {
+      const result = await fn();
+      idempotencyCache.set(cacheKey, {
+        expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
+        value: result,
+      });
+      return result;
+    } catch (err) {
+      idempotencyCache.delete(cacheKey);
+      throw err;
+    }
+  })();
+
+  idempotencyCache.set(cacheKey, {
+    expiresAt: now + IDEMPOTENCY_TTL_MS,
+    inFlight: promise,
+  });
+
+  return await promise;
+}
+
+function roundMoney(value: number): number {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+async function completeOpdStageIfNotInIpd(clinicOwnerId: string, patientId: string) {
+  const dbHelpers = q as Record<string, unknown>;
+  const markFn =
+    typeof dbHelpers.completeOpdVisitAndStage === "function"
+      ? (dbHelpers.completeOpdVisitAndStage as (
+          ownerId: string,
+          pid: string,
+        ) => Promise<unknown>)
+      : typeof dbHelpers.markOpdCompleted === "function"
+        ? (dbHelpers.markOpdCompleted as (ownerId: string, pid: string) => Promise<unknown>)
+        : null;
+
+  if (markFn) {
+    await markFn(clinicOwnerId, patientId);
+    return;
+  }
+
+  if (typeof q.getPatientDetail === "function" && typeof q.updatePatient === "function") {
+    const detail = (await q.getPatientDetail(clinicOwnerId, patientId)) as
+      | Record<string, unknown>
+      | null
+      | undefined;
+    const patientRow = (detail?.patient ?? detail) as Record<string, unknown> | undefined;
+    const currentStage = String(patientRow?.stage ?? "").toLowerCase();
+    const hasActiveAdmission = Boolean(
+      detail?.admission ?? detail?.activeAdmission ?? detail?.currentAdmission,
+    );
+
+    if (currentStage === "opd" && !hasActiveAdmission) {
+      await q.updatePatient(clinicOwnerId, patientId, {
+        stage: "discharged",
+      } as Parameters<typeof q.updatePatient>[2]);
+    }
+  }
+}
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) return err.message.trim();
+  if (typeof err === "object" && err !== null) {
+    const e = err as {
+      message?: unknown;
+      stderr?: unknown;
+      stdout?: unknown;
+      cause?: { message?: unknown };
+    };
+    const text = String(e.stderr || e.stdout || e.message || e.cause?.message || "").trim();
+    if (text) return text;
+  }
+  return fallback;
+}
+
+function isActiveOpdPackageError(err: unknown): boolean {
+  const msg = getErrorMessage(err, "");
+  return /cannot admit patient to ipd while opd package/i.test(msg);
+}
+
+function isPgLockOrSerializationError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const e = err as { code?: unknown; cause?: { code?: unknown }; message?: unknown };
+  const code = String(e.code ?? e.cause?.code ?? "");
+  if (code === "40001" || code === "40P01" || code === "55P03") {
+    return true;
+  }
+  const msg = String(e.message ?? "").toLowerCase();
+  return (
+    msg.includes("deadlock detected") ||
+    msg.includes("could not serialize access") ||
+    msg.includes("lock timeout") ||
+    msg.includes("canceling statement due to lock timeout")
+  );
+}
+
+function mapMutationError(err: unknown, fallback: string): TRPCError {
+  if (err instanceof TRPCError) return err;
+  const message = getErrorMessage(err, fallback);
+  if (isActiveOpdPackageError(err)) {
+    return new TRPCError({
+      code: "BAD_REQUEST",
+      message,
+      cause: { code: "ACTIVE_OPD_PACKAGE", reason: "active_opd_package" },
+    });
+  }
+  if (isPgLockOrSerializationError(err)) {
+    return new TRPCError({
+      code: "CONFLICT",
+      message: "Concurrent update conflict detected. Please retry your request.",
+    });
+  }
+  if (/not found/i.test(message)) {
+    return new TRPCError({ code: "NOT_FOUND", message });
+  }
+  return new TRPCError({
+    code: "BAD_REQUEST",
+    message,
+  });
+}
+
 async function pushCodeToGitHub(commitMessage?: string) {
   const cwd = process.cwd();
+
+  try {
+    await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], { cwd });
+    await execFileAsync("git", ["remote", "get-url", "origin"], { cwd });
+  } catch {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message:
+        "Git repository or 'origin' remote is not available in this runtime environment.",
+    });
+  }
 
   await execFileAsync("git", ["add", "-A"], { cwd });
 
@@ -69,12 +244,14 @@ async function pushCodeToGitHub(commitMessage?: string) {
     hadNewCommit: hasChanges,
     message: hasChanges
       ? `Committed and pushed code to ${branch}. Vercel deployment triggered.`
-      : `Working tree already committed; pushed ${branch} to GitHub.`,
+      : `Working tree clean; pushed ${branch} to GitHub.`,
     output: (pushOut || pushErr).trim(),
   };
 }
 
 const roleEnum = z.enum(["owner", "admin", "staff", "viewer"]);
+const tradePaymentEnum = z.enum(["cash", "bank", "credit"]);
+const idempotencyKeySchema = z.string().trim().min(1).max(128).optional();
 
 const usernameSchema = z
   .string()
@@ -98,6 +275,30 @@ function buildBaseUsername(username?: string | null, email?: string | null): str
     .replace(/[^a-zA-Z0-9._-]/g, "_")
     .replace(/^[._-]+|[._-]+$/g, "");
   return (cleanedEmail || "user").slice(0, 28);
+}
+
+async function resolveUniqueUsername(explicitUsername: string | undefined, email: string | null) {
+  const baseUsername = buildBaseUsername(explicitUsername, email);
+  if (explicitUsername?.trim()) {
+    return baseUsername;
+  }
+
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const candidate =
+      attempt === 0
+        ? baseUsername
+        : `${baseUsername.slice(0, 25)}_${Math.floor(100 + Math.random() * 900)}`;
+    const [existing] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.username, candidate))
+      .limit(1);
+    if (!existing) {
+      return candidate;
+    }
+  }
+
+  return `${baseUsername.slice(0, 20)}_${crypto.randomBytes(2).toString("hex")}`;
 }
 
 async function assertNotLastOwner(userId: string, nextRole?: string) {
@@ -147,28 +348,9 @@ const authRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       try {
-        const baseUsername = buildBaseUsername(input.username, input.email);
-        let finalUsername = baseUsername;
-
-        if (!input.username?.trim()) {
-          for (let attempt = 0; attempt < 5; attempt++) {
-            const candidate =
-              attempt === 0
-                ? baseUsername
-                : `${baseUsername.slice(0, 26)}_${Math.floor(100 + Math.random() * 900)}`;
-            const [existing] = await db
-              .select({ id: users.id })
-              .from(users)
-              .where(eq(users.username, candidate))
-              .limit(1);
-            if (!existing) {
-              finalUsername = candidate;
-              break;
-            }
-          }
-        }
-
         const normalizedEmail = input.email ? input.email.trim().toLowerCase() : null;
+        const finalUsername = await resolveUniqueUsername(input.username, normalizedEmail);
+
         const user = await registerLocalUser(
           finalUsername,
           input.password,
@@ -235,28 +417,9 @@ const authRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       try {
-        const baseUsername = buildBaseUsername(input.username, input.email);
-        let finalUsername = baseUsername;
-
-        if (!input.username?.trim()) {
-          for (let attempt = 0; attempt < 5; attempt++) {
-            const candidate =
-              attempt === 0
-                ? baseUsername
-                : `${baseUsername.slice(0, 26)}_${Math.floor(100 + Math.random() * 900)}`;
-            const [existing] = await db
-              .select({ id: users.id })
-              .from(users)
-              .where(eq(users.username, candidate))
-              .limit(1);
-            if (!existing) {
-              finalUsername = candidate;
-              break;
-            }
-          }
-        }
-
         const normalizedEmail = input.email ? input.email.trim().toLowerCase() : null;
+        const finalUsername = await resolveUniqueUsername(input.username, normalizedEmail);
+
         return await createUserByOwner(ctx.user.role, {
           ...input,
           username: finalUsername,
@@ -382,27 +545,7 @@ const authRouter = router({
         });
       }
 
-      const [target] = await db
-        .select({ id: users.id, role: users.role })
-        .from(users)
-        .where(eq(users.id, input.userId))
-        .limit(1);
-      if (!target) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "User not found." });
-      }
-
-      if (target.role === "owner") {
-        const owners = await db
-          .select({ id: users.id })
-          .from(users)
-          .where(eq(users.role, "owner"));
-        if (owners.length <= 1) {
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message: "Cannot delete the last remaining Owner account.",
-          });
-        }
-      }
+      await assertNotLastOwner(input.userId, "staff");
 
       try {
         await db.delete(users).where(eq(users.id, input.userId));
@@ -474,6 +617,7 @@ const authRouter = router({
 
 const stageEnum = z.enum(["registered", "opd", "ipd", "discharged"]);
 const money = z.number().min(0).max(100_000_000);
+const positiveMoney = z.number().gt(0, "Amount must be greater than zero").max(100_000_000);
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a YYYY-MM-DD date");
 const fyCodeSchema = z
   .string()
@@ -507,7 +651,13 @@ const patientsRouter = router({
         notes: z.string().trim().max(2000).nullable().optional(),
       }),
     )
-    .mutation(({ ctx, input }) => q.createPatient(ctx.clinicOwnerId, input)),
+    .mutation(async ({ ctx, input }) => {
+      try {
+        return await q.createPatient(ctx.clinicOwnerId, input);
+      } catch (e) {
+        throw mapMutationError(e, "Could not register patient.");
+      }
+    }),
 
   update: activeMemberProcedure
     .input(
@@ -523,10 +673,14 @@ const patientsRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const { id, ...rest } = input;
-      const row = await q.updatePatient(ctx.clinicOwnerId, id, rest);
-      if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
-      return row;
+      try {
+        const { id, ...rest } = input;
+        const row = await q.updatePatient(ctx.clinicOwnerId, id, rest);
+        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
+        return row;
+      } catch (e) {
+        throw mapMutationError(e, "Could not update patient.");
+      }
     }),
 
   delete: accountingEditorProcedure
@@ -539,11 +693,7 @@ const patientsRouter = router({
         }
         return { ok: true, id: deleted.id };
       } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not delete patient.",
-        });
+        throw mapMutationError(e, "Could not delete patient.");
       }
     }),
 });
@@ -559,60 +709,128 @@ const opdRouter = router({
         packageId: z.uuid().nullable().optional(),
         serviceIds: z.array(z.uuid()).optional(),
         serviceTimes: z.record(z.string(), z.number().int().min(1).max(200)).optional(),
+        serviceRates: z.record(z.string(), money).optional(),
+        items: z
+          .array(
+            z.object({
+              serviceId: z.uuid(),
+              name: z.string().optional(),
+              rate: money,
+              quantity: z.number().int().min(1).max(200),
+              lineTotal: money.optional(),
+            }),
+          )
+          .optional(),
         keepInIpd: z.boolean().optional(),
         issueBillImmediately: z.boolean().default(false),
         otherCharges: money.optional(),
         discount: money.optional(),
         billNotes: z.string().trim().max(2000).nullable().optional(),
+        idempotencyKey: idempotencyKeySchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const normalizedInput = {
-        ...input,
-        fee: !input.packageId && (input.serviceIds?.length ?? 0) > 0 ? 0 : input.fee,
-      };
+      return await runIdempotent(
+        `opd.send:${ctx.clinicOwnerId}:${input.patientId}`,
+        input.idempotencyKey,
+        async () => {
+          const hasCustomServiceItems =
+            !input.packageId &&
+            ((input.items?.length ?? 0) > 0 ||
+              (input.serviceRates && Object.keys(input.serviceRates).length > 0));
 
-      let visit: Awaited<ReturnType<typeof q.sendToOpd>>;
-      try {
-        visit = await q.sendToOpd(
-          ctx.clinicOwnerId,
-          normalizedInput.patientId,
-          normalizedInput as Parameters<typeof q.sendToOpd>[2],
-        );
-      } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not start OPD visit.",
-        });
-      }
-      if (!visit) throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
+          const derivedServiceTimes: Record<string, number> = {
+            ...(input.serviceTimes ?? {}),
+          };
+          const customRateMap = new Map<string, number>();
 
-      let bill = null;
-      if (normalizedInput.issueBillImmediately) {
-        const visitId =
-          typeof visit === "object" && visit !== null && "id" in visit && typeof visit.id === "string"
-            ? visit.id
-            : null;
-        try {
-          bill = await q.createOpdBill(ctx.clinicOwnerId, {
-            patientId: normalizedInput.patientId,
-            opdVisitId: visitId,
-            opdFee: normalizedInput.fee,
-            otherCharges: normalizedInput.otherCharges,
-            discount: normalizedInput.discount,
-            notes: normalizedInput.billNotes ?? normalizedInput.treatmentNotes ?? null,
-          });
-        } catch (e) {
-          if (e instanceof TRPCError) throw e;
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message: e instanceof Error ? e.message : "Could not issue OPD bill immediately.",
-          });
-        }
-      }
+          if (input.serviceRates) {
+            for (const [svcId, rate] of Object.entries(input.serviceRates)) {
+              customRateMap.set(svcId, rate);
+            }
+          }
+          if (input.items) {
+            for (const item of input.items) {
+              customRateMap.set(item.serviceId, item.rate);
+              derivedServiceTimes[item.serviceId] = item.quantity;
+            }
+          }
 
-      return { visit, bill };
+          const normalizedInput = {
+            ...input,
+            serviceTimes:
+              Object.keys(derivedServiceTimes).length > 0 ? derivedServiceTimes : input.serviceTimes,
+            serviceIds: hasCustomServiceItems ? [] : input.serviceIds,
+            fee: !input.packageId && (input.serviceIds?.length ?? 0) > 0 ? 0 : input.fee,
+          };
+
+          let visit: Awaited<ReturnType<typeof q.sendToOpd>>;
+          try {
+            visit = await q.sendToOpd(
+              ctx.clinicOwnerId,
+              normalizedInput.patientId,
+              normalizedInput as Parameters<typeof q.sendToOpd>[2],
+            );
+          } catch (e) {
+            throw mapMutationError(e, "Could not start OPD visit.");
+          }
+          if (!visit) {
+            throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
+          }
+
+          const visitId =
+            typeof visit === "object" &&
+            visit !== null &&
+            "id" in visit &&
+            typeof visit.id === "string"
+              ? visit.id
+              : null;
+
+          if (hasCustomServiceItems) {
+            const serviceIdsToInsert =
+              input.items && input.items.length > 0
+                ? input.items.map((item) => item.serviceId)
+                : (input.serviceIds ?? []);
+
+            await Promise.all(
+              serviceIdsToInsert.map((serviceId) => {
+                const quantity = Math.max(
+                  1,
+                  Math.floor(Number(derivedServiceTimes[serviceId]) || 1),
+                );
+                const customUnitPrice = customRateMap.get(serviceId);
+                return q.addOpdPatientItem(ctx.clinicOwnerId, {
+                  patientId: input.patientId,
+                  opdVisitId: visitId,
+                  itemType: "service",
+                  serviceId,
+                  quantity,
+                  customUnitPrice,
+                });
+              }),
+            );
+          }
+
+          let bill = null;
+          if (normalizedInput.issueBillImmediately) {
+            try {
+              bill = await q.createOpdBill(ctx.clinicOwnerId, {
+                patientId: normalizedInput.patientId,
+                opdVisitId: visitId,
+                opdFee: normalizedInput.fee,
+                otherCharges: normalizedInput.otherCharges,
+                discount: normalizedInput.discount,
+                notes: normalizedInput.billNotes ?? normalizedInput.treatmentNotes ?? null,
+              });
+              await completeOpdStageIfNotInIpd(ctx.clinicOwnerId, normalizedInput.patientId);
+            } catch (e) {
+              throw mapMutationError(e, "Could not issue OPD bill immediately.");
+            }
+          }
+
+          return { visit, bill };
+        },
+      );
     }),
 
   listServices: protectedProcedure.query(({ ctx }) => q.listOpdServices(ctx.clinicOwnerId)),
@@ -625,7 +843,13 @@ const opdRouter = router({
         rate: money,
       }),
     )
-    .mutation(({ ctx, input }) => q.createOpdService(ctx.clinicOwnerId, input)),
+    .mutation(async ({ ctx, input }) => {
+      try {
+        return await q.createOpdService(ctx.clinicOwnerId, input);
+      } catch (e) {
+        throw mapMutationError(e, "Could not create service.");
+      }
+    }),
 
   updateService: ownerProcedure
     .input(
@@ -643,11 +867,7 @@ const opdRouter = router({
         if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Service not found." });
         return row;
       } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not update service.",
-        });
+        throw mapMutationError(e, "Could not update service.");
       }
     }),
 
@@ -659,11 +879,7 @@ const opdRouter = router({
         if (!deleted) throw new TRPCError({ code: "NOT_FOUND", message: "Service not found." });
         return { ok: true, id: input.id };
       } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not delete service.",
-        });
+        throw mapMutationError(e, "Could not delete service.");
       }
     }),
 
@@ -678,7 +894,13 @@ const opdRouter = router({
         price: money,
       }),
     )
-    .mutation(({ ctx, input }) => q.createOpdPackage(ctx.clinicOwnerId, input)),
+    .mutation(async ({ ctx, input }) => {
+      try {
+        return await q.createOpdPackage(ctx.clinicOwnerId, input);
+      } catch (e) {
+        throw mapMutationError(e, "Could not create package.");
+      }
+    }),
 
   updatePackage: ownerProcedure
     .input(
@@ -697,11 +919,7 @@ const opdRouter = router({
         if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Package not found." });
         return row;
       } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not update package.",
-        });
+        throw mapMutationError(e, "Could not update package.");
       }
     }),
 
@@ -713,11 +931,7 @@ const opdRouter = router({
         if (!deleted) throw new TRPCError({ code: "NOT_FOUND", message: "Package not found." });
         return { ok: true, id: input.id };
       } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not delete package.",
-        });
+        throw mapMutationError(e, "Could not delete package.");
       }
     }),
 
@@ -731,19 +945,24 @@ const opdRouter = router({
         packageId: z.uuid().nullable().optional(),
         quantity: z.number().int().min(1).max(200).default(1),
         customUnitPrice: money.optional(),
+        rate: money.optional(),
+        unitPrice: money.optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
       try {
-        const row = await q.addOpdPatientItem(ctx.clinicOwnerId, input);
-        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Patient or item not found." });
+        const resolvedCustomPrice =
+          input.customUnitPrice ?? input.rate ?? input.unitPrice;
+        const row = await q.addOpdPatientItem(ctx.clinicOwnerId, {
+          ...input,
+          customUnitPrice: resolvedCustomPrice,
+        });
+        if (!row) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Patient or item not found." });
+        }
         return row;
       } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not add OPD item.",
-        });
+        throw mapMutationError(e, "Could not add OPD item.");
       }
     }),
 
@@ -761,21 +980,38 @@ const opdRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const targetId = input.id ?? input.itemId;
-      if (!targetId) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "Item id is required." });
+      try {
+        let targetId = input.id ?? input.itemId;
+        if (!targetId && input.patientId && input.itemName) {
+          const items = await q.listUnbilledOpdItems(ctx.clinicOwnerId, input.patientId);
+          const match = items.find(
+            (i) => i.itemName.trim().toLowerCase() === input.itemName!.trim().toLowerCase(),
+          );
+          targetId = match?.id;
+        }
+        if (!targetId) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Item id is required." });
+        }
+        const ok = await q.removeOpdPatientItem(ctx.clinicOwnerId, targetId);
+        if (!ok) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "OPD charge item not found." });
+        }
+        return { ok: true, id: targetId };
+      } catch (e) {
+        throw mapMutationError(e, "Could not delete OPD charge item.");
       }
-      const ok = await q.removeOpdPatientItem(ctx.clinicOwnerId, targetId);
-      if (!ok) throw new TRPCError({ code: "NOT_FOUND", message: "OPD charge item not found." });
-      return { ok: true, id: targetId };
     }),
 
   removeItem: ownerProcedure
     .input(z.object({ id: z.uuid() }))
     .mutation(async ({ ctx, input }) => {
-      const ok = await q.removeOpdPatientItem(ctx.clinicOwnerId, input.id);
-      if (!ok) throw new TRPCError({ code: "NOT_FOUND", message: "OPD charge item not found." });
-      return { ok: true };
+      try {
+        const ok = await q.removeOpdPatientItem(ctx.clinicOwnerId, input.id);
+        if (!ok) throw new TRPCError({ code: "NOT_FOUND", message: "OPD charge item not found." });
+        return { ok: true };
+      } catch (e) {
+        throw mapMutationError(e, "Could not remove OPD charge item.");
+      }
     }),
 });
 
@@ -792,20 +1028,39 @@ const ipdRouter = router({
         visitorFood: z.boolean().optional(),
         bedWard: z.string().trim().max(80).nullable().optional(),
         admittingNotes: z.string().trim().max(2000).nullable().optional(),
+        idempotencyKey: idempotencyKeySchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      try {
-        const row = await q.admitToIpd(ctx.clinicOwnerId, input.patientId, input);
-        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
-        return row;
-      } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        if (e instanceof Error && /already has an active admission/.test(e.message)) {
-          throw new TRPCError({ code: "CONFLICT", message: e.message });
-        }
-        throw e;
-      }
+      return await runIdempotent(
+        `ipd.admit:${ctx.clinicOwnerId}:${input.patientId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            const row = await q.admitToIpd(ctx.clinicOwnerId, input.patientId, input);
+            if (!row) {
+              throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
+            }
+            return row;
+          } catch (e) {
+            if (e instanceof TRPCError) throw e;
+            if (isActiveOpdPackageError(e)) {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: getErrorMessage(
+                  e,
+                  "Cannot admit patient to IPD while an OPD package is still in progress.",
+                ),
+                cause: { code: "ACTIVE_OPD_PACKAGE", reason: "active_opd_package" },
+              });
+            }
+            if (e instanceof Error && /already has an active admission/.test(e.message)) {
+              throw new TRPCError({ code: "CONFLICT", message: e.message });
+            }
+            throw mapMutationError(e, "Could not admit patient to IPD.");
+          }
+        },
+      );
     }),
 });
 
@@ -882,20 +1137,26 @@ const billsRouter = router({
         otherCharges: money.optional(),
         discount: money.optional(),
         notes: z.string().trim().max(2000).nullable().optional(),
+        idempotencyKey: idempotencyKeySchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      try {
-        const res = await q.createOpdBill(ctx.clinicOwnerId, input);
-        if (!res) throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
-        return res;
-      } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not generate OPD bill.",
-        });
-      }
+      return await runIdempotent(
+        `bills.createOpdBill:${ctx.clinicOwnerId}:${input.patientId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            const res = await q.createOpdBill(ctx.clinicOwnerId, input);
+            if (!res) {
+              throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
+            }
+            await completeOpdStageIfNotInIpd(ctx.clinicOwnerId, input.patientId);
+            return res;
+          } catch (e) {
+            throw mapMutationError(e, "Could not generate OPD bill.");
+          }
+        },
+      );
     }),
 
   discharge: activeMemberProcedure
@@ -910,54 +1171,101 @@ const billsRouter = router({
         visitorFood: z.boolean().optional(),
         foodRatePerDay: money.optional(),
         notes: z.string().trim().max(2000).nullable().optional(),
+        idempotencyKey: idempotencyKeySchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const res = await q.dischargeAndBill(ctx.clinicOwnerId, input.patientId, input);
-      if ("error" in res) throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
-      return res;
+      return await runIdempotent(
+        `bills.discharge:${ctx.clinicOwnerId}:${input.patientId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            const res = await q.dischargeAndBill(ctx.clinicOwnerId, input.patientId, input);
+            if ("error" in res) {
+              throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
+            }
+            return res;
+          } catch (e) {
+            throw mapMutationError(e, "Could not discharge and bill patient.");
+          }
+        },
+      );
     }),
 
   addReceipt: activeMemberProcedure
     .input(
       z.object({
         billId: z.uuid(),
-        amount: money,
+        amount: positiveMoney,
         method: z.enum(["cash", "card", "upi", "bank", "other"]),
         reference: z.string().trim().max(120).nullable().optional(),
         notes: z.string().trim().max(500).nullable().optional(),
         receivedAt: z.string().optional(),
+        idempotencyKey: idempotencyKeySchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const row = await q.addReceipt(ctx.clinicOwnerId, input);
-      if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Bill not found." });
-      return row;
+      return await runIdempotent(
+        `bills.addReceipt:${ctx.clinicOwnerId}:${input.billId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            const amt = roundMoney(input.amount);
+            const row = await q.addReceipt(ctx.clinicOwnerId, { ...input, amount: amt });
+            if (!row) {
+              throw new TRPCError({ code: "NOT_FOUND", message: "Bill not found." });
+            }
+            return row;
+          } catch (e) {
+            throw mapMutationError(e, "Could not record bill receipt.");
+          }
+        },
+      );
     }),
 
   addAdvanceReceipt: activeMemberProcedure
     .input(
       z.object({
         patientId: z.uuid(),
-        amount: money,
+        amount: positiveMoney,
         method: z.enum(["cash", "card", "upi", "bank", "other"]),
         reference: z.string().trim().max(120).nullable().optional(),
         notes: z.string().trim().max(500).nullable().optional(),
         receivedAt: z.string().optional(),
+        idempotencyKey: idempotencyKeySchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const row = await q.addAdvanceReceipt(ctx.clinicOwnerId, input);
-      if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
-      return row;
+      return await runIdempotent(
+        `bills.addAdvanceReceipt:${ctx.clinicOwnerId}:${input.patientId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            const row = await q.addAdvanceReceipt(ctx.clinicOwnerId, {
+              ...input,
+              amount: roundMoney(input.amount),
+            });
+            if (!row) {
+              throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found." });
+            }
+            return row;
+          } catch (e) {
+            throw mapMutationError(e, "Could not record advance receipt.");
+          }
+        },
+      );
     }),
 
   removeReceipt: accountingEditorProcedure
     .input(z.object({ id: z.uuid() }))
     .mutation(async ({ ctx, input }) => {
-      const row = await q.removeReceipt(ctx.clinicOwnerId, input.id);
-      if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Receipt not found." });
-      return { ok: true };
+      try {
+        const row = await q.removeReceipt(ctx.clinicOwnerId, input.id);
+        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Receipt not found." });
+        return { ok: true };
+      } catch (e) {
+        throw mapMutationError(e, "Could not remove receipt.");
+      }
     }),
 });
 
@@ -973,12 +1281,13 @@ const expensesRouter = router({
           spentAt: isoDate,
           category: z.string().trim().min(1).max(60),
           description: z.string().trim().max(300).nullable().optional(),
-          amount: money,
+          amount: positiveMoney,
           paidFrom: z.enum(["cash", "bank", "credit"]).optional(),
           settlementType: z.enum(["payment", "credit"]).optional(),
           liabilityLedgerId: z.uuid().nullable().optional(),
           payeeLedgerId: z.uuid().nullable().optional(),
           payeeName: z.string().trim().max(120).nullable().optional(),
+          idempotencyKey: idempotencyKeySchema,
         })
         .refine(
           (val) => {
@@ -992,27 +1301,69 @@ const expensesRouter = router({
         ),
     )
     .mutation(async ({ ctx, input }) => {
-      try {
-        return await q.createExpense(ctx.clinicOwnerId, input);
-      } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not save expense.",
-        });
-      }
+      return await runIdempotent(
+        `expenses.create:${ctx.clinicOwnerId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.createExpense(ctx.clinicOwnerId, {
+              ...input,
+              amount: roundMoney(input.amount),
+            });
+          } catch (e) {
+            throw mapMutationError(e, "Could not save expense.");
+          }
+        },
+      );
     }),
 
   remove: accountingEditorProcedure
     .input(z.object({ id: z.uuid() }))
     .mutation(async ({ ctx, input }) => {
-      const row = await q.removeExpense(ctx.clinicOwnerId, input.id);
-      if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Expense not found." });
-      return { ok: true };
+      try {
+        const row = await q.removeExpense(ctx.clinicOwnerId, input.id);
+        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Expense not found." });
+        return { ok: true };
+      } catch (e) {
+        throw mapMutationError(e, "Could not remove expense.");
+      }
     }),
 
   summary: protectedProcedure.query(({ ctx }) => q.accountingSummary(ctx.clinicOwnerId)),
 });
+
+const saleLineSchema = z.object({
+  itemId: z.uuid(),
+  quantity: z.number().int().min(1).max(100_000),
+  unitPrice: money,
+});
+
+const purchaseLineSchema = z.object({
+  itemId: z.uuid(),
+  quantity: z.number().int().min(1).max(100_000),
+  unitCost: money,
+});
+
+const consolidateBillInputSchema = z
+  .object({
+    provisionBillIds: z.array(z.uuid()).optional(),
+    provisionIds: z.array(z.uuid()).optional(),
+    customerName: z.string().trim().max(140).nullable().optional(),
+    customerPhone: z.string().trim().max(30).nullable().optional(),
+    soldAt: isoDate.optional(),
+    paymentMethod: tradePaymentEnum.default("cash"),
+    paidAmount: money.optional(),
+    discount: money.optional(),
+    notes: z.string().trim().max(1000).nullable().optional(),
+    idempotencyKey: idempotencyKeySchema,
+  })
+  .refine(
+    (val) => Boolean((val.provisionBillIds?.length ?? 0) > 0 || (val.provisionIds?.length ?? 0) > 0),
+    {
+      message: "Select at least one provision bill",
+      path: ["provisionBillIds"],
+    },
+  );
 
 const salesPurchaseRouter = router({
   listItems: protectedProcedure.query(({ ctx }) => q.listTradeItems(ctx.clinicOwnerId)),
@@ -1032,11 +1383,7 @@ const salesPurchaseRouter = router({
       try {
         return await q.createTradeItem(ctx.clinicOwnerId, input);
       } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not create item.",
-        });
+        throw mapMutationError(e, "Could not create item.");
       }
     }),
 
@@ -1051,54 +1398,176 @@ const salesPurchaseRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const { id, ...rest } = input;
-      const row = await q.updateTradeItem(ctx.clinicOwnerId, id, rest);
-      if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Item not found." });
-      return row;
+      try {
+        const { id, ...rest } = input;
+        const row = await q.updateTradeItem(ctx.clinicOwnerId, id, rest);
+        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Item not found." });
+        return row;
+      } catch (e) {
+        throw mapMutationError(e, "Could not update item.");
+      }
     }),
 
   listPurchases: protectedProcedure.query(({ ctx }) => q.listPurchaseBills(ctx.clinicOwnerId)),
 
   createPurchase: activeMemberProcedure
     .input(
-      z
-        .object({
-          supplierName: z.string().trim().min(2, "Enter supplier name").max(140),
-          supplierPhone: z.string().trim().max(30).nullable().optional(),
-          supplierInvoiceNo: z.string().trim().max(80).nullable().optional(),
-          purchasedAt: isoDate.optional(),
-          paymentMethod: z.enum(["cash", "bank", "credit"]).default("cash"),
-          liabilityLedgerId: z.uuid().nullable().optional(),
-          discount: money.optional(),
-          notes: z.string().trim().max(1000).nullable().optional(),
-          items: z
-            .array(
-              z.object({
-                itemId: z.uuid(),
-                quantity: z.number().int().min(1).max(100_000),
-                unitCost: money,
-              }),
-            )
-            .min(1, "Add at least one item"),
-        })
-        .refine(
-          (val) => val.paymentMethod !== "credit" || Boolean(val.liabilityLedgerId),
-          {
-            message: "Select a supplier/liability ledger for credit purchases.",
-            path: ["liabilityLedgerId"],
-          },
-        ),
+      z.object({
+        supplierName: z.string().trim().min(2, "Enter supplier name").max(140),
+        supplierPhone: z.string().trim().max(30).nullable().optional(),
+        supplierInvoiceNo: z.string().trim().max(80).nullable().optional(),
+        purchasedAt: isoDate.optional(),
+        paymentMethod: tradePaymentEnum.default("cash"),
+        liabilityLedgerId: z.uuid().nullable().optional(),
+        discount: money.optional(),
+        notes: z.string().trim().max(1000).nullable().optional(),
+        items: z.array(purchaseLineSchema).min(1, "Add at least one item"),
+        idempotencyKey: idempotencyKeySchema,
+      }),
     )
     .mutation(async ({ ctx, input }) => {
-      try {
-        return await q.createPurchaseBill(ctx.clinicOwnerId, input);
-      } catch (e) {
-        if (e instanceof TRPCError) throw e;
+      const subtotal = roundMoney(
+        input.items.reduce((sum, line) => sum + line.quantity * roundMoney(line.unitCost), 0),
+      );
+      const discount = roundMoney(input.discount ?? 0);
+      if (discount > subtotal) {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not record purchase bill.",
+          message: "Discount cannot exceed purchase subtotal.",
         });
       }
+
+      return await runIdempotent(
+        `salesPurchase.createPurchase:${ctx.clinicOwnerId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.createPurchaseBill(ctx.clinicOwnerId, {
+              ...input,
+              discount,
+            });
+          } catch (e) {
+            throw mapMutationError(e, "Could not record purchase bill.");
+          }
+        },
+      );
+    }),
+
+  listProvisions: protectedProcedure.query(({ ctx }) =>
+    q.listProvisionBills(ctx.clinicOwnerId, { role: ctx.user.role }),
+  ),
+
+  createProvision: activeMemberProcedure
+    .input(
+      z.object({
+        patientId: z.uuid().nullable().optional(),
+        admissionId: z.uuid().nullable().optional(),
+        customerCode: z.string().trim().max(40).nullable().optional(),
+        customerName: z.string().trim().min(2, "Enter customer or patient name").max(140),
+        customerPhone: z.string().trim().max(30).nullable().optional(),
+        provisionedAt: isoDate.optional(),
+        paymentMethod: tradePaymentEnum.default("cash"),
+        paidAmount: money.optional(),
+        discount: money.optional(),
+        notes: z.string().trim().max(1000).nullable().optional(),
+        items: z.array(saleLineSchema).min(1, "Add at least one item"),
+        idempotencyKey: idempotencyKeySchema,
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const subtotal = roundMoney(
+        input.items.reduce((sum, line) => sum + line.quantity * roundMoney(line.unitPrice), 0),
+      );
+      const discount = roundMoney(input.discount ?? 0);
+      if (discount > subtotal) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Discount cannot exceed provision subtotal.",
+        });
+      }
+      const netTotal = roundMoney(subtotal - discount);
+      if (input.paidAmount !== undefined && roundMoney(input.paidAmount) > netTotal) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Paid amount cannot exceed net provision bill total.",
+        });
+      }
+
+      return await runIdempotent(
+        `salesPurchase.createProvision:${ctx.clinicOwnerId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.createProvisionBill(ctx.clinicOwnerId, {
+              ...input,
+              discount,
+              paidAmount: input.paidAmount !== undefined ? roundMoney(input.paidAmount) : undefined,
+            });
+          } catch (e) {
+            throw mapMutationError(e, "Could not transfer items to provision bill.");
+          }
+        },
+      );
+    }),
+
+  issueSaleFromProvision: activeMemberProcedure
+    .input(
+      z.object({
+        provisionBillId: z.uuid(),
+        soldAt: isoDate.optional(),
+        paymentMethod: tradePaymentEnum.optional(),
+        paidAmount: money.optional(),
+        idempotencyKey: idempotencyKeySchema,
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      return await runIdempotent(
+        `salesPurchase.issueSaleFromProvision:${ctx.clinicOwnerId}:${input.provisionBillId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.issueSalesBillFromProvision(ctx.clinicOwnerId, {
+              ...input,
+              paidAmount: input.paidAmount !== undefined ? roundMoney(input.paidAmount) : undefined,
+            });
+          } catch (e) {
+            throw mapMutationError(e, "Could not issue sales bill from provision bill.");
+          }
+        },
+      );
+    }),
+
+  consolidateBill: activeMemberProcedure
+    .input(consolidateBillInputSchema)
+    .mutation(async ({ ctx, input }) => {
+      const provisionBillIds =
+        input.provisionBillIds && input.provisionBillIds.length > 0
+          ? input.provisionBillIds
+          : (input.provisionIds ?? []);
+
+      return await runIdempotent(
+        `salesPurchase.consolidateBill:${ctx.clinicOwnerId}:${provisionBillIds.join(",")}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.consolidateBill(ctx.clinicOwnerId, {
+              provisionBillIds,
+              customerName: input.customerName ?? null,
+              customerPhone: input.customerPhone ?? null,
+              soldAt: input.soldAt,
+              paymentMethod: input.paymentMethod,
+              paidAmount: input.paidAmount !== undefined ? roundMoney(input.paidAmount) : undefined,
+              discount: input.discount !== undefined ? roundMoney(input.discount) : undefined,
+              notes: input.notes ?? null,
+            });
+          } catch (e) {
+            throw mapMutationError(
+              e,
+              "Could not consolidate provision bills into a sales bill.",
+            );
+          }
+        },
+      );
     }),
 
   listSales: protectedProcedure.query(({ ctx }) => q.listSalesBills(ctx.clinicOwnerId)),
@@ -1108,31 +1577,89 @@ const salesPurchaseRouter = router({
       z.object({
         customerName: z.string().trim().min(2, "Enter customer name").max(140),
         customerPhone: z.string().trim().max(30).nullable().optional(),
+        provisionBillId: z.uuid().nullable().optional(),
         soldAt: isoDate.optional(),
-        paymentMethod: z.enum(["cash", "bank", "credit"]).default("cash"),
+        paymentMethod: tradePaymentEnum.default("cash"),
         paidAmount: money.optional(),
         discount: money.optional(),
         notes: z.string().trim().max(1000).nullable().optional(),
-        items: z
-          .array(
-            z.object({
-              itemId: z.uuid(),
-              quantity: z.number().int().min(1).max(100_000),
-              unitPrice: money,
-            }),
-          )
-          .min(1, "Add at least one item"),
+        items: z.array(saleLineSchema).min(1, "Add at least one item"),
+        idempotencyKey: idempotencyKeySchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      try {
-        return await q.createSalesBill(ctx.clinicOwnerId, input);
-      } catch (e) {
-        if (e instanceof TRPCError) throw e;
+      const subtotal = roundMoney(
+        input.items.reduce((sum, line) => sum + line.quantity * roundMoney(line.unitPrice), 0),
+      );
+      const discount = roundMoney(input.discount ?? 0);
+      if (discount > subtotal) {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not issue customer sales bill.",
+          message: "Discount cannot exceed sales subtotal.",
         });
+      }
+      const netTotal = roundMoney(subtotal - discount);
+      if (input.paidAmount !== undefined && roundMoney(input.paidAmount) > netTotal) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Paid amount cannot exceed net sales bill total.",
+        });
+      }
+
+      return await runIdempotent(
+        `salesPurchase.createSale:${ctx.clinicOwnerId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.createSalesBill(ctx.clinicOwnerId, {
+              ...input,
+              discount,
+              paidAmount: input.paidAmount !== undefined ? roundMoney(input.paidAmount) : undefined,
+            });
+          } catch (e) {
+            throw mapMutationError(e, "Could not issue customer sales bill.");
+          }
+        },
+      );
+    }),
+
+  recordSalePayment: activeMemberProcedure
+    .input(
+      z.object({
+        salesId: z.uuid(),
+        amount: positiveMoney,
+        method: z.string().trim().min(1).max(40).optional(),
+        paidAt: isoDate.optional(),
+        notes: z.string().trim().max(500).nullable().optional(),
+        idempotencyKey: idempotencyKeySchema,
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      return await runIdempotent(
+        `salesPurchase.recordSalePayment:${ctx.clinicOwnerId}:${input.salesId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            const amt = roundMoney(input.amount);
+            return await recordSalePayment(ctx.clinicOwnerId, { ...input, amount: amt });
+          } catch (e) {
+            throw mapMutationError(e, "Could not record sales receipt.");
+          }
+        },
+      );
+    }),
+
+  deleteSalesBill: accountingEditorProcedure
+    .input(z.object({ salesId: z.uuid() }))
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const deleted = await q.deleteSalesBill(ctx.clinicOwnerId, input.salesId);
+        if (!deleted) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Sales bill not found." });
+        }
+        return { ok: true, id: deleted.id, salesNo: deleted.salesNo };
+      } catch (e) {
+        throw mapMutationError(e, "Could not delete sales bill.");
       }
     }),
 });
@@ -1169,18 +1696,25 @@ const accountingRouter = router({
         contraAccount: z.enum(["equity", "bank", "cash"]).optional(),
         isCashBank: z.boolean().optional(),
         notes: z.string().trim().max(300).nullable().optional(),
+        idempotencyKey: idempotencyKeySchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      try {
-        return await q.createLedger(ctx.clinicOwnerId, input);
-      } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not create ledger.",
-        });
-      }
+      return await runIdempotent(
+        `accounting.createLedger:${ctx.clinicOwnerId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.createLedger(ctx.clinicOwnerId, {
+              ...input,
+              openingBalance:
+                input.openingBalance !== undefined ? roundMoney(input.openingBalance) : undefined,
+            });
+          } catch (e) {
+            throw mapMutationError(e, "Could not create ledger.");
+          }
+        },
+      );
     }),
 
   createLiability: activeMemberProcedure
@@ -1192,30 +1726,52 @@ const accountingRouter = router({
         openedAt: isoDate,
         account: z.enum(["cash", "bank"]),
         notes: z.string().trim().max(300).nullable().optional(),
+        idempotencyKey: idempotencyKeySchema,
       }),
     )
-    .mutation(({ ctx, input }) => q.createLiability(ctx.clinicOwnerId, input)),
+    .mutation(async ({ ctx, input }) => {
+      return await runIdempotent(
+        `accounting.createLiability:${ctx.clinicOwnerId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.createLiability(ctx.clinicOwnerId, {
+              ...input,
+              openingBalance: roundMoney(input.openingBalance),
+            });
+          } catch (e) {
+            throw mapMutationError(e, "Could not create liability.");
+          }
+        },
+      );
+    }),
 
   settleLiability: activeMemberProcedure
     .input(
       z.object({
         liabilityId: z.uuid(),
-        amount: money.refine((val) => val > 0, "Enter a payment amount greater than zero"),
+        amount: positiveMoney,
         account: z.enum(["cash", "bank"]).default("cash"),
         paidAt: isoDate.optional(),
         notes: z.string().trim().max(300).nullable().optional(),
+        idempotencyKey: idempotencyKeySchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      try {
-        return await q.settleLiability(ctx.clinicOwnerId, input);
-      } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not record liability payment.",
-        });
-      }
+      return await runIdempotent(
+        `accounting.settleLiability:${ctx.clinicOwnerId}:${input.liabilityId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.settleLiability(ctx.clinicOwnerId, {
+              ...input,
+              amount: roundMoney(input.amount),
+            });
+          } catch (e) {
+            throw mapMutationError(e, "Could not record liability payment.");
+          }
+        },
+      );
     }),
 
   transfer: activeMemberProcedure
@@ -1223,21 +1779,63 @@ const accountingRouter = router({
       z.object({
         from: z.enum(["cash", "bank"]),
         to: z.enum(["cash", "bank"]),
-        amount: money,
+        amount: positiveMoney,
         movedAt: isoDate,
         notes: z.string().trim().max(300).nullable().optional(),
+        idempotencyKey: idempotencyKeySchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      try {
-        return await q.transferCashBank(ctx.clinicOwnerId, input);
-      } catch (e) {
+      if (input.from === input.to) {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Transfer failed.",
+          message: "Source and destination accounts must be different.",
         });
       }
+      return await runIdempotent(
+        `accounting.transfer:${ctx.clinicOwnerId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.transferCashBank(ctx.clinicOwnerId, {
+              ...input,
+              amount: roundMoney(input.amount),
+            });
+          } catch (e) {
+            throw mapMutationError(e, "Transfer failed.");
+          }
+        },
+      );
     }),
+
+  deleteVoucher: accountingEditorProcedure
+    .input(
+      z
+        .object({
+          id: z.string().trim().min(1).optional(),
+          entryId: z.string().trim().min(1).optional(),
+        })
+        .refine((val) => Boolean(val.id || val.entryId), {
+          message: "Voucher ID is required",
+          path: ["id"],
+        }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const targetId = (input.id ?? input.entryId)!.trim();
+      try {
+        return await q.deleteVoucherById(ctx.clinicOwnerId, targetId);
+      } catch (e) {
+        throw mapMutationError(e, "Could not delete voucher.");
+      }
+    }),
+
+  deleteAllVouchers: accountingEditorProcedure.mutation(async ({ ctx }) => {
+    try {
+      return await q.deleteAllVouchersInBooks(ctx.clinicOwnerId);
+    } catch (e) {
+      throw mapMutationError(e, "Could not delete vouchers.");
+    }
+  }),
 });
 
 const fiscalYearRouter = router({
@@ -1264,11 +1862,7 @@ const fiscalYearRouter = router({
       try {
         return await q.previewFiscalYearRollover(ctx.clinicOwnerId, input);
       } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not preview financial year rollover.",
-        });
+        throw mapMutationError(e, "Could not preview financial year rollover.");
       }
     }),
 
@@ -1283,6 +1877,7 @@ const fiscalYearRouter = router({
         closeNetProfitToEquity: z.boolean().default(true),
         switchActive: z.boolean().default(true),
         notes: z.string().trim().max(500).nullable().optional(),
+        idempotencyKey: idempotencyKeySchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -1292,18 +1887,20 @@ const fiscalYearRouter = router({
           message: "Target financial year must be different from the source financial year.",
         });
       }
-      try {
-        return await q.createAndTransferFiscalYear(ctx.clinicOwnerId, {
-          ...input,
-          actorId: ctx.user.id,
-        });
-      } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not create or transfer financial year.",
-        });
-      }
+      return await runIdempotent(
+        `fiscalYear.createAndTransfer:${ctx.clinicOwnerId}:${input.sourceFiscalYear}->${input.targetFiscalYear}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.createAndTransferFiscalYear(ctx.clinicOwnerId, {
+              ...input,
+              actorId: ctx.user.id,
+            });
+          } catch (e) {
+            throw mapMutationError(e, "Could not create or transfer financial year.");
+          }
+        },
+      );
     }),
 
   setActive: accountingEditorProcedure
@@ -1312,11 +1909,7 @@ const fiscalYearRouter = router({
       try {
         return await q.setActiveFiscalYear(ctx.clinicOwnerId, input.fiscalYear);
       } catch (e) {
-        if (e instanceof TRPCError) throw e;
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: e instanceof Error ? e.message : "Could not switch financial year.",
-        });
+        throw mapMutationError(e, "Could not switch financial year.");
       }
     }),
 });
@@ -1346,31 +1939,78 @@ const settingsRouter = router({
         defaultRateWithoutFood: money.optional(),
       }),
     )
-    .mutation(({ ctx, input }) => q.saveSettings(ctx.clinicOwnerId, input)),
+    .mutation(async ({ ctx, input }) => {
+      try {
+        return await q.saveSettings(ctx.clinicOwnerId, input);
+      } catch (e) {
+        throw mapMutationError(e, "Could not save settings.");
+      }
+    }),
 });
 
 const dashboardRouter = router({
   clinic: protectedProcedure.query(async ({ ctx }) => {
-    const [dash, billRows] = await Promise.all([
+    const [dash, billRows, saleRows] = await Promise.all([
       q.getDashboard(ctx.clinicOwnerId),
       q.listBills(ctx.clinicOwnerId),
+      q.listSalesBills(ctx.clinicOwnerId),
     ]);
 
-    const totalSales =
-      Math.round(
-        (billRows as { total?: string | number | null }[]).reduce(
-          (sum, b) => {
-            const n = Number(b?.total ?? 0);
-            return sum + (Number.isFinite(n) ? n : 0);
-          },
-          0,
-        ) * 100,
-      ) / 100;
+    const clinicBilled = (billRows as { total?: string | number | null }[]).reduce(
+      (sum, b) => sum + roundMoney(Number(b?.total ?? 0)),
+      0,
+    );
+    const tradeSold = (saleRows as { total?: string | number | null }[]).reduce(
+      (sum, s) => sum + roundMoney(Number(s?.total ?? 0)),
+      0,
+    );
+    const totalSales = roundMoney(clinicBilled + tradeSold);
+
+    const dashObj = (dash ?? {}) as Record<string, unknown>;
+    const rawStages =
+      dashObj.stages && typeof dashObj.stages === "object"
+        ? (dashObj.stages as Record<string, unknown>)
+        : {};
+    const opdStagePatients = Array.isArray(rawStages.opd)
+      ? (rawStages.opd as Array<{ id?: unknown }>)
+      : [];
+    const opdStageIds = Array.from(
+      new Set(
+        opdStagePatients
+          .map((p) => (p && typeof p.id === "string" ? p.id : null))
+          .filter((id): id is string => Boolean(id)),
+      ),
+    );
+
+    const rawOpdIds = Array.isArray(dashObj.opdTodayPatientIds)
+      ? (dashObj.opdTodayPatientIds as unknown[]).filter(
+          (id): id is string => typeof id === "string" && id.length > 0,
+        )
+      : [];
+
+    const syncedOpdTodayPatientIds =
+      opdStageIds.length > 0
+        ? rawOpdIds.filter((id) => opdStageIds.includes(id))
+        : [];
+
+    const existingStats =
+      dashObj.stats && typeof dashObj.stats === "object"
+        ? (dashObj.stats as Record<string, unknown>)
+        : {};
+
+    const syncedOpdTodayCount =
+      opdStageIds.length === 0
+        ? 0
+        : syncedOpdTodayPatientIds.length > 0
+          ? syncedOpdTodayPatientIds.length
+          : opdStageIds.length;
 
     return {
       ...dash,
+      opdTodayPatientIds: syncedOpdTodayPatientIds,
       stats: {
-        ...(dash?.stats ?? {}),
+        ...existingStats,
+        opdToday: syncedOpdTodayCount,
         totalSales,
       },
     };
@@ -1390,11 +2030,10 @@ const deploymentRouter = router({
       try {
         return await pushCodeToGitHub(input?.commitMessage);
       } catch (e: unknown) {
-        const err = e as { message?: string; stderr?: string; stdout?: string };
-        const detail = (err?.stderr || err?.stdout || err?.message || "Git push failed").trim();
+        if (e instanceof TRPCError) throw e;
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: detail,
+          message: getErrorMessage(e, "Git push failed"),
         });
       }
     }),

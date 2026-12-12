@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { trpc } from "@/_core/trpc";
 import { useAuth } from "@/_core/useAuth";
+import { bsToAd, money } from "@shared/clinic";
 
 type FiscalYearItem = {
   code: string;
@@ -58,7 +59,7 @@ function defaultShrawan1AdForFy(fyCode: string): string {
   if (!Number.isFinite(startBsYear) || startBsYear < 2000) {
     return new Date().toISOString().slice(0, 10);
   }
-  return `${startBsYear - 57}-07-17`;
+  return bsToAd(startBsYear, 4, 1) ?? `${startBsYear - 57}-07-17`;
 }
 
 function nextFyCodeFrom(currentCode: string): string {
@@ -69,13 +70,6 @@ function nextFyCodeFrom(currentCode: string): string {
     return `${startYr + 1}/${String(endYr + 1).padStart(2, "0")}`;
   }
   return "2084/85";
-}
-
-function formatNpr(amount: number): string {
-  return `NPR ${Number(amount || 0).toLocaleString("en-IN", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
 }
 
 export function FiscalYearManager({
@@ -95,6 +89,9 @@ export function FiscalYearManager({
   const utils = trpc.useUtils();
 
   const { data: fyData, isLoading: isLoadingYears } = trpc.fiscalYear.list.useQuery();
+  const settingsQuery = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
+  const currency = settingsQuery.data?.currency ?? "NPR";
+
   const activeFiscalYear = fyData?.activeFiscalYear ?? "2083/84";
   const years = useMemo(
     () => ((fyData?.years ?? []) as FiscalYearItem[]),
@@ -104,7 +101,7 @@ export function FiscalYearManager({
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [sourceFiscalYear, setSourceFiscalYear] = useState("2083/84");
   const [targetFiscalYear, setTargetFiscalYear] = useState("2084/85");
-  const [startDateAd, setStartDateAd] = useState("2027-07-17");
+  const [startDateAd, setStartDateAd] = useState(() => defaultShrawan1AdForFy("2084/85"));
   const [closeNetProfitToEquity, setCloseNetProfitToEquity] = useState(true);
   const [carryReceivables, setCarryReceivables] = useState(true);
   const [carryStock, setCarryStock] = useState(true);
@@ -117,7 +114,10 @@ export function FiscalYearManager({
   const [feedbackSuccess, setFeedbackSuccess] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!isModalOpen) return;
+    if (!isModalOpen) {
+      setSourceFiscalYear(activeFiscalYear || "2083/84");
+      return;
+    }
     const src = activeFiscalYear || "2083/84";
     const nextCode = nextFyCodeFrom(src);
     const bsStart = nextCode.split("/")[0] || "2084";
@@ -132,6 +132,8 @@ export function FiscalYearManager({
 
   const handleTargetFyChange = (nextVal: string) => {
     setTargetFiscalYear(nextVal);
+    setFeedbackError(null);
+    setFeedbackSuccess(null);
     const trimmed = nextVal.trim();
     if (/^\d{4}\/\d{2}$/.test(trimmed)) {
       setStartDateAd(defaultShrawan1AdForFy(trimmed));
@@ -221,7 +223,7 @@ export function FiscalYearManager({
         ? ` Journal entry ${resultObj.postedEntryNo} posted.`
         : "";
       setFeedbackSuccess(
-        `Created FY ${createdCode} and carried forward opening balances. Income & Expenses start at NPR 0.00.${voucherNote}`,
+        `Created FY ${createdCode} and carried forward opening balances. Income & Expenses start at ${money(0, currency)}.${voucherNote}`,
       );
       await invalidateAllFiscalScopedQueries();
       onFiscalYearChanged?.(resultObj?.activeFiscalYear ?? createdCode);
@@ -240,11 +242,12 @@ export function FiscalYearManager({
   }, [carriedAssets]);
 
   const totalLiabilitiesEquityCarried = useMemo(() => {
-    return carriedLiabilitiesAndEquity.reduce(
+    const base = carriedLiabilitiesAndEquity.reduce(
       (sum, item) => sum + Number(item.closingBalance || 0),
       0,
     );
-  }, [carriedLiabilitiesAndEquity]);
+    return closeNetProfitToEquity ? base + Number(preview?.netProfitOrLoss || 0) : base;
+  }, [carriedLiabilitiesAndEquity, closeNetProfitToEquity, preview?.netProfitOrLoss]);
 
   const canSubmitRollover =
     canManageFy &&
@@ -332,7 +335,7 @@ export function FiscalYearManager({
             </span>
             <span>
               {canManageFy
-                ? "Rollover transfers Assets, Liabilities, Equity, dues, and stock while resetting Income & Expenses to NPR 0.00."
+                ? `Rollover transfers Assets, Liabilities, Equity, dues, and stock while resetting Income & Expenses to ${money(0, currency)}.`
                 : "Only an Owner or Admin can switch fiscal years or perform a year-end rollover."}
             </span>
           </div>
@@ -369,7 +372,7 @@ export function FiscalYearManager({
                 </h2>
                 <p className="mt-1 text-xs text-slate-600">
                   Carry forward Assets, Liabilities, Equity, dues, and stock as opening balances
-                  while starting all Income and Expense accounts fresh at NPR 0.00.
+                  while starting all Income and Expense accounts fresh at {money(0, currency)}.
                 </p>
               </div>
               <button
@@ -390,7 +393,11 @@ export function FiscalYearManager({
                   <input
                     type="text"
                     value={sourceFiscalYear}
-                    onChange={(e) => setSourceFiscalYear(e.target.value)}
+                    onChange={(e) => {
+                      setSourceFiscalYear(e.target.value);
+                      setFeedbackError(null);
+                      setFeedbackSuccess(null);
+                    }}
                     placeholder="2083/84"
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                   />
@@ -512,7 +519,7 @@ export function FiscalYearManager({
                           Assets Carried Forward
                         </div>
                         <div className="mt-1 text-sm font-bold text-emerald-950">
-                          {formatNpr(totalAssetsCarried)}
+                          {money(totalAssetsCarried, currency)}
                         </div>
                         <div className="mt-0.5 text-[11px] text-emerald-700">
                           {carriedAssets.length} asset ledger(s)
@@ -524,10 +531,10 @@ export function FiscalYearManager({
                           Liabilities &amp; Equity
                         </div>
                         <div className="mt-1 text-sm font-bold text-sky-950">
-                          {formatNpr(totalLiabilitiesEquityCarried)}
+                          {money(totalLiabilitiesEquityCarried, currency)}
                         </div>
                         <div className="mt-0.5 text-[11px] text-sky-700">
-                          Net P&amp;L: {formatNpr(preview.netProfitOrLoss ?? 0)}
+                          Net P&amp;L: {money(preview.netProfitOrLoss ?? 0, currency)}
                         </div>
                       </div>
 
@@ -535,7 +542,9 @@ export function FiscalYearManager({
                         <div className="text-[11px] font-medium text-amber-800">
                           Income &amp; Expenses
                         </div>
-                        <div className="mt-1 text-sm font-bold text-amber-950">NPR 0.00 (Nil)</div>
+                        <div className="mt-1 text-sm font-bold text-amber-950">
+                          {money(0, currency)} (Nil)
+                        </div>
                         <div className="mt-0.5 text-[11px] text-amber-700">
                           {resetToNilAccounts.length} P&amp;L ledger(s) reset to 0
                         </div>
@@ -546,14 +555,14 @@ export function FiscalYearManager({
                       <span>
                         Open Dues Carried:{" "}
                         <strong className="text-slate-800">
-                          {formatNpr(preview.operationalCarryover?.openPatientDuesTotal ?? 0)}
+                          {money(preview.operationalCarryover?.openPatientDuesTotal ?? 0, currency)}
                         </strong>{" "}
                         ({preview.operationalCarryover?.openPatientDuesCount ?? 0} accounts)
                       </span>
                       <span>
                         Stock Value Carried:{" "}
                         <strong className="text-slate-800">
-                          {formatNpr(preview.operationalCarryover?.stockValueTotal ?? 0)}
+                          {money(preview.operationalCarryover?.stockValueTotal ?? 0, currency)}
                         </strong>{" "}
                         ({preview.operationalCarryover?.activeStockItemsCount ?? 0} items)
                       </span>

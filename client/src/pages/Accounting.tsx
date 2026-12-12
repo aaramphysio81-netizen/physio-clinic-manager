@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "wouter";
 import {
   ArrowDownRight,
@@ -17,6 +17,7 @@ import {
   ReceiptText,
   Scale,
   ScrollText,
+  Trash2,
   TrendingDown,
   TrendingUp,
   Users,
@@ -112,6 +113,38 @@ export type PrintableVoucher = {
   }[];
 };
 
+type Balance = {
+  id: string;
+  code: string;
+  name: string;
+  type: LedgerType;
+  group: string | null;
+  isCashBank: boolean;
+  isSystem: boolean;
+  debit: number;
+  credit: number;
+  balance: number;
+};
+
+type SalePaymentInput = {
+  salesId: string;
+  amount: number;
+  method: "cash" | "bank";
+  paidAt?: string;
+  notes?: string | null;
+};
+
+type SalesPurchaseRouterShape = {
+  overview?: { invalidate?: () => void };
+  listPurchases?: { invalidate?: () => void };
+  listItems?: { invalidate?: () => void };
+  recordSalePayment?: {
+    useMutation: () => {
+      mutateAsync: (input: SalePaymentInput) => Promise<unknown>;
+    };
+  };
+};
+
 const TABS: { key: Tab; label: string; icon: typeof Wallet }[] = [
   { key: "dashboard", label: "Dashboard", icon: Calculator },
   { key: "pnl", label: "Profit & Loss", icon: PieChart },
@@ -171,6 +204,10 @@ const VOUCHER_FILTERS: { key: VoucherFilter; label: string }[] = [
   { key: "contra", label: "Contra" },
   { key: "journal", label: "Journal" },
 ];
+
+function roundMoney(n: number): number {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
 
 function formatVoucherNumber(entryNo: string | undefined, kind: VoucherKind): string {
   const prefix = VOUCHER_META[kind].prefix;
@@ -331,8 +368,6 @@ const LIVE_QUERY_OPTIONS = {
   refetchOnWindowFocus: true,
 };
 
-// ── Bikram Sambat Fiscal Year Helpers (Shrawan = month 4 .. Ashadh = month 3 next year) ──
-
 function formatFyLabel(startBsYear: number): `${number}/${string}` {
   const nextShort = String((startBsYear + 1) % 100).padStart(2, "0");
   return `${startBsYear}/${nextShort}`;
@@ -352,14 +387,14 @@ function getBsFiscalYearForDate(dateVal: unknown): `${number}/${string}` | null 
   }
 
   const adIso = raw.slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(adIso)) return null;
   const bs = adToBs(adIso);
   if (!bs) return null;
   const startYear = bs.month >= 4 ? bs.year : bs.year - 1;
   return formatFyLabel(startYear);
 }
 
-const DEFAULT_FY: `${number}/${string}` =
-  getBsFiscalYearForDate(todayISO()) ?? "2083/84";
+const DEFAULT_FY: `${number}/${string}` = getBsFiscalYearForDate(todayISO()) ?? "2083/84";
 
 function parseNumeric(val: unknown): number {
   if (typeof val === "number") return Number.isFinite(val) ? val : 0;
@@ -406,10 +441,7 @@ function getClinicBillDue(bill: unknown): number {
   const derivedRemaining =
     totalVal != null && paidVal != null ? parseNumeric(totalVal) - parseNumeric(paidVal) : 0;
 
-  let due = Math.max(
-    0,
-    explicitDue != null ? parseNumeric(explicitDue) : derivedRemaining,
-  );
+  let due = Math.max(0, explicitDue != null ? parseNumeric(explicitDue) : derivedRemaining);
 
   const statusNorm = String(rawBill.status ?? "").trim().toLowerCase();
   if (due <= 0.005 && ["unpaid", "partial", "partially_paid", "due", "pending"].includes(statusNorm)) {
@@ -418,8 +450,6 @@ function getClinicBillDue(bill: unknown): number {
 
   return due;
 }
-
-// ── Inline Nepali (BS) Date Picker ───────────────────────────────────────────
 
 function NepaliDateInput({
   value,
@@ -487,8 +517,6 @@ function NepaliDateInput({
   );
 }
 
-// ── Main Accounting View ──────────────────────────────────────────────────────
-
 export default function Accounting() {
   const { user } = useAuth();
   const normalizedRole = user?.role?.trim().toLowerCase();
@@ -498,8 +526,6 @@ export default function Accounting() {
   const canViewBooks = !isStaff;
 
   const utils = trpc.useUtils();
-  const fyQuery = trpc.fiscalYear.list.useQuery(undefined, LIVE_QUERY_OPTIONS);
-  const backendActiveFy = (fyQuery.data?.activeFiscalYear ?? DEFAULT_FY) as `${number}/${string}`;
 
   const overview = trpc.accounting.overview.useQuery(undefined, LIVE_QUERY_OPTIONS);
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
@@ -510,14 +536,8 @@ export default function Accounting() {
   const currency = settings.data?.currency ?? "NPR";
   const clinicName = settings.data?.clinicName || "Clinic Accounts";
 
-  const [fiscalYear, setFiscalYear] = useState<FiscalYearOption>(DEFAULT_FY);
-  const [hasManualFySelection, setHasManualFySelection] = useState(false);
-
-  useEffect(() => {
-    if (!hasManualFySelection && backendActiveFy) {
-      setFiscalYear(backendActiveFy);
-    }
-  }, [backendActiveFy, hasManualFySelection]);
+  const [fiscalYear] = useState<FiscalYearOption>(DEFAULT_FY);
+  const [hasManualFySelection] = useState(false);
 
   const [tab, setTab] = useState<Tab>("dashboard");
   const [figure, setFigure] = useState<FigureKey | null>(null);
@@ -533,13 +553,12 @@ export default function Accounting() {
   const o = overview.data;
 
   const matchesFy = (dateVal: unknown) => {
-    if (fiscalYear === "ALL") return true;
+    if (fiscalYear === "ALL" || !hasManualFySelection) return true;
     const rowFy = getBsFiscalYearForDate(dateVal);
     if (!rowFy) return true;
     return rowFy === fiscalYear;
   };
 
-  // ── Combined Sales (Clinic Invoices + Sales) filtered by Fiscal Year ──────
   const {
     combinedSalesRows,
     totalClinicSales,
@@ -565,31 +584,34 @@ export default function Accounting() {
       });
 
     const spRows: CombinedSalesRow[] = (salesQuery.data ?? [])
-      .map((s) => {
+      .map((s): CombinedSalesRow | null => {
         const raw = s as typeof s & {
           totalAmount?: number | string | null;
           grandTotal?: number | string | null;
           netAmount?: number | string | null;
-          subtotal?: number | string | null;
           billNo?: string | null;
           invoiceNo?: string | null;
+          billDate?: string | Date | null;
           date?: string | Date | null;
-          soldAt?: string | Date | null;
           createdAt?: string | Date | null;
         };
-        const rawDate = s.billDate ?? raw.date ?? raw.soldAt ?? raw.createdAt ?? null;
+        const rawDate = raw.billDate ?? raw.date ?? raw.createdAt ?? null;
         if (!matchesFy(rawDate)) return null;
 
         const total = Number(
-          raw.totalAmount ?? raw.grandTotal ?? raw.netAmount ?? raw.subtotal ?? 0,
+          raw.total ?? raw.totalAmount ?? raw.grandTotal ?? raw.netAmount ?? raw.subtotal ?? 0,
         );
         const due = Math.max(0, Number(s.dueAmount ?? 0));
         const formattedSpDate = safeFormatDate(rawDate);
 
         return {
           id: `sp:${s.id}`,
-          source: "sales_purchase" as const,
-          refNo: raw.billNo ?? raw.invoiceNo ?? `SALE-${String(s.id).slice(0, 6).toUpperCase()}`,
+          source: "sales_purchase",
+          refNo:
+            s.salesNo ??
+            raw.billNo ??
+            raw.invoiceNo ??
+            `SALE-${String(s.id).slice(0, 6).toUpperCase()}`,
           customerName: s.customerName,
           subLabel: [s.customerPhone, formattedSpDate].filter(Boolean).join(" · "),
           issuedAt: rawDate ? String(rawDate) : "",
@@ -601,7 +623,7 @@ export default function Accounting() {
       .filter((r): r is CombinedSalesRow => r !== null);
 
     const clinicSum =
-      fiscalYear === "ALL" && o
+      (fiscalYear === "ALL" || !hasManualFySelection) && o
         ? Number(o.figures.sales ?? 0)
         : clinicRows.reduce((sum, r) => sum + r.total, 0);
     const salesSum = spRows.reduce((sum, r) => sum + r.total, 0);
@@ -616,35 +638,37 @@ export default function Accounting() {
       totalCombinedSales: clinicSum + salesSum,
       totalSalesCount: merged.length,
     };
-  }, [o, salesQuery.data, fiscalYear]);
+  }, [o, salesQuery.data, fiscalYear, hasManualFySelection]);
 
-  // ── Filtered Expenses & Cash–Bank Movements by Fiscal Year ────────────────
   const filteredExpenses = useMemo(() => {
     const list = o?.expenseList ?? [];
-    if (fiscalYear === "ALL") return list;
+    if (fiscalYear === "ALL" || !hasManualFySelection) return list;
     return list.filter((e) => matchesFy(e.spentAt));
-  }, [o?.expenseList, fiscalYear]);
+  }, [o?.expenseList, fiscalYear, hasManualFySelection]);
 
   const totalFilteredExpenses = useMemo(() => {
-    if (fiscalYear === "ALL" && o) return Number(o.figures.totalExpenses ?? 0);
+    if ((fiscalYear === "ALL" || !hasManualFySelection) && o) {
+      return Number(o.figures.totalExpenses ?? 0);
+    }
     return filteredExpenses.reduce((sum, e) => sum + Number(e.amount ?? 0), 0);
-  }, [fiscalYear, o, filteredExpenses]);
+  }, [fiscalYear, hasManualFySelection, o, filteredExpenses]);
 
   const filteredCashMovements = useMemo(() => {
     const list = o?.cashBankMovements ?? [];
-    if (fiscalYear === "ALL") return list;
+    if (fiscalYear === "ALL" || !hasManualFySelection) return list;
     return list.filter((m) => matchesFy(m.entryDate));
-  }, [o?.cashBankMovements, fiscalYear]);
+  }, [o?.cashBankMovements, fiscalYear, hasManualFySelection]);
 
-  // ── Combined Receivables (Clinic Due + Sales Due) ────────────────────────
   const combinedReceivables = useMemo<CombinedCustomerReceivable[]>(() => {
     const patients = patientsQuery.data ?? [];
-    const bills = (billsQuery.data ?? []).filter((b) =>
-      matchesFy((b as { issuedAt?: unknown; createdAt?: unknown }).issuedAt ?? (b as { createdAt?: unknown }).createdAt),
-    );
-    const sales = (salesQuery.data ?? []).filter((s) =>
-      matchesFy((s as { billDate?: unknown; createdAt?: unknown }).billDate ?? (s as { createdAt?: unknown }).createdAt),
-    );
+    const bills = (billsQuery.data ?? []).filter((b) => {
+      const bRec = b as Record<string, unknown>;
+      return matchesFy(bRec.issuedAt ?? bRec.createdAt);
+    });
+    const sales = (salesQuery.data ?? []).filter((s) => {
+      const sRec = s as Record<string, unknown>;
+      return matchesFy(sRec.billDate ?? sRec.date ?? sRec.createdAt);
+    });
 
     const patientById = new Map(patients.map((p) => [p.id, p]));
     const patientByName = new Map(
@@ -724,11 +748,13 @@ export default function Accounting() {
         ? `patient:${patient.id}`
         : `clinic-bill:${bill.patientId || normPhone || normName || fallbackLabel}`;
 
+      const patientRec = patient as (typeof patient & { patientCode?: string | null }) | undefined;
+
       const row = getOrCreate(key, {
         customerName: patient?.fullName ?? fallbackLabel,
         customerPhone: patient?.phone ?? (normPhone || null),
         patientId: patient?.id ?? bill.patientId ?? null,
-        patientCode: patient?.patientCode ?? null,
+        patientCode: patientRec?.patientCode ?? null,
       });
       row.clinicDue += due;
       row.clinicBillCount += 1;
@@ -748,11 +774,15 @@ export default function Accounting() {
         ? `patient:${matchedPatient.id}`
         : `customer:${normPhone || normName}`;
 
+      const matchedRec = matchedPatient as
+        | (typeof matchedPatient & { patientCode?: string | null })
+        | undefined;
+
       const row = getOrCreate(key, {
         customerName: matchedPatient?.fullName ?? sale.customerName.trim(),
         customerPhone: matchedPatient?.phone ?? (sale.customerPhone || null),
         patientId: matchedPatient?.id ?? null,
-        patientCode: matchedPatient?.patientCode ?? null,
+        patientCode: matchedRec?.patientCode ?? null,
       });
       row.salesDue += due;
       row.salesBillCount += 1;
@@ -764,7 +794,7 @@ export default function Accounting() {
         totalDue: r.clinicDue + r.salesDue,
       }))
       .sort((a, b) => b.totalDue - a.totalDue);
-  }, [patientsQuery.data, billsQuery.data, salesQuery.data, fiscalYear]);
+  }, [patientsQuery.data, billsQuery.data, salesQuery.data, fiscalYear, hasManualFySelection]);
 
   const totalSalesDue = useMemo(
     () => combinedReceivables.reduce((sum, r) => sum + r.salesDue, 0),
@@ -773,19 +803,27 @@ export default function Accounting() {
   const totalClinicDue = useMemo(() => {
     const fromBills = combinedReceivables.reduce((sum, r) => sum + r.clinicDue, 0);
     if (fromBills > 0) return fromBills;
-    if (fiscalYear !== "ALL") return 0;
+    if (fiscalYear !== "ALL" && hasManualFySelection) return 0;
     const overviewRec = Number(o?.figures.receivable ?? 0);
     return !billsQuery.data && overviewRec > totalSalesDue
       ? Number((overviewRec - totalSalesDue).toFixed(2))
       : 0;
-  }, [combinedReceivables, o?.figures.receivable, billsQuery.data, totalSalesDue, fiscalYear]);
+  }, [combinedReceivables, o?.figures.receivable, billsQuery.data, totalSalesDue, fiscalYear, hasManualFySelection]);
 
   const totalCombinedReceivable = useMemo(() => {
     if (combinedReceivables.length > 0 || billsQuery.data !== undefined) {
       return totalClinicDue + totalSalesDue;
     }
-    return fiscalYear === "ALL" ? (o?.figures.receivable ?? 0) : 0;
-  }, [combinedReceivables.length, billsQuery.data, totalClinicDue, totalSalesDue, o?.figures.receivable, fiscalYear]);
+    return fiscalYear === "ALL" || !hasManualFySelection ? (o?.figures.receivable ?? 0) : 0;
+  }, [
+    combinedReceivables.length,
+    billsQuery.data,
+    totalClinicDue,
+    totalSalesDue,
+    o?.figures.receivable,
+    fiscalYear,
+    hasManualFySelection,
+  ]);
 
   const liabilityOptions = useMemo(() => {
     if (!o) return [];
@@ -811,21 +849,25 @@ export default function Accounting() {
   }, [o]);
 
   const refresh = () => {
-    utils.fiscalYear.list.invalidate();
-    utils.accounting.overview.invalidate();
-    utils.accounting.trial.invalidate();
-    utils.accounting.journal.invalidate();
-    utils.accounting.ledgers.invalidate();
-    utils.accounting.balances.invalidate();
-    utils.expenses.list.invalidate();
-    utils.expenses.summary.invalidate();
-    utils.bills.list.invalidate();
-    utils.patients.list.invalidate();
-    utils.salesPurchase.listSales.invalidate();
-    utils.salesPurchase.overview.invalidate();
+    void utils.accounting.overview.invalidate();
+    void utils.accounting.trial.invalidate();
+    void utils.accounting.journal.invalidate();
+    void utils.accounting.ledgers.invalidate();
+    void utils.accounting.balances.invalidate();
+    void utils.accounting.statement.invalidate();
+    void utils.expenses.list.invalidate();
+    void utils.expenses.summary.invalidate();
+    void utils.bills.list.invalidate();
+    void utils.patients.list.invalidate();
+    void utils.salesPurchase.listSales.invalidate();
+    const spUtils = utils.salesPurchase as unknown as SalesPurchaseRouterShape;
+    spUtils.overview?.invalidate?.();
+    spUtils.listPurchases?.invalidate?.();
+    spUtils.listItems?.invalidate?.();
   };
 
-  const fyBadgeText = fiscalYear === "ALL" ? "All Fiscal Years" : `FY ${fiscalYear} BS`;
+  const fyBadgeText =
+    fiscalYear === "ALL" || !hasManualFySelection ? "All Fiscal Years" : `FY ${fiscalYear} BS`;
 
   return (
     <div className="space-y-4">
@@ -852,7 +894,6 @@ export default function Accounting() {
         }
       />
 
-      {/* Tabs */}
       <div className="no-scrollbar -mx-1 flex gap-1.5 overflow-x-auto px-1">
         {TABS.map((t) => {
           const Icon = t.icon;
@@ -1000,7 +1041,7 @@ export default function Accounting() {
 
       {o && tab === "pnl" && (
         <ProfitAndLossTab
-          balances={o.balances}
+          balances={o.balances as Balance[]}
           currency={currency}
           fiscalYearLabel={fyBadgeText}
           canAct={canAct}
@@ -1011,7 +1052,7 @@ export default function Accounting() {
 
       {o && tab === "ledgers" && (
         <LedgersTab
-          balances={o.balances}
+          balances={o.balances as Balance[]}
           currency={currency}
           canAct={canAct}
           onOpen={(id) => setStatementId(id)}
@@ -1022,8 +1063,9 @@ export default function Accounting() {
       {o && tab === "vouchers" && (
         <VouchersTab
           currency={currency}
-          fiscalYear={fiscalYear}
+          fiscalYear={hasManualFySelection ? fiscalYear : "ALL"}
           canEditPosted={canEditPosted}
+          onMutated={refresh}
           onPrintEntry={(entry, kind, voucherNo) =>
             setVoucherToPrint({
               voucherType: VOUCHER_META[kind].label,
@@ -1414,6 +1456,7 @@ export default function Accounting() {
 
       {receiptTarget && canAct && (
         <RecordReceivableReceiptDialog
+          key={receiptTarget.key}
           customer={receiptTarget}
           currency={currency}
           onClose={() => setReceiptTarget(null)}
@@ -1444,7 +1487,7 @@ export default function Accounting() {
       {addExpense && canAct && (
         <AddExpenseDialog
           currency={currency}
-          liabilityLedgers={(o?.balances ?? []).filter((b) => b.type === "liability")}
+          liabilityLedgers={(o?.balances ?? []).filter((b) => b.type === "liability") as Balance[]}
           onClose={() => setAddExpense(false)}
           onDone={(voucher) => {
             refresh();
@@ -1499,8 +1542,6 @@ export default function Accounting() {
   );
 }
 
-// ── Record Receivable Receipt Dialog ──────────────────────────────────────────
-
 function RecordReceivableReceiptDialog({
   customer,
   currency,
@@ -1522,10 +1563,10 @@ function RecordReceivableReceiptDialog({
   const [bucket, setBucket] = useState<"combined" | "clinic" | "sales">(defaultBucket);
   const maxForBucket =
     bucket === "clinic"
-      ? customer.clinicDue
+      ? roundMoney(customer.clinicDue)
       : bucket === "sales"
-        ? customer.salesDue
-        : customer.totalDue;
+        ? roundMoney(customer.salesDue)
+        : roundMoney(customer.totalDue);
 
   const [amount, setAmount] = useState<string>(() =>
     maxForBucket > 0 ? String(maxForBucket) : "",
@@ -1537,23 +1578,24 @@ function RecordReceivableReceiptDialog({
   const [saving, setSaving] = useState(false);
 
   const utils = trpc.useUtils();
-  const recordBillPayment = trpc.bills.recordPayment.useMutation();
-  const recordSalePayment = trpc.salesPurchase.recordSalePayment.useMutation();
+  const addReceipt = trpc.bills.addReceipt.useMutation();
+  const salesPurchaseRouter = trpc.salesPurchase as unknown as SalesPurchaseRouterShape;
+  const recordSalePaymentMutation = salesPurchaseRouter.recordSalePayment?.useMutation();
 
   function handleBucketChange(nextBucket: "combined" | "clinic" | "sales") {
     setBucket(nextBucket);
     const nextMax =
       nextBucket === "clinic"
-        ? customer.clinicDue
+        ? roundMoney(customer.clinicDue)
         : nextBucket === "sales"
-          ? customer.salesDue
-          : customer.totalDue;
+          ? roundMoney(customer.salesDue)
+          : roundMoney(customer.totalDue);
     setAmount(nextMax > 0 ? String(nextMax) : "");
   }
 
   async function handleSubmit() {
     setError(null);
-    const payAmt = Number(amount);
+    const payAmt = roundMoney(Number(amount));
     if (!Number.isFinite(payAmt) || payAmt <= 0) {
       setError("Enter a receipt amount greater than zero.");
       return;
@@ -1573,8 +1615,8 @@ function RecordReceivableReceiptDialog({
       } else if (bucket === "sales") {
         salesApplied = payAmt;
       } else {
-        clinicApplied = Math.min(payAmt, customer.clinicDue);
-        salesApplied = Math.max(0, Number((payAmt - clinicApplied).toFixed(2)));
+        clinicApplied = roundMoney(Math.min(payAmt, customer.clinicDue));
+        salesApplied = roundMoney(Math.max(0, payAmt - clinicApplied));
       }
 
       if (clinicApplied > 0.005) {
@@ -1594,7 +1636,7 @@ function RecordReceivableReceiptDialog({
               .trim()
               .toLowerCase();
             const bPhone = String(rawBill.phone ?? rawBill.patientPhone ?? "").trim();
-            const due = getClinicBillDue(b);
+            const due = roundMoney(getClinicBillDue(b));
             const matchesCustomer =
               (customer.patientId && b.patientId === customer.patientId) ||
               (normPhone && bPhone === normPhone) ||
@@ -1606,20 +1648,24 @@ function RecordReceivableReceiptDialog({
         let remainingClinic = clinicApplied;
         for (const b of openClinicBills) {
           if (remainingClinic <= 0.005) break;
-          const due = getClinicBillDue(b);
-          const chunk = Math.min(remainingClinic, due);
-          await recordBillPayment.mutateAsync({
+          const due = roundMoney(getClinicBillDue(b));
+          const chunk = roundMoney(Math.min(remainingClinic, due));
+          if (chunk <= 0) continue;
+          await addReceipt.mutateAsync({
             billId: b.id,
             amount: chunk,
             method: account,
-            paidAt: receivedAt,
+            receivedAt,
             notes: notes.trim() || `Receivable receipt from ${customer.customerName}`,
           });
-          remainingClinic = Number((remainingClinic - chunk).toFixed(2));
+          remainingClinic = roundMoney(remainingClinic - chunk);
         }
       }
 
       if (salesApplied > 0.005) {
+        if (!recordSalePaymentMutation) {
+          throw new Error("Sales payment mutation is unavailable.");
+        }
         const freshSales = await utils.salesPurchase.listSales.fetch();
         const normName = customer.customerName.trim().toLowerCase();
         const normPhone = customer.customerPhone ? customer.customerPhone.trim() : "";
@@ -1630,23 +1676,28 @@ function RecordReceivableReceiptDialog({
             const sName = s.customerName.trim().toLowerCase();
             const matchesCustomer =
               (normPhone && sPhone === normPhone) || sName === normName;
-            return matchesCustomer && Number(s.dueAmount ?? 0) > 0.005;
+            return matchesCustomer && roundMoney(Number(s.dueAmount ?? 0)) > 0.005;
           })
-          .sort((a, b) => String(a.billDate).localeCompare(String(b.billDate)));
+          .sort((a, b) => {
+            const aRec = a as typeof a & { billDate?: string | Date | null };
+            const bRec = b as typeof b & { billDate?: string | Date | null };
+            return String(aRec.billDate ?? "").localeCompare(String(bRec.billDate ?? ""));
+          });
 
         let remainingSales = salesApplied;
         for (const s of openSalesBills) {
           if (remainingSales <= 0.005) break;
-          const due = Number(s.dueAmount ?? 0);
-          const chunk = Math.min(remainingSales, due);
-          await recordSalePayment.mutateAsync({
-            saleId: s.id,
+          const due = roundMoney(Number(s.dueAmount ?? 0));
+          const chunk = roundMoney(Math.min(remainingSales, due));
+          if (chunk <= 0) continue;
+          await recordSalePaymentMutation.mutateAsync({
+            salesId: s.id,
             amount: chunk,
-            paymentMode: account,
+            method: account,
             paidAt: receivedAt,
             notes: notes.trim() || `Sales receivable receipt from ${customer.customerName}`,
           });
-          remainingSales = Number((remainingSales - chunk).toFixed(2));
+          remainingSales = roundMoney(remainingSales - chunk);
         }
       }
 
@@ -1669,8 +1720,7 @@ function RecordReceivableReceiptDialog({
             credit: 0,
           },
           {
-            code: "1100",
-            account: `Accounts Receivable — ${customer.customerName}`,
+            account: `Customer - ${customer.customerName}`,
             debit: 0,
             credit: payAmt,
           },
@@ -1782,8 +1832,6 @@ function RecordReceivableReceiptDialog({
   );
 }
 
-// ── Settings Page Chart of Accounts Section ───────────────────────────────────
-
 export function ChartOfAccountsSection() {
   const { user } = useAuth();
   const canEditSettings = canEditPostedEntries(user?.role);
@@ -1798,7 +1846,7 @@ export function ChartOfAccountsSection() {
   const [statementId, setStatementId] = useState<string | null>(null);
   const [voucherToPrint, setVoucherToPrint] = useState<PrintableVoucher | null>(null);
 
-  const balances = overview.data?.balances ?? [];
+  const balances = (overview.data?.balances ?? []) as Balance[];
 
   const groups = useMemo(() => {
     const standardSet = new Set<string>(STANDARD_LEDGER_TYPES);
@@ -1837,10 +1885,12 @@ export function ChartOfAccountsSection() {
   }, [balances]);
 
   const refresh = () => {
-    utils.accounting.overview.invalidate();
-    utils.accounting.trial.invalidate();
-    utils.accounting.journal.invalidate();
-    utils.accounting.ledgers.invalidate();
+    void utils.accounting.overview.invalidate();
+    void utils.accounting.trial.invalidate();
+    void utils.accounting.journal.invalidate();
+    void utils.accounting.ledgers.invalidate();
+    void utils.accounting.balances.invalidate();
+    void utils.accounting.statement.invalidate();
   };
 
   return (
@@ -1956,8 +2006,6 @@ export function ChartOfAccountsSection() {
   );
 }
 
-// ── Printable Voucher Modal ───────────────────────────────────────────────────
-
 function VoucherPrintModal({
   voucher,
   currency,
@@ -1999,16 +2047,13 @@ function VoucherPrintModal({
             visibility: visible !important;
           }
           #printable-accounting-voucher {
-            position: fixed !important;
-            left: 0 !important;
-            top: 0 !important;
+            position: relative !important;
             width: 100% !important;
             padding: 24px !important;
             background: #ffffff !important;
             color: #000000 !important;
             border: none !important;
             box-shadow: none !important;
-            z-index: 99999 !important;
           }
         }
       `}</style>
@@ -2091,8 +2136,6 @@ function VoucherPrintModal({
     </Modal>
   );
 }
-
-// ── Profit & Loss Tab ─────────────────────────────────────────────────────────
 
 function ProfitAndLossTab({
   balances,
@@ -2325,8 +2368,6 @@ function ProfitAndLossTab({
   );
 }
 
-// ── figure card ───────────────────────────────────────────────────────────────
-
 function FigureCard({
   label,
   value,
@@ -2392,8 +2433,6 @@ function MiniStat({ label, value }: { label: string; value: string }) {
   );
 }
 
-// ── detail sheet ──────────────────────────────────────────────────────────────
-
 function DetailSheet({
   title,
   subtitle,
@@ -2413,21 +2452,6 @@ function DetailSheet({
     </Modal>
   );
 }
-
-// ── ledgers tab (all ledgers & balances, click name for statement) ───────────
-
-type Balance = {
-  id: string;
-  code: string;
-  name: string;
-  type: LedgerType;
-  group: string | null;
-  isCashBank: boolean;
-  isSystem: boolean;
-  debit: number;
-  credit: number;
-  balance: number;
-};
 
 function LedgersTab({
   balances,
@@ -2558,22 +2582,58 @@ function LedgersTab({
   );
 }
 
-// ── vouchers tab ──────────────────────────────────────────────────────────────
-
 function VouchersTab({
   currency,
   fiscalYear,
   canEditPosted,
+  onMutated,
   onPrintEntry,
 }: {
   currency: string;
   fiscalYear: FiscalYearOption;
   canEditPosted: boolean;
+  onMutated: () => void;
   onPrintEntry: (entry: JournalEntryRecord, kind: VoucherKind, voucherNo?: string) => void;
 }) {
   const [selectedKind, setSelectedKind] = useState<VoucherFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
   const journal = trpc.accounting.journal.useQuery({ limit: 200 }, LIVE_QUERY_OPTIONS);
+
+  const deleteVoucher = trpc.accounting.deleteVoucher.useMutation({
+    onSuccess: () => {
+      setActionError(null);
+      setConfirmDeleteId(null);
+      onMutated();
+    },
+    onError: (e) => setActionError(e.message),
+  });
+
+  const deleteAllVouchers = trpc.accounting.deleteAllVouchers.useMutation({
+    onSuccess: () => {
+      setActionError(null);
+      setConfirmDeleteAll(false);
+      setConfirmDeleteId(null);
+      onMutated();
+    },
+    onError: (e) => setActionError(e.message),
+  });
+
+  const handleSelectKind = (nextKind: VoucherFilter) => {
+    setSelectedKind(nextKind);
+    setConfirmDeleteId(null);
+    setConfirmDeleteAll(false);
+    setActionError(null);
+  };
+
+  const handleSearchChange = (val: string) => {
+    setSearchQuery(val);
+    setConfirmDeleteId(null);
+    setConfirmDeleteAll(false);
+  };
 
   const allEntries = (journal.data ?? []) as JournalEntryRecord[];
   const fyEntries = useMemo(
@@ -2636,6 +2696,8 @@ function VouchersTab({
   const activeFilterLabel =
     selectedKind === "all" ? "Vouchers" : VOUCHER_META[selectedKind].label;
 
+  const isBusy = deleteVoucher.isPending || deleteAllVouchers.isPending;
+
   return (
     <Panel
       title={activeFilterLabel}
@@ -2644,7 +2706,74 @@ function VouchersTab({
           ? `${visibleEntries.length} of ${fyEntries.length} vouchers (${fiscalYear === "ALL" ? "All FYs" : `FY ${fiscalYear} BS`}) · debits equal credits in each`
           : `${visibleEntries.length} of ${fyEntries.length} vouchers (${fiscalYear === "ALL" ? "All FYs" : `FY ${fiscalYear} BS`}) · posted vouchers are locked from staff/viewer edits`
       }
+      action={
+        canEditPosted && allEntries.length > 0 ? (
+          confirmDeleteAll ? (
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                className="h-7 rounded-lg px-2.5 text-xs"
+                disabled={isBusy}
+                onClick={() => {
+                  setActionError(null);
+                  deleteAllVouchers.mutate();
+                }}
+              >
+                {deleteAllVouchers.isPending ? (
+                  <Loader2 className="size-3 animate-spin" />
+                ) : (
+                  <Trash2 className="size-3" />
+                )}
+                Confirm Delete All ({allEntries.length})
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 rounded-lg px-2 text-xs"
+                disabled={isBusy}
+                onClick={() => setConfirmDeleteAll(false)}
+              >
+                Cancel
+              </Button>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 rounded-lg border-rose-200 px-2.5 text-xs text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+              disabled={isBusy}
+              onClick={() => {
+                setActionError(null);
+                setConfirmDeleteAll(true);
+              }}
+            >
+              <Trash2 className="size-3" /> Delete All
+            </Button>
+          )
+        ) : undefined
+      }
     >
+      {actionError && (
+        <p className="mb-3 rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">
+          {actionError}
+        </p>
+      )}
+
+      {confirmDeleteAll && (
+        <div className="mb-3 rounded-xl border border-rose-200 bg-rose-50/80 px-3 py-2.5 text-xs text-rose-900">
+          <p className="font-semibold">
+            Delete all {allEntries.length} posted vouchers and recalculate ledger balances?
+          </p>
+          <p className="mt-0.5 text-[0.7rem] text-rose-700">
+            This removes every voucher entry in the books and resets ledger postings.
+          </p>
+        </div>
+      )}
+
       <div className="mb-3 flex flex-col gap-2">
         <div className="flex flex-wrap gap-1.5">
           {VOUCHER_FILTERS.map((vf) => {
@@ -2653,7 +2782,7 @@ function VouchersTab({
               <button
                 key={vf.key}
                 type="button"
-                onClick={() => setSelectedKind(vf.key)}
+                onClick={() => handleSelectKind(vf.key)}
                 aria-pressed={active}
                 className={cn(
                   "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition",
@@ -2680,7 +2809,7 @@ function VouchersTab({
 
         <Input
           value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
+          onChange={(e) => handleSearchChange(e.target.value)}
           placeholder="Search voucher no. (SV-, PV-, PMT-, RCT-, CV-, JV-), particulars, or ledger..."
           className="h-9 text-xs"
         />
@@ -2705,6 +2834,9 @@ function VouchersTab({
             const formattedEntryDate = safeFormatDate(e.entryDate);
             const entryFy = getBsFiscalYearForDate(e.entryDate);
             const meta = VOUCHER_META[kind];
+            const isConfirmingThis = confirmDeleteId === e.id;
+            const isDeletingThis = deleteVoucher.isPending && isConfirmingThis;
+
             return (
               <li key={e.id} className="rounded-xl border border-border bg-card p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2722,16 +2854,70 @@ function VouchersTab({
                       {[displayVoucherNo, formattedEntryDate].filter(Boolean).join(" · ")}
                     </p>
                   </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-7 shrink-0 rounded-lg px-2 text-xs"
-                    onClick={() => onPrintEntry(e, kind, displayVoucherNo)}
-                  >
-                    <Printer className="size-3" /> Print
-                  </Button>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 rounded-lg px-2 text-xs"
+                      disabled={isBusy}
+                      onClick={() => onPrintEntry(e, kind, displayVoucherNo)}
+                    >
+                      <Printer className="size-3" /> Print
+                    </Button>
+
+                    {canEditPosted &&
+                      (isConfirmingThis ? (
+                        <>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="destructive"
+                            className="h-7 rounded-lg px-2 text-xs"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setActionError(null);
+                              deleteVoucher.mutate({ id: e.id });
+                            }}
+                          >
+                            {isDeletingThis ? (
+                              <Loader2 className="size-3 animate-spin" />
+                            ) : (
+                              <Trash2 className="size-3" />
+                            )}
+                            Confirm
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 rounded-lg px-2 text-xs"
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            Cancel
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 rounded-lg border-rose-200 px-2 text-xs text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setActionError(null);
+                            setConfirmDeleteId(e.id);
+                          }}
+                          title={`Delete ${displayVoucherNo}`}
+                        >
+                          <Trash2 className="size-3" /> Delete
+                        </Button>
+                      ))}
+                  </div>
                 </div>
+
                 <table className="mt-2 w-full text-xs">
                   <tbody>
                     {e.lines.map((l, i) => (
@@ -2762,8 +2948,6 @@ function VouchersTab({
     </Panel>
   );
 }
-
-// ── trial balance tab ─────────────────────────────────────────────────────────
 
 function TrialTab({ currency, fiscalYearLabel }: { currency: string; fiscalYearLabel: string }) {
   const trial = trpc.accounting.trial.useQuery(undefined, LIVE_QUERY_OPTIONS);
@@ -2820,8 +3004,6 @@ function TrialTab({ currency, fiscalYearLabel }: { currency: string; fiscalYearL
     </Panel>
   );
 }
-
-// ── ledger statement ──────────────────────────────────────────────────────────
 
 function StatementSheet({
   ledgerId,
@@ -2891,8 +3073,6 @@ function StatementSheet({
   );
 }
 
-// ── dialogs ───────────────────────────────────────────────────────────────────
-
 function PayLiabilityDialog({
   currency,
   liabilities,
@@ -2927,7 +3107,7 @@ function PayLiabilityDialog({
       const targetLedger = liabilities.find((l) => l.ledgerId === variables.liabilityId);
       const voucher: PrintableVoucher = {
         voucherType: "Payment Voucher (Liability Settlement)",
-        date: variables.paidAt,
+        date: variables.paidAt ?? "",
         description: `Liability settlement — ${targetLedger?.name ?? "Liability"}`,
         notes: variables.notes,
         lines: [
@@ -2967,7 +3147,7 @@ function PayLiabilityDialog({
       liabilityId: targetId,
       amount: n,
       account,
-      paidAt,
+      paidAt: paidAt || todayISO(),
       notes: notes.trim() || null,
     });
   }
@@ -3170,7 +3350,7 @@ function AddLedgerDialog({
 
               ledgerMutation.mutate({
                 name: name.trim(),
-                type: resolvedType,
+                type: resolvedType as StandardLedgerType,
                 group: group.trim() || null,
                 openingBalance: opening,
                 openedAt,
@@ -3302,19 +3482,23 @@ function AddExpenseDialog({
 
   const create = trpc.expenses.create.useMutation({
     onSuccess: (_res, variables) => {
+      const varRec = variables as typeof variables & { paidFrom?: string };
       const creditAccount =
-        variables.paidFrom === "credit"
+        varRec.paidFrom === "credit"
           ? {
               code: selectedPayee?.code,
               account: selectedPayee?.name ?? "Liability Payable",
             }
           : {
-              code: variables.paidFrom === "bank" ? "1010" : "1000",
-              account: variables.paidFrom === "bank" ? "Bank Account" : "Cash in Hand",
+              code: varRec.paidFrom === "bank" ? "1010" : "1000",
+              account: varRec.paidFrom === "bank" ? "Bank Account" : "Cash in Hand",
             };
 
       const voucher: PrintableVoucher = {
-        voucherType: variables.paidFrom === "credit" ? "Journal Voucher (Credit Expense)" : "Payment Voucher (Expense)",
+        voucherType:
+          varRec.paidFrom === "credit"
+            ? "Journal Voucher (Credit Expense)"
+            : "Payment Voucher (Expense)",
         date: variables.spentAt,
         description: `Expense — ${variables.category}`,
         notes: variables.description,
@@ -3598,7 +3782,7 @@ function AddLiabilityDialog({
               }
               create.mutate({
                 name: name.trim(),
-                kind,
+                kind: kind as (typeof LIABILITY_KINDS)[number],
                 openingBalance: n,
                 openedAt,
                 account,

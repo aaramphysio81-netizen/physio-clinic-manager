@@ -1,3 +1,4 @@
+// File: shared/accounting.ts
 // Shared double-entry accounting rules — used by the server (posting, balances)
 // and the client (labels, signs, formatting). One place decides what a debit
 // means, so the dashboard and the trial balance can never disagree.
@@ -22,26 +23,65 @@ export const LEDGER_TYPE_LABEL: Record<StandardLedgerType, string> = {
   expense: "Expense",
 };
 
+function round2(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
 export function formatLedgerTypeLabel(type: string): string {
-  const normalized = type.trim().toLowerCase() as StandardLedgerType;
+  const normalized = (type ?? "").trim().toLowerCase() as StandardLedgerType;
   if (normalized in LEDGER_TYPE_LABEL) {
     return LEDGER_TYPE_LABEL[normalized];
   }
-  const cleaned = type.trim().replace(/[_-]+/g, " ");
+  const cleaned = (type ?? "").trim().replace(/[_-]+/g, " ");
   return cleaned ? cleaned.replace(/\b\w/g, (ch) => ch.toUpperCase()) : "Other";
 }
 
-/** Assets and expenses grow on the debit side; the rest grow on the credit side. */
+/**
+ * Assets and expenses grow on the debit side; liabilities, equity, and income grow on the credit side.
+ * Handles both standard types and custom subtype aliases (e.g., "cash", "bank", "receivable", "cogs").
+ */
 export function isDebitNormal(type: string): boolean {
-  const normalized = type.trim().toLowerCase();
-  return normalized === "asset" || normalized === "expense";
+  const normalized = (type ?? "").trim().toLowerCase();
+  if (!normalized) return true;
+
+  if (
+    normalized.includes("liab") ||
+    normalized.includes("payable") ||
+    normalized.includes("loan") ||
+    normalized.includes("creditor") ||
+    normalized.includes("equity") ||
+    normalized.includes("capital") ||
+    normalized.includes("reserve") ||
+    normalized.includes("retained") ||
+    normalized.includes("income") ||
+    normalized.includes("revenue") ||
+    normalized.includes("sales")
+  ) {
+    return false;
+  }
+
+  return (
+    normalized === "asset" ||
+    normalized === "expense" ||
+    normalized.includes("asset") ||
+    normalized.includes("cash") ||
+    normalized.includes("bank") ||
+    normalized.includes("receivable") ||
+    normalized.includes("debtor") ||
+    normalized.includes("stock") ||
+    normalized.includes("inventory") ||
+    normalized.includes("expense") ||
+    normalized.includes("cost") ||
+    normalized.includes("purchase")
+  );
 }
 
 /** Positive = the account's natural balance. */
 export function signedBalance(type: string, debit: number, credit: number): number {
-  const d = Number(debit) || 0;
-  const c = Number(credit) || 0;
-  return isDebitNormal(type) ? d - c : c - d;
+  const d = Number.isFinite(Number(debit)) ? Number(debit) : 0;
+  const c = Number.isFinite(Number(credit)) ? Number(credit) : 0;
+  return round2(isDebitNormal(type) ? d - c : c - d);
 }
 
 /** The chart of accounts every clinic starts with. Codes are stable. */
@@ -70,23 +110,35 @@ export const EXPENSE_CODE = "5000";
 
 const BANK_METHODS = new Set([
   "card",
+  "pos",
   "upi",
   "bank",
   "bank_transfer",
+  "mobile_banking",
   "transfer",
   "fonepay",
   "connectips",
+  "esewa",
+  "khalti",
+  "imepay",
   "qr",
+  "online",
+  "cheque",
+  "check",
+  "neft",
+  "rtgs",
 ]);
 
 /** Which cash/bank account a payment method lands in. */
 export function accountForMethod(method: string): string {
-  const normalized = (method ?? "").trim().toLowerCase();
+  const normalized = (method ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
   return BANK_METHODS.has(normalized) ? BANK_CODE : CASH_CODE;
 }
 
 export function accountForPaidFrom(paidFrom: string | null | undefined): string {
-  return (paidFrom ?? "").trim().toLowerCase() === "bank" ? BANK_CODE : CASH_CODE;
+  const normalized = (paidFrom ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (!normalized || normalized === "cash") return CASH_CODE;
+  return BANK_METHODS.has(normalized) ? BANK_CODE : CASH_CODE;
 }
 
 export const LIABILITY_KINDS = [
@@ -110,7 +162,7 @@ export type TrialRow = {
 
 /** A trial balance is only meaningful when both columns agree. */
 export function trialTotals(rows: TrialRow[]): { debit: number; credit: number; balanced: boolean } {
-  const debit = Math.round(rows.reduce((s, r) => s + r.debit, 0) * 100) / 100;
-  const credit = Math.round(rows.reduce((s, r) => s + r.credit, 0) * 100) / 100;
+  const debit = round2(rows.reduce((s, r) => s + (Number.isFinite(Number(r.debit)) ? Number(r.debit) : 0), 0));
+  const credit = round2(rows.reduce((s, r) => s + (Number.isFinite(Number(r.credit)) ? Number(r.credit) : 0), 0));
   return { debit, credit, balanced: Math.abs(debit - credit) < 0.005 };
 }

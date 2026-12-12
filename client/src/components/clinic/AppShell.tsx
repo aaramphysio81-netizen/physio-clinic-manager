@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useLocation } from "wouter";
 import {
   Activity,
+  ArrowLeft,
   Boxes,
   Calculator,
   Check,
@@ -37,6 +38,14 @@ const LEFT_NAV_ITEMS: {
   { id: "stock", label: "Stock", href: "/stock", icon: Boxes },
   { id: "accounting", label: "Accounting", href: "/accounting", icon: Calculator },
 ];
+
+function isTransientPackagePath(pathname: string): boolean {
+  return /\/patients\/[^/]+\/register-package(?:\/|$)/.test(pathname);
+}
+
+function getCleanPath(raw: string): string {
+  return raw.split("?")[0] || "/";
+}
 
 function HeaderClock() {
   const [now, setNow] = useState<Date>(() => new Date());
@@ -148,9 +157,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const { user, logout } = useAuth();
   const meQuery = trpc.auth.me.useQuery(undefined, { staleTime: 5 * 60_000 });
   const { department, setDepartment } = useDepartment();
-  const [path, navigate] = useLocation();
+  const [locationValue, navigate] = useLocation();
+  const path = getCleanPath(locationValue);
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
   const clinicName = settings.data?.clinicName?.trim() || "Physio Clinic";
+
+  const [historyStack, setHistoryStack] = useState<string[]>(() => {
+    if (typeof window === "undefined") return [path];
+    const initial = `${window.location.pathname}${window.location.search}` || path;
+    return [initial];
+  });
+
+  useEffect(() => {
+    const currentFull =
+      typeof window !== "undefined"
+        ? `${window.location.pathname}${window.location.search}`
+        : locationValue;
+
+    setHistoryStack((prev) => {
+      if (prev[prev.length - 1] === currentFull) return prev;
+      return [...prev, currentFull];
+    });
+  }, [locationValue]);
 
   const activeUser = (user ?? meQuery.data) as
     | {
@@ -179,6 +207,41 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             : department === "stock"
               ? "/stock"
               : "/accounting";
+
+  const canGoBack = path !== homeHref;
+
+  function handleBack() {
+    // If currently on /patients/:id/register-package, go directly to /patients/:id (never looping)
+    const pkgMatch = path.match(/^\/patients\/([^/]+)\/register-package(?:\/|$)/);
+    if (pkgMatch?.[1]) {
+      const targetPatientUrl = `/patients/${pkgMatch[1]}`;
+      setHistoryStack((prev) => [
+        ...prev.filter((entry) => !isTransientPackagePath(getCleanPath(entry))),
+        targetPatientUrl,
+      ]);
+      navigate(targetPatientUrl, { replace: true });
+      return;
+    }
+
+    // Find the most recent non-transient previous route in our stack
+    for (let i = historyStack.length - 2; i >= 0; i -= 1) {
+      const candidate = historyStack[i];
+      const candidatePath = getCleanPath(candidate);
+      if (candidatePath !== path && !isTransientPackagePath(candidatePath)) {
+        setHistoryStack((prev) => prev.slice(0, i + 1));
+        navigate(candidate, { replace: true });
+        return;
+      }
+    }
+
+    // Fallback when on a patient detail page or direct entry without prior non-package history
+    if (/^\/patients\/[^/]+$/.test(path)) {
+      navigate("/patients", { replace: true });
+      return;
+    }
+
+    navigate(homeHref, { replace: true });
+  }
 
   const tabs =
     department === "clinic"
@@ -354,6 +417,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </aside>
 
         <main className="min-w-0 flex-1 px-3 pt-2.5 pb-20 sm:px-5 sm:pt-3 sm:pb-6">
+          {canGoBack && (
+            <div className="no-print mb-2.5">
+              <button
+                type="button"
+                onClick={handleBack}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border/80 bg-card px-2.5 py-1 text-xs font-semibold text-foreground shadow-2xs transition hover:bg-secondary/70 active:scale-[0.99]"
+              >
+                <ArrowLeft className="size-3.5" />
+                <span>Back</span>
+              </button>
+            </div>
+          )}
           {children}
         </main>
       </div>

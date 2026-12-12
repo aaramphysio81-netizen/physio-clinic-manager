@@ -24,6 +24,8 @@ export interface AuthProvider {
 
 export type AssignableUserRole = "owner" | "admin" | "staff" | "viewer";
 
+type DbExecutor = typeof db;
+
 export function isAdminOrOwnerRole(role?: string | null): boolean {
   if (!role) return false;
   const normalized = role.trim().toLowerCase();
@@ -63,6 +65,27 @@ function normalizeUsername(username: string): string {
 
 function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
+}
+
+function isEmailUniqueViolation(err: unknown, normalizedEmail: string | null): boolean {
+  if (!normalizedEmail || !isUniqueViolation(err)) return false;
+  const detail = String(
+    (err as { detail?: string; cause?: { detail?: string }; message?: string })?.detail ??
+      (err as { cause?: { detail?: string } })?.cause?.detail ??
+      (err as { message?: string })?.message ??
+      "",
+  ).toLowerCase();
+  return detail.includes("email") || detail.includes(normalizedEmail);
+}
+
+async function runInTransaction<T>(fn: (executor: DbExecutor) => Promise<T>): Promise<T> {
+  const txFn = (db as unknown as {
+    transaction?: (cb: (tx: unknown) => Promise<T>) => Promise<T>;
+  }).transaction;
+  if (typeof txFn === "function") {
+    return await txFn.call(db, async (tx) => await fn(tx as unknown as DbExecutor));
+  }
+  return await fn(db);
 }
 
 function toSessionUser(row: typeof users.$inferSelect): SessionUser {
@@ -162,6 +185,7 @@ class NoAuthProvider implements AuthProvider {
 export class AuthError extends Error {}
 export class RegistrationClosedError extends AuthError {}
 export class UsernameTakenError extends AuthError {}
+export class EmailTakenError extends AuthError {}
 
 let _provider: AuthProvider | undefined;
 export function authProvider(): AuthProvider {
@@ -198,10 +222,11 @@ export async function registerLocalUser(
     throw new AuthError("Username is required.");
   }
 
+  const normalizedEmail = email ? normalizeEmail(email) : null;
   const passwordHash = await bcryptHash(password, 10);
 
-  return await db.transaction(async (tx) => {
-    const [{ value }] = await tx.select({ value: count() }).from(users);
+  return await runInTransaction(async (txDb) => {
+    const [{ value }] = await txDb.select({ value: count() }).from(users);
     if (Number(value) > 0) {
       throw new RegistrationClosedError(
         "Public signup is disabled. Ask the clinic owner to create your account.",
@@ -209,11 +234,11 @@ export async function registerLocalUser(
     }
 
     try {
-      const [row] = await tx
+      const [row] = await txDb
         .insert(users)
         .values({
           username: cleanUsername,
-          email: email ? normalizeEmail(email) : null,
+          email: normalizedEmail,
           passwordHash,
           name: name?.trim() || cleanUsername,
           role: "owner",
@@ -221,6 +246,9 @@ export async function registerLocalUser(
         .returning();
       return toSessionUser(row);
     } catch (e) {
+      if (isEmailUniqueViolation(e, normalizedEmail)) {
+        throw new EmailTakenError("That email is already taken.");
+      }
       if (isUniqueViolation(e)) {
         throw new UsernameTakenError("That username is already taken.");
       }
@@ -252,6 +280,7 @@ export async function createUserByOwner(
     throw new AuthError("Username is required.");
   }
 
+  const normalizedEmail = input.email ? normalizeEmail(input.email) : null;
   const passwordHash = await bcryptHash(input.password, 10);
   const assignedRole = normalizeAssignableRole(input.role);
 
@@ -260,7 +289,7 @@ export async function createUserByOwner(
       .insert(users)
       .values({
         username: cleanUsername,
-        email: input.email ? normalizeEmail(input.email) : null,
+        email: normalizedEmail,
         passwordHash,
         name: input.name?.trim() || cleanUsername,
         role: assignedRole,
@@ -268,6 +297,9 @@ export async function createUserByOwner(
       .returning();
     return toSessionUser(row);
   } catch (e) {
+    if (isEmailUniqueViolation(e, normalizedEmail)) {
+      throw new EmailTakenError("That email already exists.");
+    }
     if (isUniqueViolation(e)) {
       throw new UsernameTakenError("That username already exists.");
     }

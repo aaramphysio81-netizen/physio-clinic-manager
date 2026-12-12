@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+// File: client/src/pages/SalesPurchase.tsx
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useLocation } from "wouter";
 import {
   ArrowUpRight,
   Boxes,
   Building2,
+  CheckSquare,
+  ClipboardList,
   Eye,
   FilePlus2,
   PackagePlus,
@@ -39,7 +42,7 @@ type StockFilter = "all" | "low" | "out";
 type PageMode = "sales_purchase" | "stock";
 
 type PrintableInvoice = {
-  kind: "sale" | "purchase";
+  kind: "sale" | "purchase" | "provision";
   invoiceNo: string;
   voucherNo: string;
   partyLabel: string;
@@ -61,6 +64,22 @@ type PrintableInvoice = {
     unitPrice: number;
     amount: number;
   }[];
+};
+
+type SaleBillLike = {
+  id: string;
+  salesNo: string;
+  customerName: string;
+  customerPhone?: string | null;
+  soldAt: string;
+  paymentMethod: string;
+  subtotal?: number;
+  discount?: number;
+  total: number;
+  paidAmount?: number;
+  dueAmount?: number;
+  notes?: string | null;
+  items?: unknown;
 };
 
 const LIVE_QUERY_OPTIONS = {
@@ -92,7 +111,7 @@ const fmtMoney = (n: number, currency = "NPR") =>
 
 function formatTypedVoucherNo(
   rawNo: string | undefined | null,
-  prefix: "SV" | "PV",
+  prefix: "SV" | "PV" | "PRV",
   fallbackIndex?: number,
 ): string {
   const cleaned = String(rawNo ?? "").trim();
@@ -108,7 +127,7 @@ function formatTypedVoucherNo(
 
 function buildChronologicalVoucherMap<T extends { id: string; dateKey: string }>(
   records: T[],
-  prefix: "SV" | "PV",
+  prefix: "SV" | "PV" | "PRV",
 ): Map<string, string> {
   const ordered = [...records].sort((a, b) => {
     const dCmp = String(a.dateKey ?? "").localeCompare(String(b.dateKey ?? ""));
@@ -128,6 +147,23 @@ function normalizePartyKey(name: string) {
 
 function stripSupplierPrefix(ledgerName: string) {
   return ledgerName.replace(/^supplier\s*[-:]\s*/i, "").trim();
+}
+
+function isProvisionTransferredToBill(prov: Record<string, unknown>): boolean {
+  const status = String(prov.status ?? "").trim().toLowerCase();
+  if (status && status !== "open" && status !== "pending" && status !== "provision") {
+    return true;
+  }
+  const transferredMarkers = [
+    prov.salesBillId,
+    prov.saleId,
+    prov.issuedBillId,
+    prov.convertedBillId,
+    prov.consolidatedBillId,
+    prov.billedAt,
+    prov.issuedAt,
+  ];
+  return transferredMarkers.some((val) => Boolean(val));
 }
 
 function matchesCustomerAssetLedger(ledgerName: string, targetKey: string) {
@@ -178,7 +214,7 @@ function parseBsDateString(isoOrBs: string): { year: number; month: number; day:
     }
   }
 
-  return { year: 2083, month: 8, day: 21 };
+  return { year: 2083, month: 8, day: 25 };
 }
 
 function approximateBsToAdIso(bsYear: number, bsMonth: number, bsDay: number): string {
@@ -243,7 +279,10 @@ function BsDateInput({
       dayNum >= 1 &&
       dayNum <= 32
     ) {
-      onChangeIso(approximateBsToAdIso(yearNum, nextMonth, dayNum));
+      const nextIso = approximateBsToAdIso(yearNum, nextMonth, dayNum);
+      if (nextIso !== valueIso) {
+        onChangeIso(nextIso);
+      }
     }
   }
 
@@ -301,8 +340,11 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const utils = trpc.useUtils();
   const { user } = useAuth();
   const meQuery = trpc.auth.me.useQuery(undefined, { staleTime: 5 * 60_000 });
-  const activeRole = (user ?? meQuery.data)?.role;
+  const activeRole: string | undefined = (user ?? meQuery.data)?.role;
+  const isStaffUser = activeRole === "staff";
   const canManageItems = activeRole === "owner" || activeRole === "admin";
+  const canDeleteSalesBill =
+    activeRole === "owner" || activeRole === "admin" || activeRole === "accountant";
 
   const settingsQuery = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
   const currency = settingsQuery.data?.currency || "NPR";
@@ -317,6 +359,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const itemsQuery = trpc.salesPurchase.listItems.useQuery(undefined, LIVE_QUERY_OPTIONS);
   const purchasesQuery = trpc.salesPurchase.listPurchases.useQuery(undefined, LIVE_QUERY_OPTIONS);
   const salesQuery = trpc.salesPurchase.listSales.useQuery(undefined, LIVE_QUERY_OPTIONS);
+  const provisionsQuery = trpc.salesPurchase.listProvisions.useQuery(undefined, LIVE_QUERY_OPTIONS);
   const ledgersQuery = trpc.accounting.ledgers.useQuery(undefined, LIVE_QUERY_OPTIONS);
 
   const [notice, setNotice] = useState<BannerNotice>(null);
@@ -325,6 +368,23 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const [stockFilter, setStockFilter] = useState<StockFilter>("all");
   const [isBackfillingCustomers, setIsBackfillingCustomers] = useState(false);
   const [isBackfillingSuppliers, setIsBackfillingSuppliers] = useState(false);
+  const [issuingProvisionId, setIssuingProvisionId] = useState<string | null>(null);
+  const [deletingSalesId, setDeletingSalesId] = useState<string | null>(null);
+
+  // ── Consolidate Provision Bills state ─────────────────────────────────────
+  const [selectedProvisionIds, setSelectedProvisionIds] = useState<string[]>([]);
+  const [provisionPatientFilter, setProvisionPatientFilter] = useState<string>("all");
+  const [consolidateModalOpen, setConsolidateModalOpen] = useState(false);
+  const [consolidateDate, setConsolidateDate] = useState<string>(() => todayISO());
+  const [consolidateMethod, setConsolidateMethod] = useState<"cash" | "bank" | "credit">("cash");
+  const [consolidateDiscount, setConsolidateDiscount] = useState("0");
+  const [consolidatePaidInput, setConsolidatePaidInput] = useState("");
+  const [consolidateNotes, setConsolidateNotes] = useState("");
+  const [consolidateFormError, setConsolidateFormError] = useState<string | null>(null);
+  const [isConsolidatingBill, setIsConsolidatingBill] = useState(false);
+
+  const customerBlurTimeoutRef = useRef<number | null>(null);
+  const supplierBlurTimeoutRef = useRef<number | null>(null);
 
   // ── Create Supplier modal state ──────────────────────────────────────────
   const [supplierModalOpen, setSupplierModalOpen] = useState(false);
@@ -333,6 +393,31 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const [supplierFormError, setSupplierFormError] = useState<string | null>(null);
   const [isCreatingSupplier, setIsCreatingSupplier] = useState(false);
   const [createdSupplierNames, setCreatedSupplierNames] = useState<string[]>([]);
+
+  const closeOverlays = useCallback(() => {
+    setSupplierModalOpen(false);
+    setConsolidateModalOpen(false);
+    setConsolidateFormError(null);
+    setActiveInvoice(null);
+  }, []);
+
+  useEffect(() => {
+    if (!supplierModalOpen && !consolidateModalOpen && !activeInvoice) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        closeOverlays();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [supplierModalOpen, consolidateModalOpen, activeInvoice, closeOverlays]);
+
+  useEffect(() => {
+    return () => {
+      if (customerBlurTimeoutRef.current) window.clearTimeout(customerBlurTimeoutRef.current);
+      if (supplierBlurTimeoutRef.current) window.clearTimeout(supplierBlurTimeoutRef.current);
+    };
+  }, []);
 
   const patients = patientsQuery.data ?? [];
   const patientById = useMemo(() => new Map(patients.map((p) => [p.id, p])), [patients]);
@@ -350,7 +435,14 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     [allLedgers],
   );
 
-  // ── Per-voucher-type sequence maps (SV-0001.. and PV-0001..) ────────────
+  // ── Role-aware provision bills (hide transferred/issued bills for staff) ──
+  const roleVisibleProvisions = useMemo(() => {
+    const rawList = provisionsQuery.data ?? [];
+    if (!isStaffUser) return rawList;
+    return rawList.filter((p) => !isProvisionTransferredToBill(p as Record<string, unknown>));
+  }, [provisionsQuery.data, isStaffUser]);
+
+  // ── Per-voucher-type sequence maps ───────────────────────────────────────
   const salesVoucherNoById = useMemo(() => {
     const rows = (salesQuery.data ?? []).map((s) => ({
       id: s.id,
@@ -367,13 +459,20 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     return buildChronologicalVoucherMap(rows, "PV");
   }, [purchasesQuery.data]);
 
-  // ── Sale bill state (always uses today's date) ───────────────────────────
-  const defaultDateISO = todayISO();
+  const provisionVoucherNoById = useMemo(() => {
+    const rows = (provisionsQuery.data ?? []).map((p) => ({
+      id: p.id,
+      dateKey: String(p.provisionedAt ?? ""),
+    }));
+    return buildChronologicalVoucherMap(rows, "PRV");
+  }, [provisionsQuery.data]);
+
+  // ── Sale / Provision bill state (always uses today's date) ───────────────
   const [selectedPatientId, setSelectedPatientId] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
   const [customerDropdownOpen, setCustomerDropdownOpen] = useState(false);
-  const [soldAt, setSoldAt] = useState<string>(defaultDateISO);
+  const [soldAt, setSoldAt] = useState<string>(() => todayISO());
   const [salePaymentMethod, setSalePaymentMethod] = useState<"cash" | "bank" | "credit">("cash");
   const [saleDiscount, setSaleDiscount] = useState("0");
   const [salePaidInput, setSalePaidInput] = useState<string>("");
@@ -381,6 +480,11 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const [saleLines, setSaleLines] = useState<DraftLine[]>([
     { itemId: "", quantity: 1, unitPrice: "" },
   ]);
+
+  useEffect(() => {
+    const current = todayISO();
+    setSoldAt((prev) => (prev !== current ? current : prev));
+  }, [currentPath]);
 
   const matchedCustomerAssetLedger = useMemo(() => {
     const target = normalizePartyKey(customerName);
@@ -411,7 +515,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const [supplierName, setSupplierName] = useState("");
   const [supplierDropdownOpen, setSupplierDropdownOpen] = useState(false);
   const [supplierInvoiceNo, setSupplierInvoiceNo] = useState("");
-  const [purchasedAt, setPurchasedAt] = useState(defaultDateISO);
+  const [purchasedAt, setPurchasedAt] = useState<string>(() => todayISO());
   const [purchaseMethod, setPurchaseMethod] = useState<"cash" | "bank" | "credit">("cash");
   const [liabilityLedgerId, setLiabilityLedgerId] = useState("");
   const [purchaseDiscount, setPurchaseDiscount] = useState("0");
@@ -496,7 +600,6 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const payableSummary = useMemo(() => {
     const rows = (purchasesQuery.data ?? []) as Record<string, unknown>[];
     let creditPurchaseDue = 0;
-    let creditPartyCount = 0;
     const creditParties = new Set<string>();
 
     for (const row of rows) {
@@ -537,11 +640,10 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
 
     const totalPayable = Math.max(creditPurchaseDue, ledgerPayableTotal);
     const unionParties = new Set([...creditParties, ...ledgerParties]);
-    creditPartyCount = unionParties.size;
 
     return {
       totalPayable,
-      partyCount: creditPartyCount,
+      partyCount: unionParties.size,
     };
   }, [purchasesQuery.data, liabilityLedgers]);
 
@@ -564,7 +666,16 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
 
     const clinicDue = (billsQuery.data ?? [])
       .filter((b) => b.patientId === selectedPatientId)
-      .reduce((sum, b) => sum + Math.max(0, Number(b.balanceDue ?? 0)), 0);
+      .reduce((sum, b) => {
+        const row = b as Record<string, unknown>;
+        const dueVal =
+          row.balanceDue !== undefined && row.balanceDue !== null
+            ? Number(row.balanceDue)
+            : row.due !== undefined && row.due !== null
+              ? Number(row.due)
+              : Math.max(0, Number(row.total ?? 0) - Number(row.paid ?? 0));
+        return sum + Math.max(0, Number.isFinite(dueVal) ? dueVal : 0);
+      }, 0);
 
     const normalizedName = patient.fullName.trim().toLowerCase();
     const salesDue = (salesQuery.data ?? [])
@@ -595,7 +706,8 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       utils.salesPurchase.listItems.invalidate(),
       utils.salesPurchase.listPurchases.invalidate(),
       utils.salesPurchase.listSales.invalidate(),
-      utils.salesPurchase.overview.invalidate(),
+      utils.salesPurchase.listProvisions.invalidate(),
+      utils.dashboard.clinic.invalidate(),
       utils.bills.list.invalidate(),
       utils.accounting.overview.invalidate(),
       utils.accounting.balances.invalidate(),
@@ -605,6 +717,207 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       utils.accounting.journal.invalidate(),
     ]);
   };
+
+  // ── Provision Bills Grouping & Bill Consolidation Helpers ──────────────
+  const openProvisionBills = useMemo(
+    () =>
+      roleVisibleProvisions.filter(
+        (p) => !isProvisionTransferredToBill(p as Record<string, unknown>),
+      ),
+    [roleVisibleProvisions],
+  );
+
+  const openProvisionParties = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; count: number; total: number }>();
+    for (const prov of openProvisionBills) {
+      const key =
+        (prov as { patientId?: string | null }).patientId ||
+        normalizePartyKey(prov.customerName || "unknown");
+      const label = `${prov.customerCode ? `${prov.customerCode} · ` : ""}${prov.customerName}`;
+      const prev = map.get(key);
+      if (prev) {
+        prev.count += 1;
+        prev.total += Number(prov.total || 0);
+      } else {
+        map.set(key, {
+          key,
+          label,
+          count: 1,
+          total: Number(prov.total || 0),
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [openProvisionBills]);
+
+  const visibleProvisionBills = useMemo(() => {
+    const list = roleVisibleProvisions;
+    if (provisionPatientFilter === "all") return list;
+    return list.filter((prov) => {
+      const key =
+        (prov as { patientId?: string | null }).patientId ||
+        normalizePartyKey(prov.customerName || "unknown");
+      return key === provisionPatientFilter;
+    });
+  }, [roleVisibleProvisions, provisionPatientFilter]);
+
+  useEffect(() => {
+    const openIds = new Set(openProvisionBills.map((p) => p.id));
+    setSelectedProvisionIds((prev) => prev.filter((id) => openIds.has(id)));
+  }, [openProvisionBills]);
+
+  useEffect(() => {
+    if (provisionPatientFilter === "all") return;
+    const stillExists = openProvisionParties.some((pt) => pt.key === provisionPatientFilter);
+    if (!stillExists) {
+      setProvisionPatientFilter("all");
+    }
+  }, [openProvisionParties, provisionPatientFilter]);
+
+  const selectedProvisionsForConsolidate = useMemo(() => {
+    const idSet = new Set(selectedProvisionIds);
+    return openProvisionBills.filter((p) => idSet.has(p.id));
+  }, [openProvisionBills, selectedProvisionIds]);
+
+  const consolidatePreview = useMemo(() => {
+    const mergedLines: {
+      name: string;
+      unit: string;
+      quantity: number;
+      unitPrice: number;
+      amount: number;
+      sourceLabel: string;
+    }[] = [];
+
+    let grossSubtotal = 0;
+
+    for (const prov of selectedProvisionsForConsolidate) {
+      const prvNo =
+        provisionVoucherNoById.get(prov.id) ?? formatTypedVoucherNo(prov.provisionNo, "PRV");
+      const dateLabel = formatNepaliDate(prov.provisionedAt, { withBsSuffix: false });
+      const rawLines = Array.isArray(prov.items) ? prov.items : [];
+
+      for (const row of rawLines as Record<string, unknown>[]) {
+        const id = String(row.itemId ?? row.id ?? "");
+        const catalog = id ? itemById.get(id) : undefined;
+        const quantity = Math.max(0, Number(row.quantity ?? 0) || 0);
+        const unitPrice = Math.max(0, Number(row.unitPrice ?? row.rate ?? 0) || 0);
+        const amount =
+          Number(row.lineTotal ?? row.amount ?? row.total ?? quantity * unitPrice) ||
+          quantity * unitPrice;
+
+        mergedLines.push({
+          name: String(row.itemName ?? row.name ?? catalog?.name ?? "Item"),
+          unit: String(row.unit ?? catalog?.unit ?? "pcs"),
+          quantity,
+          unitPrice,
+          amount,
+          sourceLabel: `${prvNo} (${dateLabel})`,
+        });
+      }
+
+      const provTotal =
+        Number(prov.total) ||
+        rawLines.reduce((acc, r) => {
+          const rec = r as Record<string, unknown>;
+          const q = Number(rec.quantity ?? 0) || 0;
+          const u = Number(rec.unitPrice ?? rec.rate ?? 0) || 0;
+          return acc + (Number(rec.lineTotal ?? rec.amount ?? rec.total ?? q * u) || q * u);
+        }, 0);
+      grossSubtotal += Math.max(0, provTotal);
+    }
+
+    const discount = Math.max(0, Number(consolidateDiscount) || 0);
+    const netTotal = Math.max(0, grossSubtotal - discount);
+    const paidAmount =
+      consolidatePaidInput.trim() !== ""
+        ? Math.min(netTotal, Math.max(0, Number(consolidatePaidInput) || 0))
+        : consolidateMethod === "credit"
+          ? 0
+          : netTotal;
+    const dueAmount = Math.max(0, netTotal - paidAmount);
+
+    const uniqueParties = Array.from(
+      new Set(
+        selectedProvisionsForConsolidate.map((p) =>
+          normalizePartyKey(p.customerName || ""),
+        ),
+      ),
+    ).filter(Boolean);
+
+    const firstProv = selectedProvisionsForConsolidate[0];
+
+    return {
+      mergedLines,
+      grossSubtotal,
+      discount,
+      netTotal,
+      paidAmount,
+      dueAmount,
+      hasMixedParties: uniqueParties.length > 1,
+      partyName: firstProv?.customerName ?? "",
+      partyPhone: firstProv?.customerPhone ?? null,
+      partyCode: firstProv?.customerCode ?? null,
+    };
+  }, [
+    selectedProvisionsForConsolidate,
+    provisionVoucherNoById,
+    itemById,
+    consolidateDiscount,
+    consolidatePaidInput,
+    consolidateMethod,
+  ]);
+
+  function toggleProvisionSelection(provisionId: string) {
+    setSelectedProvisionIds((prev) =>
+      prev.includes(provisionId) ? prev.filter((id) => id !== provisionId) : [...prev, provisionId],
+    );
+  }
+
+  function handleSelectAllOpenForFilter() {
+    const matchingOpenIds = visibleProvisionBills
+      .filter((p) => !isProvisionTransferredToBill(p as Record<string, unknown>))
+      .map((p) => p.id);
+    const allAlreadySelected =
+      matchingOpenIds.length > 0 &&
+      matchingOpenIds.every((id) => selectedProvisionIds.includes(id));
+
+    if (allAlreadySelected) {
+      setSelectedProvisionIds((prev) => prev.filter((id) => !matchingOpenIds.includes(id)));
+    } else {
+      setSelectedProvisionIds((prev) => Array.from(new Set([...prev, ...matchingOpenIds])));
+    }
+  }
+
+  function openConsolidateModal() {
+    setConsolidateFormError(null);
+    let targetIds = selectedProvisionIds;
+    if (targetIds.length === 0 && provisionPatientFilter !== "all") {
+      targetIds = visibleProvisionBills
+        .filter((p) => !isProvisionTransferredToBill(p as Record<string, unknown>))
+        .map((p) => p.id);
+      setSelectedProvisionIds(targetIds);
+    }
+
+    if (targetIds.length === 0) {
+      setNotice({
+        type: "error",
+        message: "Select at least one Open provision bill before consolidating into a final bill.",
+      });
+      return;
+    }
+
+    const chosen = openProvisionBills.filter((p) => targetIds.includes(p.id));
+    const defaultMethod = chosen[0]?.paymentMethod;
+    setConsolidateDate(todayISO());
+    setConsolidateMethod(
+      defaultMethod === "bank" || defaultMethod === "credit" ? defaultMethod : "cash",
+    );
+    setConsolidateDiscount("0");
+    setConsolidatePaidInput("");
+    setConsolidateNotes("");
+    setConsolidateModalOpen(true);
+  }
 
   // ── Comprehensive Stock Report Computation ────────────────────────────────
   const stockReportRows = useMemo(() => {
@@ -711,13 +1024,12 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     };
   }, [stockReportRows]);
 
-  function buildSaleInvoice(
-    bill: NonNullable<(typeof salesQuery.data)>[number],
-  ): PrintableInvoice {
+  function buildSaleInvoice(bill: SaleBillLike): PrintableInvoice {
     const rawLines = Array.isArray(bill.items) ? bill.items : [];
-    const lines = rawLines.map((row: Record<string, unknown>) => {
+    const lines = rawLines.map((entry) => {
+      const row = entry as Record<string, unknown>;
       const id = String(row.itemId ?? row.id ?? "");
-      const catalog = itemById.get(id);
+      const catalog = id ? itemById.get(id) : undefined;
       const quantity = Number(row.quantity ?? 0) || 0;
       const unitPrice = Number(row.unitPrice ?? row.rate ?? 0) || 0;
       const amount = Number(row.amount ?? row.total ?? quantity * unitPrice) || quantity * unitPrice;
@@ -743,7 +1055,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       voucherNo,
       partyLabel: "Customer",
       partyName: bill.customerName,
-      partyPhone: bill.customerPhone,
+      partyPhone: bill.customerPhone ?? null,
       dateISO: bill.soldAt,
       paymentMethod: bill.paymentMethod,
       subtotal,
@@ -751,7 +1063,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       total,
       paidAmount: Number(bill.paidAmount) || 0,
       dueAmount: Number(bill.dueAmount) || 0,
-      notes: bill.notes,
+      notes: bill.notes ?? null,
       lines,
     };
   }
@@ -762,7 +1074,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     const rawLines = Array.isArray(bill.items) ? bill.items : [];
     const lines = rawLines.map((row: Record<string, unknown>) => {
       const id = String(row.itemId ?? row.id ?? "");
-      const catalog = itemById.get(id);
+      const catalog = id ? itemById.get(id) : undefined;
       const quantity = Number(row.quantity ?? 0) || 0;
       const unitPrice = Number(row.unitCost ?? row.unitPrice ?? row.rate ?? 0) || 0;
       const amount = Number(row.amount ?? row.total ?? quantity * unitPrice) || quantity * unitPrice;
@@ -799,6 +1111,51 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     };
   }
 
+  function buildProvisionInvoice(
+    prov: NonNullable<(typeof provisionsQuery.data)>[number],
+  ): PrintableInvoice {
+    const rawLines = Array.isArray(prov.items) ? prov.items : [];
+    const lines = rawLines.map((row: Record<string, unknown>) => {
+      const id = String(row.itemId ?? row.id ?? "");
+      const catalog = id ? itemById.get(id) : undefined;
+      const quantity = Number(row.quantity ?? 0) || 0;
+      const unitPrice = Number(row.unitPrice ?? row.rate ?? 0) || 0;
+      const amount =
+        Number(row.lineTotal ?? row.amount ?? row.total ?? quantity * unitPrice) ||
+        quantity * unitPrice;
+      return {
+        name: String(row.itemName ?? row.name ?? catalog?.name ?? "Item"),
+        unit: String(row.unit ?? catalog?.unit ?? "pcs"),
+        quantity,
+        unitPrice,
+        amount,
+      };
+    });
+
+    const subtotal =
+      Number(prov.subtotal) || lines.reduce((acc, l) => acc + l.amount, 0);
+    const discount = Number(prov.discount) || 0;
+    const total = Number(prov.total) || Math.max(0, subtotal - discount);
+    const voucherNo =
+      provisionVoucherNoById.get(prov.id) ?? formatTypedVoucherNo(prov.provisionNo, "PRV");
+
+    return {
+      kind: "provision",
+      invoiceNo: prov.provisionNo,
+      voucherNo,
+      partyLabel: "Customer / Patient",
+      partyName: prov.customerName,
+      partyPhone: prov.customerPhone,
+      dateISO: prov.provisionedAt,
+      paymentMethod: prov.paymentMethod,
+      subtotal,
+      discount,
+      total,
+      notes: prov.notes,
+      lines,
+    };
+  }
+
   const createItemMutation = trpc.salesPurchase.createItem.useMutation({
     onSuccess: async (created) => {
       setNotice({ type: "success", message: `Added item "${created.name}" (${created.unit}).` });
@@ -815,8 +1172,6 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   async function ensureCustomerAssetLedger(
     rawName: string,
     currentLedgers: NonNullable<(typeof ledgersQuery.data)>,
-    usedCodes: Set<string>,
-    nextSeqRef: { current: number },
   ): Promise<boolean> {
     const trimmed = rawName.trim();
     const targetKey = normalizePartyKey(trimmed);
@@ -827,18 +1182,11 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     );
     if (alreadyExists) return false;
 
-    while (usedCodes.has(`AST-CUS-${nextSeqRef.current}`)) {
-      nextSeqRef.current += 1;
-    }
-    const code = `AST-CUS-${nextSeqRef.current}`;
-    usedCodes.add(code);
-    nextSeqRef.current += 1;
-
     try {
       await createLedgerMutation.mutateAsync({
         name: `Customer - ${trimmed}`,
-        code,
         type: "asset",
+        group: "customer_receivable",
         openingBalance: 0,
       });
       return true;
@@ -850,8 +1198,6 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   async function ensureSupplierLiabilityLedger(
     rawName: string,
     currentLedgers: NonNullable<(typeof ledgersQuery.data)>,
-    usedCodes: Set<string>,
-    nextSeqRef: { current: number },
     preferredLedgerId?: string | null,
     openingBalance = 0,
   ): Promise<string | null> {
@@ -871,18 +1217,11 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     );
     if (existing) return existing.id;
 
-    while (usedCodes.has(`LIA-SUP-${nextSeqRef.current}`)) {
-      nextSeqRef.current += 1;
-    }
-    const code = `LIA-SUP-${nextSeqRef.current}`;
-    usedCodes.add(code);
-    nextSeqRef.current += 1;
-
     try {
       const created = await createLedgerMutation.mutateAsync({
         name: `Supplier - ${trimmed}`,
-        code,
         type: "liability",
+        group: "supplier_payable",
         openingBalance: Math.max(0, Number(openingBalance) || 0),
       });
       return created?.id ?? null;
@@ -891,7 +1230,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     }
   }
 
-  async function handleCreateSupplier(e: React.FormEvent) {
+  async function handleCreateSupplier(e: FormEvent) {
     e.preventDefault();
     setSupplierFormError(null);
     const trimmed = newSupplierName.trim();
@@ -903,16 +1242,10 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     setIsCreatingSupplier(true);
     try {
       const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
-      const usedCodes = new Set(
-        latestLedgers.map((l) => String(l.code ?? "").toUpperCase()),
-      );
-      const nextSeqRef = { current: 101 };
       const openingDue = Math.max(0, Number(newSupplierOpeningDue) || 0);
       const createdId = await ensureSupplierLiabilityLedger(
         trimmed,
         latestLedgers,
-        usedCodes,
-        nextSeqRef,
         null,
         openingDue,
       );
@@ -950,15 +1283,9 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     onSuccess: async (res, vars) => {
       const trimmedSupplier = vars.supplierName.trim();
       const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
-      const usedCodes = new Set(
-        latestLedgers.map((l) => String(l.code ?? "").toUpperCase()),
-      );
-      const nextSeqRef = { current: 101 };
       await ensureSupplierLiabilityLedger(
         trimmedSupplier,
         latestLedgers,
-        usedCodes,
-        nextSeqRef,
         vars.liabilityLedgerId,
       );
 
@@ -974,6 +1301,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       });
       setSupplierName("");
       setSupplierInvoiceNo("");
+      setPurchasedAt(todayISO());
       setPurchaseDiscount("0");
       setPurchaseNotes("");
       setLiabilityLedgerId("");
@@ -990,19 +1318,10 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
 
     try {
       const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
-      const usedCodes = new Set(
-        latestLedgers.map((l) => String(l.code ?? "").toUpperCase()),
-      );
-      const nextSeqRef = { current: 101 };
 
       let syncedCount = 0;
       for (const customer of unsyncedPastCustomers) {
-        const created = await ensureCustomerAssetLedger(
-          customer,
-          latestLedgers,
-          usedCodes,
-          nextSeqRef,
-        );
+        const created = await ensureCustomerAssetLedger(customer, latestLedgers);
         if (created) syncedCount += 1;
       }
 
@@ -1031,19 +1350,10 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
 
     try {
       const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
-      const usedCodes = new Set(
-        latestLedgers.map((l) => String(l.code ?? "").toUpperCase()),
-      );
-      const nextSeqRef = { current: 101 };
 
       let syncedCount = 0;
       for (const supplier of unsyncedPastSuppliers) {
-        const createdId = await ensureSupplierLiabilityLedger(
-          supplier,
-          latestLedgers,
-          usedCodes,
-          nextSeqRef,
-        );
+        const createdId = await ensureSupplierLiabilityLedger(supplier, latestLedgers);
         if (createdId) syncedCount += 1;
       }
 
@@ -1065,17 +1375,25 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     }
   }
 
+  function resetSaleDraftForm(nextDate: string) {
+    setSelectedPatientId("");
+    setCustomerName("");
+    setCustomerPhone("");
+    setCustomerDropdownOpen(false);
+    setSoldAt(nextDate);
+    setSaleDiscount("0");
+    setSalePaidInput("");
+    setSaleNotes("");
+    setSaleLines([{ itemId: "", quantity: 1, unitPrice: "" }]);
+  }
+
   const createSaleMutation = trpc.salesPurchase.createSale.useMutation({
     onSuccess: async (res, vars) => {
       const currentDate = todayISO();
       const trimmedCustomer = vars.customerName.trim();
 
       const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
-      const usedCodes = new Set(
-        latestLedgers.map((l) => String(l.code ?? "").toUpperCase()),
-      );
-      const nextSeqRef = { current: 101 };
-      await ensureCustomerAssetLedger(trimmedCustomer, latestLedgers, usedCodes, nextSeqRef);
+      await ensureCustomerAssetLedger(trimmedCustomer, latestLedgers);
 
       const nextSvNo = formatTypedVoucherNo(
         res.salesNo,
@@ -1087,22 +1405,203 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         type: "success",
         message: `Sales bill ${res.salesNo} (${nextSvNo}) issued (${fmtMoney(res.total, currency)}) & synced "${trimmedCustomer}" to Assets ledger.`,
       });
-      setSelectedPatientId("");
-      setCustomerName("");
-      setCustomerPhone("");
-      setCustomerDropdownOpen(false);
-      setSoldAt(currentDate);
-      setSaleDiscount("0");
-      setSalePaidInput("");
-      setSaleNotes("");
-      setSaleLines([{ itemId: "", quantity: 1, unitPrice: "" }]);
+      resetSaleDraftForm(currentDate);
       await invalidateAll();
       if (res && typeof res === "object" && "salesNo" in res) {
-        setActiveInvoice(buildSaleInvoice(res as NonNullable<(typeof salesQuery.data)>[number]));
+        setActiveInvoice(buildSaleInvoice(res as SaleBillLike));
       }
     },
     onError: (e) => setNotice({ type: "error", message: e.message }),
   });
+
+  const deleteSalesBillMutation = trpc.salesPurchase.deleteSalesBill.useMutation({
+    onSuccess: async (deleted) => {
+      setDeletingSalesId(null);
+      if (activeInvoice?.kind === "sale" && activeInvoice.invoiceNo === deleted.salesNo) {
+        setActiveInvoice(null);
+      }
+      setNotice({
+        type: "success",
+        message: `Deleted sales bill ${deleted.salesNo} and reversed its stock/accounting entries.`,
+      });
+      await invalidateAll();
+    },
+    onError: (e) => {
+      setDeletingSalesId(null);
+      setNotice({ type: "error", message: e.message });
+    },
+  });
+
+  function handleDeleteSalesBill(bill: NonNullable<(typeof salesQuery.data)>[number]) {
+    if (deleteSalesBillMutation.isPending) return;
+    const svNo = salesVoucherNoById.get(bill.id) ?? formatTypedVoucherNo(bill.salesNo, "SV");
+    const confirmed = window.confirm(
+      `Delete sales bill ${bill.salesNo} (${svNo}) for "${bill.customerName}" (${fmtMoney(bill.total, currency)})? This will reverse its stock and ledger entries.`,
+    );
+    if (!confirmed) return;
+
+    setNotice(null);
+    setDeletingSalesId(bill.id);
+    deleteSalesBillMutation.mutate({ salesId: bill.id });
+  }
+
+  const createProvisionMutation = trpc.salesPurchase.createProvision.useMutation({
+    onSuccess: async (res) => {
+      const currentDate = todayISO();
+      const prvNo = formatTypedVoucherNo(
+        res.provisionNo,
+        "PRV",
+        (provisionsQuery.data?.length ?? 0) + 1,
+      );
+
+      setNotice({
+        type: "success",
+        message: `Transferred items to Provision Bill ${res.provisionNo} (${prvNo}) for "${res.customerName}" (${fmtMoney(res.total, currency)}). Stock deducted immediately.`,
+      });
+      resetSaleDraftForm(currentDate);
+      await invalidateAll();
+    },
+    onError: (e) => setNotice({ type: "error", message: e.message }),
+  });
+
+  const issueSaleFromProvisionMutation = trpc.salesPurchase.issueSaleFromProvision.useMutation({
+    onSuccess: async (res) => {
+      setIssuingProvisionId(null);
+      const trimmedCustomer = String(res.salesBill?.customerName ?? "").trim();
+      if (trimmedCustomer) {
+        const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
+        await ensureCustomerAssetLedger(trimmedCustomer, latestLedgers);
+      }
+
+      const nextSvNo = formatTypedVoucherNo(
+        res.salesBill.salesNo,
+        "SV",
+        (salesQuery.data?.length ?? 0) + 1,
+      );
+
+      setNotice({
+        type: "success",
+        message: `Issued Sales Bill ${res.salesBill.salesNo} (${nextSvNo}) from Provision ${res.provisionNo}.`,
+      });
+      await invalidateAll();
+      setActiveInvoice(buildSaleInvoice(res.salesBill as SaleBillLike));
+    },
+    onError: (e) => {
+      setIssuingProvisionId(null);
+      setNotice({ type: "error", message: e.message });
+    },
+  });
+
+  const consolidateBillMutation = (
+    trpc.salesPurchase as unknown as {
+      consolidateBill?: {
+        useMutation: (opts?: {
+          onSuccess?: (res: {
+            salesBill: SaleBillLike;
+            provisionIds: string[];
+          }) => Promise<void> | void;
+          onError?: (e: { message: string }) => void;
+        }) => {
+          mutateAsync: (input: {
+            provisionIds: string[];
+            soldAt: string;
+            paymentMethod: "cash" | "bank" | "credit";
+            paidAmount?: number;
+            discount?: number;
+            notes?: string | null;
+          }) => Promise<{
+            salesBill: SaleBillLike;
+            provisionIds: string[];
+          }>;
+        };
+      };
+    }
+  ).consolidateBill?.useMutation({
+    onSuccess: async (res) => {
+      const trimmedCustomer = String(res.salesBill?.customerName ?? "").trim();
+      if (trimmedCustomer) {
+        const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
+        await ensureCustomerAssetLedger(trimmedCustomer, latestLedgers);
+      }
+
+      const nextSvNo = formatTypedVoucherNo(
+        res.salesBill.salesNo,
+        "SV",
+        (salesQuery.data?.length ?? 0) + 1,
+      );
+
+      setSelectedProvisionIds([]);
+      setConsolidateModalOpen(false);
+      setNotice({
+        type: "success",
+        message: `Issued 1 Consolidated Sales Bill ${res.salesBill.salesNo} (${nextSvNo}) from ${res.provisionIds.length} provision bill${res.provisionIds.length === 1 ? "" : "s"} for "${res.salesBill.customerName}".`,
+      });
+      await invalidateAll();
+      setActiveInvoice(buildSaleInvoice(res.salesBill));
+    },
+    onError: (e) => {
+      setConsolidateFormError(e.message);
+    },
+  });
+
+  async function handleConfirmConsolidateBill(e: FormEvent) {
+    e.preventDefault();
+    setConsolidateFormError(null);
+
+    if (selectedProvisionsForConsolidate.length === 0) {
+      setConsolidateFormError("Select at least one open provision bill.");
+      return;
+    }
+    if (consolidatePreview.hasMixedParties) {
+      setConsolidateFormError(
+        "Selected provision bills belong to different customers. Select open bills for one customer at a time.",
+      );
+      return;
+    }
+    if (consolidatePreview.netTotal <= 0) {
+      setConsolidateFormError("Consolidated bill total must be greater than zero.");
+      return;
+    }
+    if (!consolidateBillMutation) {
+      setConsolidateFormError(
+        "Backend procedure `salesPurchase.consolidateBill` is not available on the server.",
+      );
+      return;
+    }
+
+    setIsConsolidatingBill(true);
+    try {
+      const prvSummary = selectedProvisionsForConsolidate
+        .map(
+          (p) =>
+            provisionVoucherNoById.get(p.id) ?? formatTypedVoucherNo(p.provisionNo, "PRV"),
+        )
+        .join(", ");
+      const billBsLabel = formatNepaliDate(consolidateDate, { withBsSuffix: true });
+      const combinedNotes = [
+        consolidateNotes.trim(),
+        `Consolidated bill (${billBsLabel}) from: ${prvSummary}`,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
+      await consolidateBillMutation.mutateAsync({
+        provisionIds: selectedProvisionsForConsolidate.map((p) => p.id),
+        soldAt: consolidateDate || todayISO(),
+        paymentMethod: consolidateMethod,
+        paidAmount:
+          consolidatePaidInput.trim() !== "" ? Number(consolidatePaidInput) : undefined,
+        discount: Math.max(0, Number(consolidateDiscount) || 0),
+        notes: combinedNotes || null,
+      });
+    } catch (err) {
+      setConsolidateFormError(
+        err instanceof Error ? err.message : "Failed to consolidate provision bills.",
+      );
+    } finally {
+      setIsConsolidatingBill(false);
+    }
+  }
 
   const saleSubtotal = useMemo(
     () =>
@@ -1169,50 +1668,166 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   }
 
   function handleSelectSaleItem(idx: number, itemId: string) {
+    const catalogItem = itemId ? itemById.get(itemId) : undefined;
+    const defaultSalePrice =
+      catalogItem &&
+      typeof (catalogItem as { salePrice?: number }).salePrice === "number" &&
+      (catalogItem as { salePrice?: number }).salePrice! > 0
+        ? String((catalogItem as { salePrice?: number }).salePrice)
+        : undefined;
+
     setSaleLines((prev) =>
-      prev.map((row, i) => (i === idx ? { ...row, itemId } : row)),
+      prev.map((row, i) => {
+        if (i !== idx) return row;
+        const nextPrice =
+          row.unitPrice.trim() === "" && defaultSalePrice ? defaultSalePrice : row.unitPrice;
+        return { ...row, itemId, unitPrice: nextPrice };
+      }),
     );
   }
 
   function handleSelectPurchaseItem(idx: number, itemId: string) {
+    const catalogItem = itemId ? itemById.get(itemId) : undefined;
+    const defaultBuyPrice =
+      catalogItem &&
+      typeof (catalogItem as { purchasePrice?: number }).purchasePrice === "number" &&
+      (catalogItem as { purchasePrice?: number }).purchasePrice! > 0
+        ? String((catalogItem as { purchasePrice?: number }).purchasePrice)
+        : undefined;
+
     setPurchaseLines((prev) =>
-      prev.map((row, i) => (i === idx ? { ...row, itemId } : row)),
+      prev.map((row, i) => {
+        if (i !== idx) return row;
+        const nextPrice =
+          row.unitPrice.trim() === "" && defaultBuyPrice ? defaultBuyPrice : row.unitPrice;
+        return { ...row, itemId, unitPrice: nextPrice };
+      }),
     );
   }
 
-  function submitSale(e: React.FormEvent) {
-    e.preventDefault();
+  function validateSaleOrProvisionDraft():
+    | {
+        validLines: { itemId: string; quantity: number; unitPrice: number }[];
+        netTotal: number;
+        todayDate: string;
+      }
+    | null {
     setNotice(null);
+    if (!customerName.trim()) {
+      setNotice({ type: "error", message: "Enter a customer or patient name." });
+      return null;
+    }
     const validLines = saleLines.filter((l) => l.itemId && Number(l.quantity) > 0);
     if (validLines.length === 0) {
-      setNotice({ type: "error", message: "Select at least one item for the sales bill." });
-      return;
+      setNotice({ type: "error", message: "Select at least one item." });
+      return null;
     }
     if (validLines.some((l) => l.unitPrice.trim() === "" || Number(l.unitPrice) < 0)) {
       setNotice({ type: "error", message: "Enter the selling rate for every item." });
-      return;
+      return null;
+    }
+    const overStockLine = validLines.find((l) => {
+      const catalog = itemById.get(l.itemId);
+      return catalog ? Number(l.quantity) > Number(catalog.stockQty || 0) : false;
+    });
+    if (overStockLine) {
+      const catalog = itemById.get(overStockLine.itemId);
+      setNotice({
+        type: "error",
+        message: `Insufficient stock for "${catalog?.name ?? "item"}" (${catalog?.stockQty ?? 0} ${catalog?.unit ?? "pcs"} available).`,
+      });
+      return null;
+    }
+    const lineSum = validLines.reduce(
+      (sum, l) => sum + Number(l.quantity) * Number(l.unitPrice),
+      0,
+    );
+    const netTotal = lineSum - Math.max(0, Number(saleDiscount) || 0);
+    if (netTotal <= 0) {
+      setNotice({
+        type: "error",
+        message: "Cannot create a bill with zero or negative total value.",
+      });
+      return null;
     }
     const todayDate = todayISO();
     setSoldAt(todayDate);
-    createSaleMutation.mutate({
-      customerName: customerName.trim(),
-      customerPhone: customerPhone || null,
-      soldAt: todayDate,
-      paymentMethod: salePaymentMethod,
-      paidAmount: salePaidInput.trim() !== "" ? Number(salePaidInput) : undefined,
-      discount: Number(saleDiscount) || 0,
-      notes: saleNotes || null,
-      items: validLines.map((l) => ({
+    return {
+      validLines: validLines.map((l) => ({
         itemId: l.itemId,
         quantity: Number(l.quantity),
         unitPrice: Number(l.unitPrice),
       })),
+      netTotal,
+      todayDate,
+    };
+  }
+
+  function submitSale(e: FormEvent) {
+    e.preventDefault();
+    const draft = validateSaleOrProvisionDraft();
+    if (!draft) return;
+
+    createSaleMutation.mutate({
+      customerName: customerName.trim(),
+      customerPhone: customerPhone || null,
+      soldAt: draft.todayDate,
+      paymentMethod: salePaymentMethod,
+      paidAmount: salePaidInput.trim() !== "" ? Number(salePaidInput) : undefined,
+      discount: Number(saleDiscount) || 0,
+      notes: saleNotes || null,
+      items: draft.validLines,
     });
   }
 
-  async function submitPurchase(e: React.FormEvent) {
+  function handleTransferToProvision() {
+    const draft = validateSaleOrProvisionDraft();
+    if (!draft) return;
+
+    const selectedPatient = selectedPatientId ? patientById.get(selectedPatientId) : undefined;
+    const admissionId =
+      selectedPatient && "admission" in selectedPatient && selectedPatient.admission
+        ? String((selectedPatient.admission as { id?: unknown }).id ?? "") || null
+        : null;
+
+    createProvisionMutation.mutate({
+      patientId: selectedPatientId || null,
+      admissionId,
+      customerCode: selectedPatient?.code ?? null,
+      customerName: customerName.trim(),
+      customerPhone: customerPhone || null,
+      provisionedAt: draft.todayDate,
+      paymentMethod: salePaymentMethod,
+      paidAmount: salePaidInput.trim() !== "" ? Number(salePaidInput) : undefined,
+      discount: Number(saleDiscount) || 0,
+      notes: saleNotes || null,
+      items: draft.validLines,
+    });
+  }
+
+  function handleIssueSalesBillFromProvision(
+    provisionBillId: string,
+    method?: string | null,
+  ) {
+    setNotice(null);
+    setIssuingProvisionId(provisionBillId);
+    const normalizedMethod: "cash" | "bank" | "credit" =
+      method === "bank" || method === "credit" ? method : "cash";
+
+    issueSaleFromProvisionMutation.mutate({
+      provisionBillId,
+      soldAt: todayISO(),
+      paymentMethod: normalizedMethod,
+    });
+  }
+
+  async function submitPurchase(e: FormEvent) {
     e.preventDefault();
     setNotice(null);
+    if (!supplierName.trim()) {
+      setNotice({ type: "error", message: "Enter a supplier name." });
+      return;
+    }
     const validLines = purchaseLines.filter((l) => l.itemId && Number(l.quantity) > 0);
     if (validLines.length === 0) {
       setNotice({ type: "error", message: "Select at least one item for the purchase bill." });
@@ -1222,18 +1837,24 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       setNotice({ type: "error", message: "Enter the purchase rate for every item." });
       return;
     }
+    const lineSum = validLines.reduce(
+      (sum, l) => sum + Number(l.quantity) * Number(l.unitPrice),
+      0,
+    );
+    const netTotal = lineSum - Math.max(0, Number(purchaseDiscount) || 0);
+    if (netTotal <= 0) {
+      setNotice({
+        type: "error",
+        message: "Cannot issue a purchase bill with zero or negative total value.",
+      });
+      return;
+    }
 
     const trimmedSupplier = supplierName.trim();
     const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
-    const usedCodes = new Set(
-      latestLedgers.map((l) => String(l.code ?? "").toUpperCase()),
-    );
-    const nextSeqRef = { current: 101 };
     const resolvedLiabilityId = await ensureSupplierLiabilityLedger(
       trimmedSupplier,
       latestLedgers,
-      usedCodes,
-      nextSeqRef,
       liabilityLedgerId || null,
     );
 
@@ -1254,7 +1875,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     });
   }
 
-  function submitNewItem(e: React.FormEvent) {
+  function submitNewItem(e: FormEvent) {
     e.preventDefault();
     setNotice(null);
     createItemMutation.mutate({
@@ -1277,10 +1898,15 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const pageSubtitle = isStockMode
     ? "Opening stock, live stock in/out, stock valuation, low/zero stock alerts & stock reports."
     : currentPath === "/sales"
-      ? "Customer sales bills, receivables & ledger sync."
+      ? "Customer sales bills, provision transfers, receivables & ledger sync."
       : currentPath === "/purchase"
         ? "Supplier purchase bills, stock replenishment & payables sync."
         : "Customer sales, supplier purchases & ledger sync.";
+
+  const isSubmittingSaleOrProvision =
+    createSaleMutation.isPending ||
+    createProvisionMutation.isPending ||
+    createLedgerMutation.isPending;
 
   const stockReportCard = (
     <Card>
@@ -1666,9 +2292,16 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                           autoComplete="off"
                           placeholder="Search patient or customer…"
                           value={customerName}
-                          onFocus={() => setCustomerDropdownOpen(true)}
+                          onFocus={() => {
+                            if (customerBlurTimeoutRef.current) {
+                              window.clearTimeout(customerBlurTimeoutRef.current);
+                            }
+                            setCustomerDropdownOpen(true);
+                          }}
                           onBlur={() => {
-                            setTimeout(() => setCustomerDropdownOpen(false), 150);
+                            customerBlurTimeoutRef.current = window.setTimeout(() => {
+                              setCustomerDropdownOpen(false);
+                            }, 150);
                           }}
                           onChange={(e) => {
                             setSelectedPatientId("");
@@ -1920,15 +2553,30 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                         <strong>{fmtMoney(effectiveSaleDue, currency)}</strong>
                       </span>
                     </div>
-                    <Button
-                      type="submit"
-                      size="sm"
-                      className="h-7 px-2.5 text-xs"
-                      disabled={createSaleMutation.isPending || createLedgerMutation.isPending}
-                    >
-                      <FilePlus2 className="mr-1 size-3.5" />
-                      {createSaleMutation.isPending ? "Saving…" : "Issue Sales Bill"}
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2.5 text-xs"
+                        disabled={isSubmittingSaleOrProvision}
+                        onClick={handleTransferToProvision}
+                      >
+                        <ClipboardList className="mr-1 size-3.5" />
+                        {createProvisionMutation.isPending
+                          ? "Transferring…"
+                          : "Transfer to Provision Bill"}
+                      </Button>
+                      <Button
+                        type="submit"
+                        size="sm"
+                        className="h-7 px-2.5 text-xs"
+                        disabled={isSubmittingSaleOrProvision}
+                      >
+                        <FilePlus2 className="mr-1 size-3.5" />
+                        {createSaleMutation.isPending ? "Saving…" : "Issue Sales Bill"}
+                      </Button>
+                    </div>
                   </div>
                 </form>
               </CardContent>
@@ -1979,9 +2627,16 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                         autoComplete="off"
                         placeholder="MedSupply Nepal"
                         value={supplierName}
-                        onFocus={() => setSupplierDropdownOpen(true)}
+                        onFocus={() => {
+                          if (supplierBlurTimeoutRef.current) {
+                            window.clearTimeout(supplierBlurTimeoutRef.current);
+                          }
+                          setSupplierDropdownOpen(true);
+                        }}
                         onBlur={() => {
-                          setTimeout(() => setSupplierDropdownOpen(false), 150);
+                          supplierBlurTimeoutRef.current = window.setTimeout(() => {
+                            setSupplierDropdownOpen(false);
+                          }, 150);
                         }}
                         onChange={(e) => {
                           setLiabilityLedgerId("");
@@ -2255,6 +2910,209 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         </div>
       )}
 
+      {/* ── Provision Bills Section (Sales view) ────────────────────────── */}
+      {showSalesSection && (
+        <Card className="no-print">
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+            <CardTitle className="flex items-center gap-1.5 text-xs font-semibold">
+              <ClipboardList className="size-3.5 text-primary" />
+              Provision Bills ({openProvisionBills.length} Open
+              {!isStaffUser ? ` · ${roleVisibleProvisions.length} Total` : ""})
+            </CardTitle>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <select
+                aria-label="Filter provision bills by customer or patient"
+                value={provisionPatientFilter}
+                onChange={(e) => {
+                  const nextKey = e.target.value;
+                  setProvisionPatientFilter(nextKey);
+                  if (nextKey !== "all") {
+                    const partyOpenIds = openProvisionBills
+                      .filter((p) => {
+                        const key =
+                          (p as { patientId?: string | null }).patientId ||
+                          normalizePartyKey(p.customerName || "unknown");
+                        return key === nextKey;
+                      })
+                      .map((p) => p.id);
+                    setSelectedProvisionIds(partyOpenIds);
+                  } else {
+                    setSelectedProvisionIds([]);
+                  }
+                }}
+                className="h-6 rounded-md border border-input bg-background px-2 text-[11px]"
+              >
+                <option value="all">All Customers ({openProvisionBills.length} Open)</option>
+                {openProvisionParties.map((pt) => (
+                  <option key={pt.key} value={pt.key}>
+                    {pt.label} ({pt.count} open · {fmtMoney(pt.total, currency)})
+                  </option>
+                ))}
+              </select>
+
+              {openProvisionBills.length > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-6 px-2 text-[11px]"
+                  onClick={handleSelectAllOpenForFilter}
+                >
+                  <CheckSquare className="mr-1 size-3" />
+                  Select Open
+                </Button>
+              )}
+
+              <Button
+                type="button"
+                size="sm"
+                className="h-6 px-2.5 text-[11px]"
+                disabled={
+                  selectedProvisionIds.length === 0 && provisionPatientFilter === "all"
+                }
+                onClick={openConsolidateModal}
+              >
+                <FilePlus2 className="mr-1 size-3" />
+                Consolidate Bill (
+                {selectedProvisionIds.length > 0
+                  ? `${selectedProvisionIds.length} → 1 Bill`
+                  : "1 Final Bill"}
+                )
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="max-h-56 overflow-y-auto overflow-x-auto px-3.5 pt-0 pb-2.5">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b text-[11px] text-muted-foreground">
+                  <th className="py-1 pr-2 w-7">Sel</th>
+                  <th className="py-1 pr-2">Provision / PRV #</th>
+                  <th className="py-1 pr-2">Customer / Patient</th>
+                  <th className="py-1 pr-2">Items</th>
+                  <th className="py-1 pr-2 text-right">Total</th>
+                  <th className="py-1 pr-2 text-right">Status</th>
+                  <th className="py-1 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleProvisionBills.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-3 text-center text-muted-foreground">
+                      {isStaffUser
+                        ? "No open provision bills pending transfer. Use “Transfer to Provision Bill” above to hold stock."
+                        : 'No provision bills yet. Use "Transfer to Provision Bill" above to hold stock before issuing a final sales bill.'}
+                    </td>
+                  </tr>
+                ) : (
+                  visibleProvisionBills.map((prov) => {
+                    const prvNo =
+                      provisionVoucherNoById.get(prov.id) ??
+                      formatTypedVoucherNo(prov.provisionNo, "PRV");
+                    const isOpen = !isProvisionTransferredToBill(prov as Record<string, unknown>);
+                    const isSelected = selectedProvisionIds.includes(prov.id);
+                    const isIssuingThis =
+                      issuingProvisionId === prov.id && issueSaleFromProvisionMutation.isPending;
+                    const itemSummary = Array.isArray(prov.items)
+                      ? prov.items
+                          .map((it) => {
+                            const rec = it as Record<string, unknown>;
+                            const label = String(rec.itemName ?? rec.name ?? "Item");
+                            const qty = Number(rec.quantity ?? 0) || 0;
+                            return `${label} × ${qty}`;
+                          })
+                          .join(", ")
+                      : "";
+
+                    return (
+                      <tr
+                        key={prov.id}
+                        className={cn(
+                          "border-b border-border/50",
+                          isSelected && "bg-primary/5",
+                        )}
+                      >
+                        <td className="py-1 pr-2">
+                          {isOpen ? (
+                            <input
+                              type="checkbox"
+                              aria-label={`Select provision bill ${prov.provisionNo}`}
+                              checked={isSelected}
+                              onChange={() => toggleProvisionSelection(prov.id)}
+                              className="size-3.5 rounded border-input accent-primary"
+                            />
+                          ) : (
+                            <span className="text-[10px] text-muted-foreground">—</span>
+                          )}
+                        </td>
+                        <td className="py-1 pr-2 font-mono text-[11px]">
+                          <div>{prov.provisionNo}</div>
+                          <div className="text-[10px] text-muted-foreground">{prvNo}</div>
+                        </td>
+                        <td className="py-1 pr-2 font-medium">
+                          <div>
+                            {prov.customerCode ? `${prov.customerCode} · ` : ""}
+                            {prov.customerName}
+                          </div>
+                          <div className="text-[10px] text-muted-foreground">
+                            {formatNepaliDate(prov.provisionedAt, { withBsSuffix: false })}
+                          </div>
+                        </td>
+                        <td className="max-w-xs truncate py-1 pr-2 text-[11px] text-muted-foreground">
+                          {itemSummary || "—"}
+                        </td>
+                        <td className="py-1 pr-2 text-right font-semibold">
+                          {fmtMoney(prov.total, currency)}
+                        </td>
+                        <td className="py-1 pr-2 text-right">
+                          <span
+                            className={cn(
+                              "inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold",
+                              isOpen
+                                ? "bg-amber-500/15 text-amber-800 dark:text-amber-200"
+                                : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+                            )}
+                          >
+                            {isOpen ? "Open" : "Issued"}
+                          </span>
+                        </td>
+                        <td className="py-1 text-right">
+                          <div className="inline-flex items-center gap-1">
+                            {isOpen && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                className="h-6 px-2 text-[11px]"
+                                disabled={isIssuingThis}
+                                onClick={() =>
+                                  handleIssueSalesBillFromProvision(prov.id, prov.paymentMethod)
+                                }
+                              >
+                                <FilePlus2 className="mr-1 size-3" />
+                                {isIssuingThis ? "Issuing…" : "Issue Sales Bill"}
+                              </Button>
+                            )}
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-6 px-1.5 text-[11px]"
+                              onClick={() => setActiveInvoice(buildProvisionInvoice(prov))}
+                            >
+                              <Eye className="mr-1 size-3" /> Bill
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </CardContent>
+        </Card>
+      )}
+
       {/* ── Stock Catalog (Stock mode only) & Recent Bills ─────────────── */}
       <div className="no-print grid gap-3 lg:grid-cols-12">
         {isStockMode && (
@@ -2399,7 +3257,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                       <th className="py-1 pr-2">Customer</th>
                       <th className="py-1 pr-2 text-right">Total</th>
                       <th className="py-1 pr-2 text-right">Due</th>
-                      <th className="py-1 text-right">Print</th>
+                      <th className="py-1 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2413,6 +3271,9 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                       (salesQuery.data ?? []).map((b) => {
                         const svNo =
                           salesVoucherNoById.get(b.id) ?? formatTypedVoucherNo(b.salesNo, "SV");
+                        const isDeletingThis =
+                          deletingSalesId === b.id && deleteSalesBillMutation.isPending;
+
                         return (
                           <tr key={b.id} className="border-b border-border/50">
                             <td className="py-1 pr-2 font-mono text-[11px]">
@@ -2438,15 +3299,33 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                               )}
                             </td>
                             <td className="py-1 text-right">
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                className="h-6 px-1.5 text-[11px]"
-                                onClick={() => setActiveInvoice(buildSaleInvoice(b))}
-                              >
-                                <Eye className="mr-1 size-3" /> Bill
-                              </Button>
+                              <div className="inline-flex items-center gap-1">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-6 px-1.5 text-[11px]"
+                                  onClick={() => setActiveInvoice(buildSaleInvoice(b))}
+                                >
+                                  <Eye className="mr-1 size-3" /> Bill
+                                </Button>
+                                {canDeleteSalesBill && (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon"
+                                    aria-label={`Delete sales bill ${b.salesNo}`}
+                                    title={`Delete ${b.salesNo}`}
+                                    className="h-6 w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                    disabled={isDeletingThis || deleteSalesBillMutation.isPending}
+                                    onClick={() => handleDeleteSalesBill(b)}
+                                  >
+                                    <Trash2
+                                      className={cn("size-3", isDeletingThis && "animate-pulse")}
+                                    />
+                                  </Button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -2523,6 +3402,244 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         </div>
       </div>
 
+      {/* ── Consolidate Provision Bills Modal ───────────────────────────── */}
+      {consolidateModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Consolidate provision bills"
+          onClick={() => setConsolidateModalOpen(false)}
+        >
+          <div
+            className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl border border-border bg-background p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b pb-3">
+              <div>
+                <h2 className="font-display text-base font-bold">
+                  Consolidate Bill — Issue 1 Final Sales Bill
+                </h2>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Consolidates {selectedProvisionsForConsolidate.length} selected provision bill
+                  {selectedProvisionsForConsolidate.length === 1 ? "" : "s"} across dates into one
+                  final sales invoice.
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="Close consolidate bill modal"
+                className="h-7 w-7"
+                onClick={() => setConsolidateModalOpen(false)}
+              >
+                <X className="size-4" />
+              </Button>
+            </div>
+
+            <form onSubmit={handleConfirmConsolidateBill} className="mt-3 space-y-3">
+              <div className="rounded-lg border border-border/70 bg-secondary/20 px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-muted-foreground">Customer / Patient: </span>
+                    <strong className="text-sm">
+                      {consolidatePreview.partyCode
+                        ? `${consolidatePreview.partyCode} · `
+                        : ""}
+                      {consolidatePreview.partyName || "—"}
+                    </strong>
+                    {consolidatePreview.partyPhone && (
+                      <span className="ml-2 text-muted-foreground">
+                        ({consolidatePreview.partyPhone})
+                      </span>
+                    )}
+                  </div>
+                  <span className="rounded bg-primary/10 px-2 py-0.5 text-[11px] font-semibold text-primary">
+                    {selectedProvisionsForConsolidate.length} Provision Bill
+                    {selectedProvisionsForConsolidate.length === 1 ? "" : "s"} → 1 Final Bill
+                  </span>
+                </div>
+
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {selectedProvisionsForConsolidate.map((prov) => {
+                    const prvNo =
+                      provisionVoucherNoById.get(prov.id) ??
+                      formatTypedVoucherNo(prov.provisionNo, "PRV");
+                    return (
+                      <span
+                        key={prov.id}
+                        className="rounded border border-border bg-background px-2 py-0.5 font-mono text-[11px]"
+                      >
+                        {prvNo} · {formatNepaliDate(prov.provisionedAt, { withBsSuffix: false })} ·{" "}
+                        {fmtMoney(prov.total, currency)}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="max-h-40 overflow-y-auto rounded-lg border border-border/70">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b bg-secondary/30 text-[11px] text-muted-foreground">
+                      <th className="py-1.5 px-2.5">Item</th>
+                      <th className="py-1.5 px-2">Source Date / PRV</th>
+                      <th className="py-1.5 px-2 text-right">Qty</th>
+                      <th className="py-1.5 px-2 text-right">Rate</th>
+                      <th className="py-1.5 px-2.5 text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {consolidatePreview.mergedLines.map((line, i) => (
+                      <tr key={i} className="border-b border-border/50">
+                        <td className="py-1.5 px-2.5 font-medium">{line.name}</td>
+                        <td className="py-1.5 px-2 text-[11px] text-muted-foreground">
+                          {line.sourceLabel}
+                        </td>
+                        <td className="py-1.5 px-2 text-right">
+                          {line.quantity} {line.unit}
+                        </td>
+                        <td className="py-1.5 px-2 text-right">
+                          {fmtMoney(line.unitPrice, currency)}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-right font-semibold">
+                          {fmtMoney(line.amount, currency)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label className="text-xs">Consolidated Bill Date (BS)</Label>
+                  <BsDateInput valueIso={consolidateDate} onChangeIso={setConsolidateDate} />
+                  <p className="text-[10px] text-muted-foreground">
+                    Final Bill Date:{" "}
+                    <strong>{formatNepaliDate(consolidateDate, { withBsSuffix: true })}</strong>
+                  </p>
+                </div>
+
+                <div className="space-y-1">
+                  <Label htmlFor="consolidate-method" className="text-xs">
+                    Payment Mode
+                  </Label>
+                  <select
+                    id="consolidate-method"
+                    value={consolidateMethod}
+                    onChange={(e) =>
+                      setConsolidateMethod(e.target.value as "cash" | "bank" | "credit")
+                    }
+                    className="flex h-8 w-full rounded-md border border-input bg-background px-2 py-1 text-xs shadow-xs"
+                  >
+                    <option value="cash">Cash</option>
+                    <option value="bank">Bank / QR</option>
+                    <option value="credit">On Credit (Due)</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <Label htmlFor="consolidate-discount" className="text-xs">
+                    Total Discount ({currency})
+                  </Label>
+                  <Input
+                    id="consolidate-discount"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={consolidateDiscount}
+                    onChange={(e) => setConsolidateDiscount(e.target.value)}
+                    className="h-8 text-xs"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <Label htmlFor="consolidate-paid" className="text-xs">
+                    Paid Amount ({currency})
+                  </Label>
+                  <Input
+                    id="consolidate-paid"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    placeholder={String(
+                      consolidateMethod === "credit" ? 0 : consolidatePreview.netTotal.toFixed(2),
+                    )}
+                    value={consolidatePaidInput}
+                    onChange={(e) => setConsolidatePaidInput(e.target.value)}
+                    className="h-8 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <Label htmlFor="consolidate-notes" className="text-xs">
+                  Billing Remarks
+                </Label>
+                <Input
+                  id="consolidate-notes"
+                  placeholder="Optional billing note…"
+                  value={consolidateNotes}
+                  onChange={(e) => setConsolidateNotes(e.target.value)}
+                  className="h-8 text-xs"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-secondary/30 px-3 py-2 text-xs">
+                <div>
+                  <span className="text-muted-foreground">Gross: </span>
+                  <strong>{fmtMoney(consolidatePreview.grossSubtotal, currency)}</strong>
+                  {consolidatePreview.discount > 0 && (
+                    <span className="ml-2 text-muted-foreground">
+                      Disc: <strong>-{fmtMoney(consolidatePreview.discount, currency)}</strong>
+                    </span>
+                  )}
+                  <span className="ml-2 text-muted-foreground">Net Final Bill: </span>
+                  <strong className="font-display text-sm text-primary">
+                    {fmtMoney(consolidatePreview.netTotal, currency)}
+                  </strong>
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  Paid: <strong>{fmtMoney(consolidatePreview.paidAmount, currency)}</strong> · Due:{" "}
+                  <strong className={consolidatePreview.dueAmount > 0 ? "text-destructive" : ""}>
+                    {fmtMoney(consolidatePreview.dueAmount, currency)}
+                  </strong>
+                </div>
+              </div>
+
+              {consolidateFormError && (
+                <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">
+                  {consolidateFormError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 text-xs"
+                  onClick={() => setConsolidateModalOpen(false)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  size="sm"
+                  className="h-8 text-xs"
+                  disabled={isConsolidatingBill || consolidatePreview.hasMixedParties}
+                >
+                  <FilePlus2 className="mr-1.5 size-3.5" />
+                  {isConsolidatingBill ? "Consolidating Bill…" : "Consolidate Bill"}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* ── Create Supplier Modal ───────────────────────────────────────── */}
       {supplierModalOpen && (
         <div
@@ -2548,6 +3665,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                 type="button"
                 variant="ghost"
                 size="icon"
+                aria-label="Close modal"
                 className="h-7 w-7"
                 onClick={() => setSupplierModalOpen(false)}
               >
@@ -2617,9 +3735,16 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
 
       {/* ── Printable Invoice Preview Modal ─────────────────────────────────── */}
       {activeInvoice && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Printable invoice preview"
+          onClick={() => setActiveInvoice(null)}
+        >
           <div
             id="printable-invoice-sheet"
+            onClick={(e) => e.stopPropagation()}
             className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-border bg-background p-6 shadow-xl"
           >
             <div className="no-print mb-4 flex items-center justify-between border-b pb-3">
@@ -2634,6 +3759,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                   type="button"
                   variant="ghost"
                   size="icon"
+                  aria-label="Close invoice preview"
                   className="h-8 w-8"
                   onClick={() => setActiveInvoice(null)}
                 >
@@ -2648,7 +3774,9 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                 <p className="text-xs uppercase tracking-wider text-muted-foreground">
                   {activeInvoice.kind === "sale"
                     ? "Customer Sales Invoice"
-                    : "Supplier Purchase Bill"}
+                    : activeInvoice.kind === "provision"
+                      ? "Provision Bill (Stock Held)"
+                      : "Supplier Purchase Bill"}
                 </p>
               </div>
               <div className="text-right text-xs">

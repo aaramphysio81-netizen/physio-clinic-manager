@@ -471,6 +471,20 @@ export default function Settings() {
   const [editSvcErr, setEditSvcErr] = useState<string | null>(null);
   const [confirmDeleteServiceId, setConfirmDeleteServiceId] = useState<string | null>(null);
 
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key !== "Escape") return;
+      if (editingUser) setEditingUser(null);
+      else if (addUserOpen) setAddUserOpen(false);
+      else if (editingPackage) setEditingPackage(null);
+      else if (addPkgOpen) setAddPkgOpen(false);
+      else if (editingService) setEditingService(null);
+      else if (addSvcOpen) setAddSvcOpen(false);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [editingUser, addUserOpen, editingPackage, addPkgOpen, editingService, addSvcOpen]);
+
   async function handleFiscalYearChanged() {
     await Promise.all([
       utils.settings.get.invalidate(),
@@ -594,8 +608,9 @@ export default function Settings() {
 
   const createUser = trpc.auth.createUser.useMutation({
     onSuccess: async (created) => {
+      const createdUsername = (created as { username?: string | null }).username;
       setCreateUserErr(null);
-      setCreateUserMsg(`Created ${created.username ?? created.email ?? "user"} (${created.role}).`);
+      setCreateUserMsg(`Created ${createdUsername ?? created.email ?? "user"} (${created.role}).`);
       setNewName("");
       setNewUsername("");
       setNewEmail("");
@@ -612,9 +627,10 @@ export default function Settings() {
 
   const updateUserRole = trpc.auth.updateRole.useMutation({
     onSuccess: async (updated) => {
+      const updatedUsername = (updated as { username?: string | null }).username;
       setCreateUserErr(null);
       setCreateUserMsg(
-        `Updated role for ${updated.name || updated.username || updated.email || "user"} to ${ROLE_LABELS[updated.role as UserRole] ?? updated.role}.`,
+        `Updated role for ${updated.name || updatedUsername || updated.email || "user"} to ${ROLE_LABELS[updated.role as UserRole] ?? updated.role}.`,
       );
       await utils.auth.listUsers.invalidate();
     },
@@ -626,10 +642,11 @@ export default function Settings() {
 
   const updateUser = trpc.auth.updateUser.useMutation({
     onSuccess: async (updated) => {
+      const updatedUsername = (updated as { username?: string | null }).username;
       setEditUserErr(null);
       setCreateUserErr(null);
       setCreateUserMsg(
-        `Saved changes for ${updated.name || updated.username || updated.email || "user"}.`,
+        `Saved changes for ${updated.name || updatedUsername || updated.email || "user"}.`,
       );
       setEditingUser(null);
       setEditPassword("");
@@ -776,7 +793,7 @@ export default function Settings() {
     e.preventDefault();
     setPwErr(null);
     setPwMsg(null);
-    if (newPw.length < 8) return setPwErr("Use at least 8 characters for the new password.");
+    if (newPw.length < 6) return setPwErr("Use at least 6 characters for the new password.");
     if (newPw !== confirmPw) return setPwErr("The two new passwords do not match.");
     changePassword.mutate({ currentPassword: curPw, newPassword: newPw });
   }
@@ -931,7 +948,10 @@ export default function Settings() {
               <Input
                 id="s-name"
                 value={clinicName}
-                onChange={(e) => setClinicName(e.target.value)}
+                onChange={(e) => {
+                  setSaved(false);
+                  setClinicName(e.target.value);
+                }}
                 placeholder="e.g. Aaram Physiotherapy"
                 disabled={!canEditSettings}
                 required
@@ -941,7 +961,10 @@ export default function Settings() {
               <Select
                 id="s-currency"
                 value={currency}
-                onChange={(e) => setCurrency(e.target.value)}
+                onChange={(e) => {
+                  setSaved(false);
+                  setCurrency(e.target.value);
+                }}
                 disabled={!canEditSettings}
               >
                 {CURRENCIES.map((c) => (
@@ -1559,7 +1582,7 @@ export default function Settings() {
               />
             </Field>
             <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="New password" htmlFor="pw-new" hint="At least 8 characters">
+              <Field label="New password" htmlFor="pw-new" hint="At least 6 characters">
                 <Input
                   id="pw-new"
                   type="password"

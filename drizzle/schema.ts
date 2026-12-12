@@ -1,3 +1,4 @@
+// File: drizzle/schema.ts
 import {
   pgTable,
   uuid,
@@ -223,7 +224,7 @@ export const opdPatientItems = pgTable(
   ],
 );
 
-// Bills — issued on discharge (or for an OPD-only patient).
+// Bills — issued on clinic discharge (or for an OPD-only patient).
 export const bills = pgTable(
   "bills",
   {
@@ -387,6 +388,7 @@ export const salesBills = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     salesNo: text("sales_no").notNull(), // e.g. SAL-0001
+    provisionBillId: uuid("provision_bill_id"),
     customerName: text("customer_name").notNull(),
     customerPhone: text("customer_phone"),
     soldAt: date("sold_at", { mode: "string" }).notNull(),
@@ -401,6 +403,7 @@ export const salesBills = pgTable(
   (t) => [
     index("sales_bills_owner_idx").on(t.ownerId),
     index("sales_bills_date_idx").on(t.ownerId, t.soldAt),
+    index("sales_bills_provision_idx").on(t.provisionBillId),
   ],
 );
 
@@ -424,6 +427,66 @@ export const salesItems = pgTable(
   (t) => [
     index("sales_items_owner_idx").on(t.ownerId),
     index("sales_items_sales_idx").on(t.salesId),
+  ],
+);
+
+// Provision bills — holds IPD/patient item usage with stock deducted immediately until consolidated into a sales bill.
+export const provisionBills = pgTable(
+  "provision_bills",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerId: uuid("owner_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    patientId: uuid("patient_id").references(() => patients.id, { onDelete: "set null" }),
+    admissionId: uuid("admission_id").references(() => admissions.id, { onDelete: "set null" }),
+    provisionNo: text("provision_no").notNull(), // e.g. PRV-0001
+    customerCode: text("customer_code"), // e.g. PT-0001 or customer ID
+    customerName: text("customer_name").notNull(),
+    customerPhone: text("customer_phone"),
+    provisionedAt: date("provisioned_at", { mode: "string" }).notNull(),
+    paymentMethod: text("payment_method").notNull().default("cash"), // cash | bank | credit
+    paidAmount: numeric("paid_amount", { precision: 12, scale: 2 }).notNull().default("0"),
+    subtotal: numeric("subtotal", { precision: 12, scale: 2 }).notNull().default("0"),
+    discount: numeric("discount", { precision: 12, scale: 2 }).notNull().default("0"),
+    total: numeric("total", { precision: 12, scale: 2 }).notNull().default("0"),
+    notes: text("notes"),
+    status: text("status").notNull().default("open"), // 'open' | 'issued'
+    issuedSalesBillId: uuid("issued_sales_bill_id").references(() => salesBills.id, {
+      onDelete: "set null",
+    }),
+    issuedAt: timestamp("issued_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("provision_bills_owner_idx").on(t.ownerId),
+    index("provision_bills_owner_status_idx").on(t.ownerId, t.status),
+    index("provision_bills_owner_date_idx").on(t.ownerId, t.provisionedAt),
+    index("provision_bills_patient_idx").on(t.patientId),
+  ],
+);
+
+export const provisionBillItems = pgTable(
+  "provision_bill_items",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerId: uuid("owner_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    provisionBillId: uuid("provision_bill_id")
+      .notNull()
+      .references(() => provisionBills.id, { onDelete: "cascade" }),
+    itemId: uuid("item_id").references(() => tradeItems.id, { onDelete: "set null" }),
+    itemName: text("item_name").notNull(),
+    unit: text("unit").notNull().default("pcs"),
+    quantity: integer("quantity").notNull().default(1),
+    unitPrice: numeric("unit_price", { precision: 12, scale: 2 }).notNull().default("0"),
+    lineTotal: numeric("line_total", { precision: 12, scale: 2 }).notNull().default("0"),
+  },
+  (t) => [
+    index("provision_bill_items_owner_idx").on(t.ownerId),
+    index("provision_bill_items_provision_idx").on(t.provisionBillId),
   ],
 );
 

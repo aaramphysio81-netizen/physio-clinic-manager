@@ -1,7 +1,15 @@
 import { useState, type FormEvent } from "react";
-import { trpc } from "@/lib/trpc";
+import { trpc } from "@/_core/trpc";
 
 type UserRole = "staff" | "owner";
+
+type ManagedUserRow = {
+  id: string | number;
+  name?: string | null;
+  username?: string | null;
+  email?: string | null;
+  role?: string | null;
+};
 
 export function UserManagementSection() {
   const utils = trpc.useUtils();
@@ -9,13 +17,41 @@ export function UserManagementSection() {
 
   const isOwner = me?.role === "owner";
 
-  const {
-    data: usersList,
-    isLoading,
-    error: listError,
-  } = trpc.auth.listUsers.useQuery(undefined, {
-    enabled: isOwner,
-  });
+  const authRouter = trpc.auth as unknown as {
+    listUsers?: {
+      useQuery: (
+        input: undefined,
+        opts?: { enabled?: boolean },
+      ) => {
+        data?: ManagedUserRow[];
+        isLoading: boolean;
+        error: { message: string } | null;
+      };
+    };
+    createUser?: {
+      useMutation: (opts?: {
+        onSuccess?: () => Promise<void> | void;
+        onError?: (err: { message: string }) => void;
+      }) => {
+        mutate: (input: {
+          name: string | null;
+          username?: string;
+          email: string | null;
+          password: string;
+          role: UserRole;
+        }) => void;
+        isPending: boolean;
+      };
+    };
+  };
+
+  const usersQuery = authRouter.listUsers
+    ? authRouter.listUsers.useQuery(undefined, { enabled: isOwner })
+    : { data: [] as ManagedUserRow[], isLoading: false, error: null };
+
+  const usersList = usersQuery.data;
+  const isLoading = usersQuery.isLoading;
+  const listError = usersQuery.error;
 
   const [isOpen, setIsOpen] = useState(false);
   const [name, setName] = useState("");
@@ -25,21 +61,37 @@ export function UserManagementSection() {
   const [role, setRole] = useState<UserRole>("staff");
   const [formError, setFormError] = useState<string | null>(null);
 
-  const createUser = trpc.auth.createUser.useMutation({
-    onSuccess: async () => {
-      setName("");
-      setUsername("");
-      setEmail("");
-      setPassword("");
-      setRole("staff");
-      setFormError(null);
-      setIsOpen(false);
-      await utils.auth.listUsers.invalidate();
-    },
-    onError: (err) => {
-      setFormError(err.message);
-    },
-  });
+  const createUser = authRouter.createUser
+    ? authRouter.createUser.useMutation({
+        onSuccess: async () => {
+          setName("");
+          setUsername("");
+          setEmail("");
+          setPassword("");
+          setRole("staff");
+          setFormError(null);
+          setIsOpen(false);
+          const authUtils = utils.auth as unknown as {
+            listUsers?: { invalidate: () => Promise<void> | void };
+          };
+          await authUtils.listUsers?.invalidate();
+        },
+        onError: (err) => {
+          setFormError(err.message);
+        },
+      })
+    : {
+        mutate: (_input: {
+          name: string | null;
+          username?: string;
+          email: string | null;
+          password: string;
+          role: UserRole;
+        }) => {
+          setFormError("User creation endpoint is not available on the server.");
+        },
+        isPending: false,
+      };
 
   if (!isOwner) {
     return null;

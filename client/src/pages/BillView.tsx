@@ -33,6 +33,72 @@ type ParsedServiceDetail = {
   amountLabel?: string;
 };
 
+type BillDetails = {
+  id: string;
+  billNo: string;
+  billType?: string | null;
+  issuedAt: string | Date;
+  days: number;
+  ratePerDay: number;
+  roomTotal: number;
+  foodRatePerDay: number;
+  foodTotal: number;
+  opdFee: number;
+  otherCharges: number;
+  discount: number;
+  total: number;
+  notes?: string | null;
+  opdItems?: BillOpdItem[];
+  items?: BillOpdItem[];
+};
+
+type PatientDetails = {
+  fullName?: string | null;
+  code?: string | null;
+  age?: number | null;
+  sex?: string | null;
+  phone?: string | null;
+  address?: string | null;
+};
+
+type ReceiptRow = {
+  id: string;
+  amount: number;
+  method: string;
+  receivedAt: string | Date;
+  notes?: string | null;
+  reference?: string | null;
+};
+
+type ClinicSettingsDetails = {
+  currency?: string | null;
+  clinicName?: string | null;
+};
+
+type ValidBillPayload = {
+  bill: BillDetails;
+  patient?: PatientDetails | null;
+  receipts: ReceiptRow[];
+  paid: number;
+  due: number;
+  settings?: ClinicSettingsDetails | null;
+  opdVisits?: Array<{ treatmentNotes?: string | null; notes?: string | null }>;
+};
+
+function toNumber(value: unknown, fallback = 0): number {
+  if (typeof value === "number") return Number.isFinite(value) ? value : fallback;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  return fallback;
+}
+
+function toDateValue(value: unknown): string | Date {
+  if (value instanceof Date || typeof value === "string") return value;
+  return new Date().toISOString();
+}
+
 function parseServicesFromText(rawText?: string | null): ParsedServiceDetail[] {
   if (!rawText) return [];
   const match = rawText.match(/Services:\s*([^\n·]+(?:\s*·\s*[^·\n]+)*)/i);
@@ -58,11 +124,12 @@ function parseServicesFromText(rawText?: string | null): ParsedServiceDetail[] {
 function mergeDuplicateItems(items: BillOpdItem[]): BillOpdItem[] {
   const merged = new Map<string, BillOpdItem>();
   for (const item of items) {
-    const cleanName = item.itemName.trim() || "Service";
-    const key = `${item.itemType}::${cleanName.toLowerCase()}`;
-    const qty = Math.max(1, Number(item.quantity) || 1);
-    const lineTotal = round2(Number(item.lineTotal) || 0);
-    const unitPrice = Number(item.unitPrice) || 0;
+    const cleanName = String(item.itemName ?? "").trim() || "Service";
+    const itemType = String(item.itemType ?? "service");
+    const key = `${itemType}::${cleanName.toLowerCase()}`;
+    const qty = Math.max(1, toNumber(item.quantity, 1));
+    const lineTotal = round2(toNumber(item.lineTotal, 0));
+    const unitPrice = toNumber(item.unitPrice, 0);
 
     const existing = merged.get(key);
     if (existing) {
@@ -70,6 +137,7 @@ function mergeDuplicateItems(items: BillOpdItem[]): BillOpdItem[] {
       const nextTotal = round2(existing.lineTotal + lineTotal);
       merged.set(key, {
         ...existing,
+        itemType,
         itemName: cleanName,
         quantity: nextQty,
         lineTotal: nextTotal,
@@ -78,6 +146,7 @@ function mergeDuplicateItems(items: BillOpdItem[]): BillOpdItem[] {
     } else {
       merged.set(key, {
         ...item,
+        itemType,
         itemName: cleanName,
         quantity: qty,
         unitPrice,
@@ -88,10 +157,24 @@ function mergeDuplicateItems(items: BillOpdItem[]): BillOpdItem[] {
   return [...merged.values()];
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object");
+}
+
+function isValidBillPayload(
+  data: unknown,
+): data is Record<string, unknown> & { bill: Record<string, unknown> } {
+  if (!isRecord(data) || !("bill" in data)) return false;
+  const candidateBill = data.bill;
+  if (!isRecord(candidateBill)) return false;
+  return typeof candidateBill.id === "string" && typeof candidateBill.billNo === "string";
+}
+
 type ReceiptDialogProps = {
   open: boolean;
   onClose: () => void;
   billId: string;
+  patientId?: string;
   billNo: string;
   due: number;
   currency: string;
@@ -102,20 +185,22 @@ export function ReceiptDialog({
   open,
   onClose,
   billId,
+  patientId,
   billNo,
   due,
   currency,
   onDone,
 }: ReceiptDialogProps) {
   const utils = trpc.useUtils();
-  const [amount, setAmount] = useState(String(Math.max(0, due)));
+  const safeDue = round2(Math.max(0, due));
+  const [amount, setAmount] = useState(String(safeDue));
   const [method, setMethod] = useState<PaymentMethod>("cash");
   const [reference, setReference] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
-      setAmount(String(Math.max(0, due)));
+      setAmount(String(round2(Math.max(0, due))));
       setMethod("cash");
       setReference("");
       setErrorMsg(null);
@@ -124,13 +209,20 @@ export function ReceiptDialog({
 
   const addReceipt = trpc.bills.addReceipt.useMutation({
     onSuccess: async () => {
-      await Promise.all([
+      const invalidations: Array<Promise<unknown>> = [
         utils.bills.get.invalidate({ id: billId }),
         utils.bills.list.invalidate(),
         utils.patients.list.invalidate(),
         utils.dashboard.clinic.invalidate(),
         utils.expenses.summary.invalidate(),
-      ]);
+        utils.accounting.overview.invalidate(),
+        utils.accounting.journal.invalidate(),
+        utils.accounting.trial.invalidate(),
+      ];
+      if (patientId) {
+        invalidations.push(utils.patients.get.invalidate({ id: patientId }));
+      }
+      await Promise.all(invalidations);
       onDone?.();
       onClose();
     },
@@ -152,9 +244,9 @@ export function ReceiptDialog({
 
     addReceipt.mutate({
       billId,
-      amount: parsedAmount,
+      amount: round2(parsedAmount),
       method,
-      reference: reference.trim() || undefined,
+      notes: reference.trim() || undefined,
     });
   }
 
@@ -219,7 +311,13 @@ export function ReceiptDialog({
           {errorMsg && <p className="text-xs font-medium text-rose-600">{errorMsg}</p>}
 
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" size="sm" onClick={onClose}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onClose}
+              disabled={addReceipt.isPending}
+            >
               Cancel
             </Button>
             <Button type="submit" size="sm" disabled={addReceipt.isPending}>
@@ -234,35 +332,113 @@ export function ReceiptDialog({
 }
 
 export default function BillView() {
-  const params = useParams<{ id: string; billId: string }>();
+  const params = useParams<{ id?: string; billId?: string }>();
+  const patientId = params?.id ?? "";
+  const billId = params?.billId ?? "";
+
   const utils = trpc.useUtils();
-  const bill = trpc.bills.get.useQuery({ id: params.billId });
+  const bill = trpc.bills.get.useQuery({ id: billId }, { enabled: Boolean(billId) });
   const [receiptOpen, setReceiptOpen] = useState(false);
+  const [deletingReceiptId, setDeletingReceiptId] = useState<string | null>(null);
 
   const removeReceipt = trpc.bills.removeReceipt.useMutation({
+    onMutate: (vars) => {
+      setDeletingReceiptId(vars.id);
+    },
     onSuccess: async () => {
-      await Promise.all([
-        utils.bills.get.invalidate({ id: params.billId }),
-        utils.patients.get.invalidate({ id: params.id }),
+      const invalidations: Array<Promise<unknown>> = [
+        utils.bills.get.invalidate({ id: billId }),
         utils.patients.list.invalidate(),
         utils.bills.list.invalidate(),
         utils.dashboard.clinic.invalidate(),
         utils.expenses.summary.invalidate(),
-      ]);
+        utils.accounting.overview.invalidate(),
+        utils.accounting.journal.invalidate(),
+        utils.accounting.trial.invalidate(),
+      ];
+      if (patientId) {
+        invalidations.push(utils.patients.get.invalidate({ id: patientId }));
+      }
+      await Promise.all(invalidations);
+    },
+    onSettled: () => {
+      setDeletingReceiptId(null);
     },
   });
 
+  const billPayload = useMemo<ValidBillPayload | null>(() => {
+    if (!isValidBillPayload(bill.data)) return null;
+    const raw = bill.data as Record<string, unknown>;
+    const rawBill = raw.bill as Record<string, unknown>;
+
+    const normalizedBill: BillDetails = {
+      id: typeof rawBill.id === "string" ? rawBill.id : billId,
+      billNo: typeof rawBill.billNo === "string" ? rawBill.billNo : "",
+      billType: typeof rawBill.billType === "string" ? rawBill.billType : "opd",
+      issuedAt: toDateValue(rawBill.issuedAt),
+      days: toNumber(rawBill.days, 0),
+      ratePerDay: toNumber(rawBill.ratePerDay, 0),
+      roomTotal: toNumber(rawBill.roomTotal, 0),
+      foodRatePerDay: toNumber(rawBill.foodRatePerDay, 0),
+      foodTotal: toNumber(rawBill.foodTotal, 0),
+      opdFee: toNumber(rawBill.opdFee, 0),
+      otherCharges: toNumber(rawBill.otherCharges, 0),
+      discount: toNumber(rawBill.discount, 0),
+      total: toNumber(rawBill.total, 0),
+      notes: typeof rawBill.notes === "string" ? rawBill.notes : null,
+      opdItems: Array.isArray(rawBill.opdItems) ? (rawBill.opdItems as BillOpdItem[]) : undefined,
+      items: Array.isArray(rawBill.items) ? (rawBill.items as BillOpdItem[]) : undefined,
+    };
+
+    const rawReceipts = Array.isArray(raw.receipts) ? raw.receipts : [];
+    const normalizedReceipts: ReceiptRow[] = rawReceipts.filter(isRecord).map((r, index) => ({
+      id: typeof r.id === "string" ? r.id : `receipt-${index}`,
+      amount: toNumber(r.amount, 0),
+      method: typeof r.method === "string" ? r.method : "cash",
+      receivedAt: toDateValue(r.receivedAt),
+      notes: typeof r.notes === "string" ? r.notes : null,
+      reference: typeof r.reference === "string" ? r.reference : null,
+    }));
+
+    const rawVisits = Array.isArray(raw.opdVisits) ? raw.opdVisits : [];
+    const normalizedVisits = rawVisits.filter(isRecord).map((v) => ({
+      treatmentNotes: typeof v.treatmentNotes === "string" ? v.treatmentNotes : null,
+      notes: typeof v.notes === "string" ? v.notes : null,
+    }));
+
+    return {
+      bill: normalizedBill,
+      patient: isRecord(raw.patient) ? (raw.patient as PatientDetails) : null,
+      receipts: normalizedReceipts,
+      paid: toNumber(raw.paid, 0),
+      due: toNumber(raw.due, 0),
+      settings: isRecord(raw.settings) ? (raw.settings as ClinicSettingsDetails) : null,
+      opdVisits: normalizedVisits,
+    };
+  }, [bill.data, billId]);
+
   const parsedFallbackServices = useMemo(() => {
-    if (!bill.data) return [];
-    const dataAny = bill.data as Record<string, any>;
-    const b = dataAny.bill ?? {};
-    const visits = Array.isArray(dataAny.opdVisits) ? dataAny.opdVisits : [];
-    const visitNotes = visits
-      .map((v: Record<string, any>) => String(v?.treatmentNotes ?? v?.notes ?? ""))
+    if (!billPayload) return [];
+    const { bill: b, opdVisits } = billPayload;
+    const visitNotes = (opdVisits ?? [])
+      .map((v) => String(v.treatmentNotes ?? v.notes ?? ""))
       .join("\n");
-    const combinedText = [b?.notes, visitNotes].filter(Boolean).join("\n");
+    const combinedText = [b.notes ?? "", visitNotes].filter(Boolean).join("\n");
     return parseServicesFromText(combinedText);
-  }, [bill.data]);
+  }, [billPayload]);
+
+  if (!billId) {
+    return (
+      <div className="mx-auto max-w-2xl space-y-4">
+        <ErrorState message="Missing bill identifier." />
+        <Button asChild variant="outline" className="rounded-xl">
+          <Link to="/billing">
+            <ArrowLeft className="size-4" /> All bills
+          </Link>
+        </Button>
+      </div>
+    );
+  }
 
   if (bill.isLoading) {
     return (
@@ -271,7 +447,8 @@ export default function BillView() {
       </div>
     );
   }
-  if (bill.isError || !bill.data) {
+
+  if (bill.isError || !billPayload) {
     return (
       <div className="mx-auto max-w-2xl space-y-4">
         <ErrorState
@@ -287,42 +464,45 @@ export default function BillView() {
     );
   }
 
-  const { bill: b, patient, receipts, paid, due, settings } = bill.data;
+  const { bill: b, patient, receipts, paid, due, settings } = billPayload;
   const currency = settings?.currency ?? "NPR";
   const clinicName = settings?.clinicName ?? "Physio Clinic";
-  const status = billStatus(b.total, paid);
+
+  const roomTotal = toNumber(b.roomTotal, 0);
+  const foodTotal = toNumber(b.foodTotal, 0);
+  const opdFee = toNumber(b.opdFee, 0);
+  const otherCharges = toNumber(b.otherCharges, 0);
+  const foodRatePerDay = toNumber(b.foodRatePerDay, 0);
+  const ratePerDay = toNumber(b.ratePerDay, 0);
+  const discount = toNumber(b.discount, 0);
+  const total = toNumber(b.total, 0);
+  const days = toNumber(b.days, 0);
+  const notesText = typeof b.notes === "string" ? b.notes : "";
+
+  const status = billStatus(total, paid);
   const sm = BILL_STATUS_META[status];
-  const subtotal = b.roomTotal + b.foodTotal + b.opdFee + b.otherCharges;
+  const subtotal = round2(roomTotal + foodTotal + opdFee + otherCharges);
 
-  const hasVisitorFood = b.foodTotal > 0 && Boolean(b.notes?.includes(VISITOR_FOOD_TAG));
-  const perPersonFoodRate = hasVisitorFood ? round2(b.foodRatePerDay / 2) : b.foodRatePerDay;
-  const patientFoodTotal = hasVisitorFood ? round2(b.foodTotal / 2) : b.foodTotal;
-  const visitorFoodTotal = hasVisitorFood ? round2(b.foodTotal - patientFoodTotal) : 0;
-  const cleanBillNotes = b.notes ? b.notes.replace(VISITOR_FOOD_TAG, "").trim() : "";
+  const hasVisitorFood = foodTotal > 0 && notesText.includes(VISITOR_FOOD_TAG);
+  const perPersonFoodRate = hasVisitorFood ? round2(foodRatePerDay / 2) : foodRatePerDay;
+  const patientFoodTotal = hasVisitorFood ? round2(foodTotal / 2) : foodTotal;
+  const visitorFoodTotal = hasVisitorFood ? round2(foodTotal - patientFoodTotal) : 0;
+  const cleanBillNotes = notesText ? notesText.replace(VISITOR_FOOD_TAG, "").trim() : "";
 
-  const billAny = b as typeof b & {
-    opdItems?: BillOpdItem[];
-    items?: BillOpdItem[];
-  };
-  const opdItems = Array.isArray(billAny.opdItems)
-    ? billAny.opdItems
-    : Array.isArray(billAny.items)
-      ? billAny.items
+  const rawItems = Array.isArray(b.opdItems)
+    ? b.opdItems
+    : Array.isArray(b.items)
+      ? b.items
       : [];
+  const opdItems = rawItems.filter((i): i is BillOpdItem => isRecord(i));
   const packageItems = mergeDuplicateItems(opdItems.filter((i) => i.itemType === "package"));
   const serviceItems = mergeDuplicateItems(opdItems.filter((i) => i.itemType !== "package"));
-  const accountedOpdItemsTotal = opdItems.reduce((sum, i) => sum + (Number(i.lineTotal) || 0), 0);
-  const remainingOpdFee = Math.max(0, (Number(b.opdFee) || 0) - accountedOpdItemsTotal);
+  const accountedOpdItemsTotal = opdItems.reduce((sum, i) => sum + toNumber(i.lineTotal, 0), 0);
+  const remainingOpdFee = Math.max(0, round2(opdFee - accountedOpdItemsTotal));
 
   return (
     <div className="mx-auto max-w-2xl space-y-4">
-      {/* Toolbar — hidden when printing */}
-      <div className="no-print flex flex-wrap items-center justify-between gap-2">
-        <Button asChild variant="ghost" size="sm" className="rounded-lg text-xs">
-          <Link to={`/patients/${params.id}`}>
-            <ArrowLeft className="size-3.5" /> Back to patient
-          </Link>
-        </Button>
+      <div className="no-print flex flex-wrap items-center justify-end gap-2">
         <div className="flex gap-1.5">
           {due > 0 && (
             <Button size="sm" className="rounded-lg text-xs" onClick={() => setReceiptOpen(true)}>
@@ -340,7 +520,6 @@ export default function BillView() {
         </div>
       </div>
 
-      {/* ── The bill sheet ───────────────────────────────────────────── */}
       <article className="print-sheet card-soft overflow-hidden">
         <header className="border-b border-border/70 bg-primary/5 px-5 py-5 sm:px-7">
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -382,17 +561,17 @@ export default function BillView() {
           </div>
           <div className="sm:text-right">
             <p className="text-caption mb-1">Stay / Bill details</p>
-            {b.days > 0 ? (
+            {days > 0 ? (
               <>
                 <p className="text-sm font-semibold">
-                  {b.days} day{b.days === 1 ? "" : "s"} admitted
+                  {days} day{days === 1 ? "" : "s"} admitted
                 </p>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  {money(b.ratePerDay, currency)}/day room
-                  {b.foodTotal > 0 &&
+                  {money(ratePerDay, currency)}/day room
+                  {foodTotal > 0 &&
                     (hasVisitorFood
                       ? ` · ${money(perPersonFoodRate, currency)}/day food × 2 (patient & visitor)`
-                      : ` · ${money(b.foodRatePerDay, currency)}/day food`)}
+                      : ` · ${money(foodRatePerDay, currency)}/day food`)}
                 </p>
               </>
             ) : (
@@ -409,7 +588,6 @@ export default function BillView() {
           </div>
         </div>
 
-        {/* Line items */}
         <div className="px-5 py-4 sm:px-7">
           <table className="w-full text-sm">
             <thead>
@@ -421,24 +599,24 @@ export default function BillView() {
               </tr>
             </thead>
             <tbody className="divide-y divide-border/50">
-              {b.days > 0 && (
+              {days > 0 && (
                 <tr>
                   <td className="py-2.5">Room / bed charges</td>
-                  <td className="py-2.5 text-right tabular-nums">{b.days}</td>
+                  <td className="py-2.5 text-right tabular-nums">{days}</td>
                   <td className="py-2.5 text-right tabular-nums">
-                    {money(b.ratePerDay, currency)}
+                    {money(ratePerDay, currency)}
                   </td>
                   <td className="py-2.5 text-right font-semibold tabular-nums">
-                    {money(b.roomTotal, currency)}
+                    {money(roomTotal, currency)}
                   </td>
                 </tr>
               )}
-              {b.foodTotal > 0 && (
+              {foodTotal > 0 && (
                 <tr>
                   <td className="py-2.5">
                     {hasVisitorFood ? "Food facility (patient)" : "Food facility"}
                   </td>
-                  <td className="py-2.5 text-right tabular-nums">{b.days}</td>
+                  <td className="py-2.5 text-right tabular-nums">{days}</td>
                   <td className="py-2.5 text-right tabular-nums">
                     {money(perPersonFoodRate, currency)}
                   </td>
@@ -450,7 +628,7 @@ export default function BillView() {
               {hasVisitorFood && visitorFoodTotal > 0 && (
                 <tr>
                   <td className="py-2.5">Food for visitor</td>
-                  <td className="py-2.5 text-right tabular-nums">{b.days}</td>
+                  <td className="py-2.5 text-right tabular-nums">{days}</td>
                   <td className="py-2.5 text-right tabular-nums">
                     {money(perPersonFoodRate, currency)}
                   </td>
@@ -507,43 +685,42 @@ export default function BillView() {
                   </td>
                 </tr>
               )}
-              {b.otherCharges > 0 && (
+              {otherCharges > 0 && (
                 <tr>
                   <td className="py-2.5">Other charges</td>
                   <td className="py-2.5 text-right tabular-nums">1</td>
                   <td className="py-2.5 text-right tabular-nums">
-                    {money(b.otherCharges, currency)}
+                    {money(otherCharges, currency)}
                   </td>
                   <td className="py-2.5 text-right font-semibold tabular-nums">
-                    {money(b.otherCharges, currency)}
+                    {money(otherCharges, currency)}
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
 
-          {/* Full bill summary breakdown */}
           <div className="mt-4 ml-auto max-w-xs space-y-1.5 text-sm">
             <div className="flex justify-between text-muted-foreground">
               <span>Subtotal</span>
               <span className="tabular-nums">{money(subtotal, currency)}</span>
             </div>
-            {b.opdFee > 0 && (
+            {opdFee > 0 && (
               <div className="flex justify-between text-xs text-muted-foreground">
                 <span>OPD charges total</span>
-                <span className="tabular-nums">{money(b.opdFee, currency)}</span>
+                <span className="tabular-nums">{money(opdFee, currency)}</span>
               </div>
             )}
-            {b.discount > 0 && (
+            {discount > 0 && (
               <div className="flex justify-between text-emerald-700">
                 <span>Discount</span>
-                <span className="tabular-nums">−{money(b.discount, currency)}</span>
+                <span className="tabular-nums">−{money(discount, currency)}</span>
               </div>
             )}
             <div className="flex items-baseline justify-between border-t border-border pt-2">
               <span className="font-display font-bold">Total bill</span>
               <span className="font-display text-lg font-bold tabular-nums">
-                {money(b.total, currency)}
+                {money(total, currency)}
               </span>
             </div>
             <div className="flex justify-between text-emerald-700">
@@ -575,7 +752,6 @@ export default function BillView() {
         </footer>
       </article>
 
-      {/* ── Receipts ─────────────────────────────────────────────────── */}
       <section className="no-print card-soft overflow-hidden">
         <header className="flex items-center justify-between gap-2 border-b border-border/70 px-4 py-3 sm:px-5">
           <div>
@@ -600,35 +776,42 @@ export default function BillView() {
             </p>
           ) : (
             <ul className="divide-y divide-border/60">
-              {receipts.map((r) => (
-                <li key={r.id} className="flex items-center gap-3 py-2.5 first:pt-0 last:pb-0">
-                  <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-emerald-100 text-emerald-700">
-                    <CheckCircle2 className="size-4" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-semibold tabular-nums">
-                      {money(r.amount, currency)}
-                    </p>
-                    <p className="text-[0.68rem] text-muted-foreground">
-                      {PAYMENT_LABEL[r.method as PaymentMethod] ?? r.method}
-                      {r.reference && ` · ${r.reference}`} · {formatDateTime(r.receivedAt)}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => removeReceipt.mutate({ id: r.id })}
-                    disabled={removeReceipt.isPending}
-                    aria-label="Delete receipt"
-                    className="grid size-8 place-items-center rounded-lg text-muted-foreground transition hover:bg-destructive/10 hover:text-destructive"
-                  >
-                    {removeReceipt.isPending ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      <Trash2 className="size-3.5" />
-                    )}
-                  </button>
-                </li>
-              ))}
+              {receipts.map((r) => {
+                const isDeleting = deletingReceiptId === r.id;
+                const receiptNote = r.notes ?? r.reference;
+                const methodLabel = Object.prototype.hasOwnProperty.call(PAYMENT_LABEL, r.method)
+                  ? PAYMENT_LABEL[r.method as PaymentMethod]
+                  : r.method;
+                return (
+                  <li key={r.id} className="flex items-center gap-3 py-2.5 first:pt-0 last:pb-0">
+                    <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-emerald-100 text-emerald-700">
+                      <CheckCircle2 className="size-4" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold tabular-nums">
+                        {money(r.amount, currency)}
+                      </p>
+                      <p className="text-[0.68rem] text-muted-foreground">
+                        {methodLabel}
+                        {receiptNote && ` · ${receiptNote}`} · {formatDateTime(r.receivedAt)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removeReceipt.mutate({ id: r.id })}
+                      disabled={isDeleting}
+                      aria-label="Delete receipt"
+                      className="grid size-8 place-items-center rounded-lg text-muted-foreground transition hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
+                    >
+                      {isDeleting ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="size-3.5" />
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>
@@ -639,12 +822,14 @@ export default function BillView() {
           open
           onClose={() => setReceiptOpen(false)}
           billId={b.id}
+          patientId={patientId || undefined}
           billNo={b.billNo}
           due={due}
           currency={currency}
           onDone={() => {
-            utils.bills.get.invalidate({ id: params.billId });
-            utils.patients.get.invalidate({ id: params.id });
+            if (patientId) {
+              utils.patients.get.invalidate({ id: patientId });
+            }
           }}
         />
       )}

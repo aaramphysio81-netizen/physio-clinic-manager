@@ -1,11 +1,84 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useLocation } from "wouter";
-import { ArrowLeft, Loader2, UserPlus } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowUpRight,
+  Loader2,
+  Search,
+  UserCheck,
+  UserPlus,
+  X,
+} from "lucide-react";
 import { trpc } from "@/_core/trpc";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Field, Panel } from "@/components/clinic/ui";
 import { Select, Textarea } from "@/components/clinic/form";
+
+type ExistingPatientCandidate = {
+  id: string;
+  code?: string | null;
+  fullName?: string | null;
+  name?: string | null;
+  age?: number | null;
+  sex?: string | null;
+  phone?: string | null;
+  address?: string | null;
+  stage?: string | null;
+};
+
+type ParsedSubmitError = {
+  message: string;
+  isActiveOpdPackage: boolean;
+  code?: string;
+};
+
+function parseSubmitError(
+  err: unknown,
+  fallback = "Could not complete the request.",
+): ParsedSubmitError {
+  if (!err || typeof err !== "object") {
+    return { message: fallback, isActiveOpdPackage: false };
+  }
+
+  const e = err as {
+    message?: unknown;
+    data?: {
+      code?: unknown;
+      reason?: unknown;
+      appErrorCode?: unknown;
+      cause?: { code?: unknown; reason?: unknown };
+    };
+    cause?: { code?: unknown; reason?: unknown };
+  };
+
+  const message =
+    typeof e.message === "string" && e.message.trim()
+      ? e.message.trim()
+      : fallback;
+
+  const rawCode =
+    e.data?.appErrorCode ??
+    e.data?.cause?.code ??
+    e.data?.cause?.reason ??
+    e.data?.reason ??
+    e.cause?.code ??
+    e.cause?.reason;
+
+  const code = typeof rawCode === "string" && rawCode.trim() ? rawCode.trim() : undefined;
+
+  const isActiveOpdPackage =
+    code === "ACTIVE_OPD_PACKAGE" ||
+    code === "active_opd_package" ||
+    /cannot admit patient to ipd while opd package/i.test(message);
+
+  return {
+    message,
+    isActiveOpdPackage,
+    code,
+  };
+}
 
 export default function NewPatient() {
   const [, navigate] = useLocation();
@@ -17,29 +90,83 @@ export default function NewPatient() {
   const [address, setAddress] = useState("");
   const [complaint, setComplaint] = useState("");
   const [notes, setNotes] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<ParsedSubmitError | null>(null);
+
+  const trimmedName = fullName.trim();
+
+  const patientsQuery = trpc.patients.list.useQuery(undefined, {
+    enabled: trimmedName.length >= 2,
+    staleTime: 30_000,
+  });
+
+  const matchingPatients = useMemo<ExistingPatientCandidate[]>(() => {
+    if (trimmedName.length < 2) return [];
+    const raw = patientsQuery.data as unknown;
+    const list: ExistingPatientCandidate[] = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as { patients?: unknown })?.patients)
+        ? (raw as { patients: ExistingPatientCandidate[] }).patients
+        : Array.isArray((raw as { items?: unknown })?.items)
+          ? (raw as { items: ExistingPatientCandidate[] }).items
+          : [];
+
+    const needle = trimmedName.toLowerCase();
+    return list
+      .filter((p) => {
+        const pName = String(p.fullName ?? p.name ?? "").toLowerCase();
+        const pCode = String(p.code ?? "").toLowerCase();
+        const pPhone = String(p.phone ?? "").toLowerCase();
+        return pName.includes(needle) || pCode.includes(needle) || pPhone.includes(needle);
+      })
+      .slice(0, 6);
+  }, [patientsQuery.data, trimmedName]);
 
   const create = trpc.patients.create.useMutation({
     onSuccess: async (row) => {
+      setErrorState(null);
       await Promise.all([
         utils.patients.list.invalidate(),
         utils.dashboard.clinic.invalidate(),
       ]);
       navigate(`/patients/${row.id}`);
     },
-    onError: (e) => setError(e.message),
+    onError: (e) => {
+      setErrorState(parseSubmitError(e, "Could not register patient."));
+    },
   });
+
+  function openFreshPackagePage(match: ExistingPatientCandidate) {
+    const displayName = String(match.fullName ?? match.name ?? "").trim();
+    const params = new URLSearchParams();
+    if (displayName) params.set("name", displayName);
+    const qs = params.toString();
+    navigate(`/patients/${match.id}/register-package${qs ? `?${qs}` : ""}`);
+  }
 
   function submit(e: React.FormEvent) {
     e.preventDefault();
-    setError(null);
+    setErrorState(null);
+
     if (fullName.trim().length < 2) {
-      setError("Enter the patient's full name.");
+      setErrorState({
+        message: "Enter the patient's full name.",
+        isActiveOpdPackage: false,
+      });
       return;
     }
+
+    const parsedAge = age.trim() ? Number(age) : null;
+    if (parsedAge !== null && (!Number.isFinite(parsedAge) || parsedAge < 0 || parsedAge > 130)) {
+      setErrorState({
+        message: "Enter a valid age between 0 and 130.",
+        isActiveOpdPackage: false,
+      });
+      return;
+    }
+
     create.mutate({
       fullName: fullName.trim(),
-      age: age.trim() ? Number(age) : null,
+      age: parsedAge !== null ? Math.trunc(parsedAge) : null,
       sex: sex || null,
       phone: phone.trim() || null,
       address: address.trim() || null,
@@ -47,6 +174,8 @@ export default function NewPatient() {
       notes: notes.trim() || null,
     });
   }
+
+  const primaryMatchedPatient = matchingPatients[0] ?? null;
 
   return (
     <div className="mx-auto max-w-4xl space-y-2.5 text-xs">
@@ -65,7 +194,7 @@ export default function NewPatient() {
               Register a patient
             </h1>
             <p className="text-[11px] text-muted-foreground">
-              Only Full name is required — fill the rest as you have it, then choose OPD or IPD on the next screen.
+              Only Full name is required — fill the rest as you have it, or select an existing patient to register a new OPD / IPD package.
             </p>
           </div>
         </div>
@@ -83,18 +212,102 @@ export default function NewPatient() {
                 <Field
                   label="Full name *"
                   htmlFor="p-name"
-                  error={!fullName.trim() && error ? "Required" : null}
+                  error={!fullName.trim() && errorState ? "Required" : null}
                 >
-                  <Input
-                    id="p-name"
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    placeholder="e.g. Sita Sharma"
-                    autoComplete="name"
-                    className="h-8 text-xs"
-                    required
-                  />
+                  <div className="relative">
+                    <Input
+                      id="p-name"
+                      value={fullName}
+                      onChange={(e) => {
+                        setErrorState(null);
+                        setFullName(e.target.value);
+                      }}
+                      placeholder="e.g. Sita Sharma"
+                      autoComplete="name"
+                      className="h-8 pr-12 text-xs"
+                      required
+                    />
+                    <div className="absolute top-1/2 right-2 flex -translate-y-1/2 items-center gap-1">
+                      {fullName && (
+                        <button
+                          type="button"
+                          onClick={() => setFullName("")}
+                          aria-label="Clear name"
+                          className="rounded p-0.5 text-muted-foreground hover:bg-secondary hover:text-foreground"
+                        >
+                          <X className="size-3" />
+                        </button>
+                      )}
+                      <Search className="size-3 text-muted-foreground" />
+                    </div>
+                  </div>
                 </Field>
+
+                {trimmedName.length >= 2 && (
+                  <div className="mt-1.5 rounded-lg border border-border bg-secondary/40 p-2">
+                    <div className="mb-1 flex items-center justify-between gap-1.5">
+                      <span className="flex items-center gap-1 text-[10.5px] font-semibold text-foreground">
+                        <UserCheck className="size-3 text-primary" />
+                        Already registered ({matchingPatients.length})
+                      </span>
+                      {patientsQuery.isFetching && (
+                        <Loader2 className="size-3 animate-spin text-muted-foreground" />
+                      )}
+                    </div>
+
+                    {matchingPatients.length === 0 ? (
+                      <p className="py-0.5 text-[10.5px] text-muted-foreground">
+                        No existing patient found for &ldquo;{trimmedName}&rdquo;.
+                      </p>
+                    ) : (
+                      <ul className="max-h-40 space-y-1 overflow-y-auto">
+                        {matchingPatients.map((match) => {
+                          const displayName = String(match.fullName ?? match.name ?? "Unnamed");
+                          const metaParts = [
+                            match.code ? `#${match.code}` : null,
+                            match.age != null ? `${match.age}y` : null,
+                            match.sex || null,
+                            match.phone || null,
+                            match.address || null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ");
+
+                          return (
+                            <li
+                              key={match.id}
+                              onClick={() => openFreshPackagePage(match)}
+                              className="flex cursor-pointer items-center justify-between gap-2 rounded-md border bg-background px-2 py-1.5 transition hover:border-primary/50 hover:bg-secondary/30"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <span className="block truncate text-[11px] font-semibold text-foreground">
+                                  {displayName}
+                                </span>
+                                {metaParts && (
+                                  <p className="truncate text-[10px] text-muted-foreground">
+                                    {metaParts}
+                                  </p>
+                                )}
+                              </div>
+
+                              <Button
+                                type="button"
+                                size="sm"
+                                className="h-6 shrink-0 gap-1 px-2 text-[10.5px]"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openFreshPackagePage(match);
+                                }}
+                              >
+                                New OPD / IPD <ArrowUpRight className="size-3" />
+                              </Button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="sm:col-span-2">
@@ -192,10 +405,28 @@ export default function NewPatient() {
           </div>
         </Panel>
 
-        {error && (
-          <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">
-            {error}
-          </p>
+        {errorState && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+              <span>{errorState.message}</span>
+            </div>
+
+            {errorState.isActiveOpdPackage && primaryMatchedPatient && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 gap-1 border-destructive/40 bg-background px-2 text-[10.5px] text-destructive hover:bg-destructive/10"
+                onClick={() => navigate(`/patients/${primaryMatchedPatient.id}`)}
+              >
+                Open patient record <ArrowUpRight className="size-3" />
+              </Button>
+            )}
+          </div>
         )}
 
         {/* Compact Action Bar */}

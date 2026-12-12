@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useLocation, useParams, useRoute } from "wouter";
 import {
-  ArrowLeft,
   CalendarDays,
   Clock,
   FileText,
   Loader2,
+  PackagePlus,
+  Pencil,
   Plus,
   ReceiptText,
   Trash2,
@@ -40,12 +41,219 @@ import {
 import { canEditPostedEntries, canPerformActivity } from "@shared/constants";
 
 type DialogState =
-  | { kind: "opd" }
+  | { kind: "opd"; selectPackageFirst?: boolean }
   | { kind: "complete_opd" }
   | { kind: "admit" }
   | { kind: "discharge" }
+  | { kind: "edit_patient" }
   | { kind: "receipt"; billId?: string; billNo?: string; defaultAmount?: number }
   | null;
+
+type EditablePatientFields = {
+  fullName: string;
+  age?: number | null;
+  sex?: string | null;
+  phone?: string | null;
+  address?: string | null;
+};
+
+function isSafeNonPopupReturnPath(candidate: string | null | undefined): string | null {
+  if (!candidate) return null;
+  const trimmed = candidate.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return null;
+  if (/\/register-package(?:\/|\?|$)/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function EditPatientModal({
+  open,
+  onClose,
+  patientId,
+  initialData,
+  onDone,
+}: {
+  open: boolean;
+  onClose: () => void;
+  patientId: string;
+  initialData: EditablePatientFields;
+  onDone: () => void;
+}) {
+  const utils = trpc.useUtils();
+  const [fullName, setFullName] = useState(initialData.fullName);
+  const [age, setAge] = useState(
+    initialData.age != null && Number.isFinite(Number(initialData.age))
+      ? String(initialData.age)
+      : "",
+  );
+  const [sex, setSex] = useState(initialData.sex ?? "");
+  const [phone, setPhone] = useState(initialData.phone ?? "");
+  const [address, setAddress] = useState(initialData.address ?? "");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setFullName(initialData.fullName);
+      setAge(
+        initialData.age != null && Number.isFinite(Number(initialData.age))
+          ? String(initialData.age)
+          : "",
+      );
+      setSex(initialData.sex ?? "");
+      setPhone(initialData.phone ?? "");
+      setAddress(initialData.address ?? "");
+      setErrorMsg(null);
+    }
+  }, [open, initialData]);
+
+  const updatePatient = trpc.patients.update.useMutation({
+    onSuccess: async () => {
+      await Promise.all([
+        utils.patients.get.invalidate({ id: patientId }),
+        utils.patients.list.invalidate(),
+        utils.dashboard.clinic.invalidate(),
+      ]);
+      onDone();
+      onClose();
+    },
+    onError: (err) => {
+      setErrorMsg(err.message);
+    },
+  });
+
+  if (!open) return null;
+
+  function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    setErrorMsg(null);
+    const trimmedName = fullName.trim();
+    if (!trimmedName) {
+      setErrorMsg("Patient name is required.");
+      return;
+    }
+
+    const parsedAge =
+      age.trim() === "" ? null : Number.isFinite(Number(age)) ? Number(age) : NaN;
+    if (parsedAge !== null && (!Number.isFinite(parsedAge) || parsedAge < 0 || parsedAge > 150)) {
+      setErrorMsg("Enter a valid age between 0 and 150.");
+      return;
+    }
+
+    updatePatient.mutate({
+      id: patientId,
+      fullName: trimmedName,
+      age: parsedAge,
+      sex: sex.trim() || null,
+      phone: phone.trim() || null,
+      address: address.trim() || null,
+    });
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-md rounded-2xl border bg-card p-5 shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b pb-3">
+          <div>
+            <h3 className="font-display text-base font-bold">Edit patient</h3>
+            <p className="text-xs text-muted-foreground">Update demographics and contact details</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close edit patient dialog"
+            className="rounded-lg p-1 text-muted-foreground hover:bg-secondary"
+          >
+            <X className="size-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+          <div>
+            <label className="mb-1 block text-xs font-semibold">Full name</label>
+            <Input
+              type="text"
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              placeholder="Patient full name"
+              required
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="mb-1 block text-xs font-semibold">Age (years)</label>
+              <Input
+                type="number"
+                min="0"
+                max="150"
+                value={age}
+                onChange={(e) => setAge(e.target.value)}
+                placeholder="e.g., 45"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold">Sex</label>
+              <select
+                value={sex}
+                onChange={(e) => setSex(e.target.value)}
+                className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+              >
+                <option value="">Not specified</option>
+                <option value="Male">Male</option>
+                <option value="Female">Female</option>
+                <option value="Other">Other</option>
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-semibold">Phone</label>
+            <Input
+              type="text"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              placeholder="Contact number"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-semibold">Address</label>
+            <Input
+              type="text"
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder="City / ward / locality"
+            />
+          </div>
+
+          {errorMsg && <p className="text-xs font-medium text-rose-600">{errorMsg}</p>}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onClose}
+              disabled={updatePatient.isPending}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" size="sm" disabled={updatePatient.isPending}>
+              {updatePatient.isPending && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
+              Save changes
+            </Button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
 
 function PatientReceiptModal({
   open,
@@ -134,7 +342,6 @@ function PatientReceiptModal({
         billId,
         amount: parsed,
         method,
-        reference: trimmedRef,
         notes: trimmedRef,
         receivedAt: todayISO(),
       });
@@ -143,7 +350,6 @@ function PatientReceiptModal({
         patientId,
         amount: parsed,
         method,
-        reference: trimmedRef,
         notes: trimmedRef,
         receivedAt: todayISO(),
       });
@@ -245,7 +451,13 @@ function isMultiDayPackageText(input?: string | null): boolean {
   return /\b(7[\s-]*day|15[\s-]*day|30[\s-]*day|package)\b/i.test(input);
 }
 
-export default function PatientDetail({ patientIdProp }: { patientIdProp?: string }) {
+export default function PatientDetail({
+  patientIdProp,
+  autoOpenPackage = false,
+}: {
+  patientIdProp?: string;
+  autoOpenPackage?: boolean;
+}) {
   const { user } = useAuth();
   const canAct = canPerformActivity(user?.role);
   const canEditPosted = canEditPostedEntries(user?.role);
@@ -253,12 +465,27 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
 
   const paramsFromHook = useParams<{ id?: string }>();
   const [, paramsFromRoute] = useRoute("/patients/:id");
+  const [, paramsFromPackageRoute] = useRoute("/patients/:id/register-package");
   const [location, navigate] = useLocation();
   const utils = trpc.useUtils();
 
-  const pathMatch = location.split("?")[0].match(/^\/patients\/([^/]+)$/);
+  const rawLocationParts = location.split("?");
+  const searchStr =
+    (typeof window !== "undefined" && window.location.search) ||
+    (rawLocationParts[1] ? `?${rawLocationParts[1]}` : "");
+  const searchParams = new URLSearchParams(searchStr);
+  const explicitReturnTo = isSafeNonPopupReturnPath(searchParams.get("returnTo"));
+  const queryNameFallback = searchParams.get("name")?.trim() || "";
+
+  const isRegisterPackageRoute =
+    Boolean(autoOpenPackage) ||
+    Boolean(paramsFromPackageRoute) ||
+    /\/patients\/[^/]+\/register-package(?:\/|$)/.test(rawLocationParts[0]);
+
+  const pathMatch = rawLocationParts[0].match(/^\/patients\/([^/]+)(?:\/register-package)?$/);
   const patientId = (
     patientIdProp ||
+    paramsFromPackageRoute?.id ||
     paramsFromHook?.id ||
     paramsFromRoute?.id ||
     pathMatch?.[1] ||
@@ -276,6 +503,12 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
 
   const [dialog, setDialog] = useState<DialogState>(null);
+  const [dismissedPackageRoute, setDismissedPackageRoute] = useState(false);
+
+  useEffect(() => {
+    setDismissedPackageRoute(false);
+    setDialog(null);
+  }, [rawLocationParts[0], searchStr, autoOpenPackage]);
 
   const deletePatient = trpc.patients.delete.useMutation({
     onSuccess: async () => {
@@ -344,13 +577,8 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
     [packagesList, visitsForPkg, patientEntity?.registeredAt],
   );
 
-  const hasMultiDayOpdPackage = useMemo(() => {
-    const fromPackages = packagesList.some((pkg) => {
-      const daysCount = Number(
-        pkg.days ?? pkg.totalDays ?? pkg.sessionsIncluded ?? pkg.sessions ?? 0,
-      );
-      return daysCount >= 7 || isMultiDayPackageText(String(pkg.name ?? pkg.packageName ?? ""));
-    });
+  const hasOpdPackage = useMemo(() => {
+    const fromPackages = packagesList.length > 0 || Boolean(pkgStatus.activePackageName);
     const fromVisits = visitsForPkg.some((v) =>
       isMultiDayPackageText(
         `${String(v.packageName ?? "")} ${String(v.treatmentNotes ?? "")} ${String(v.notes ?? "")}`,
@@ -360,21 +588,114 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
       (item) =>
         item.itemType === "package" || isMultiDayPackageText(String(item.itemName ?? "")),
     );
-    return fromPackages || fromVisits || fromUnbilled || Number(pkgStatus.totalDays ?? 0) >= 7;
-  }, [packagesList, visitsForPkg, unbilledList, pkgStatus.totalDays]);
+    return fromPackages || fromVisits || fromUnbilled;
+  }, [packagesList, pkgStatus.activePackageName, visitsForPkg, unbilledList]);
 
-  const isPackageCompleted = useMemo(() => {
-    if (!hasMultiDayOpdPackage) return true;
-    const totalDays = Number(pkgStatus.totalDays ?? 0);
-    const completedDays = Number(pkgStatus.completedDays ?? 0);
-    const remainingDays = Number(pkgStatus.remainingDays ?? 0);
-    if (totalDays > 0) {
-      return remainingDays <= 0 && completedDays >= totalDays;
+  const resolvedIdForBack = String(patientEntity?.id ?? patientId);
+  const resolvedNameForBack = String(
+    patientEntity?.fullName ?? patientEntity?.name ?? queryNameFallback ?? "",
+  ).trim();
+  const registerPackageUrl = `/patients/${resolvedIdForBack}/register-package${
+    resolvedNameForBack ? `?name=${encodeURIComponent(resolvedNameForBack)}` : ""
+  }`;
+
+  const preStageRaw = String(patientEntity?.stage ?? rawData?.stage ?? "registered");
+  const preAdmissionsList = (rawData?.admissions ?? patientEntity?.admissions ?? []) as Array<
+    Record<string, any>
+  >;
+  const preActiveFromList =
+    preAdmissionsList.find((a) => !a.dischargedAt) ?? preAdmissionsList[0] ?? null;
+  const preAdmission = (rawData?.admission ??
+    rawData?.activeAdmission ??
+    rawData?.currentAdmission ??
+    patientEntity?.admission ??
+    preActiveFromList) as Record<string, any> | null;
+  const isAdmittedOrIpd =
+    preStageRaw.trim().toLowerCase() === "ipd" ||
+    Boolean(preAdmission && (preStageRaw === "ipd" || !preAdmission.dischargedAt));
+
+  const effectiveDialog: DialogState =
+    dialog ??
+    (isRegisterPackageRoute && canAct && !dismissedPackageRoute
+      ? { kind: "opd", selectPackageFirst: !isAdmittedOrIpd }
+      : null);
+
+  const editInitialData = useMemo<EditablePatientFields>(
+    () => ({
+      fullName: String(
+        patientEntity?.fullName ?? patientEntity?.name ?? queryNameFallback ?? "Unnamed patient",
+      ),
+      age: patientEntity?.age ?? null,
+      sex: patientEntity?.sex ?? null,
+      phone: patientEntity?.phone ?? null,
+      address: patientEntity?.address ?? null,
+    }),
+    [
+      patientEntity?.fullName,
+      patientEntity?.name,
+      patientEntity?.age,
+      patientEntity?.sex,
+      patientEntity?.phone,
+      patientEntity?.address,
+      queryNameFallback,
+    ],
+  );
+
+  function handleBackNavigation() {
+    if (explicitReturnTo) {
+      navigate(explicitReturnTo);
+      return;
     }
-    return !pkgStatus.hasIncompletePackage;
-  }, [hasMultiDayOpdPackage, pkgStatus]);
+    navigate("/patients");
+  }
 
-  const isIncompleteMultiDayPackage = hasMultiDayOpdPackage && !isPackageCompleted;
+  function handleNewOpdIpdPackage() {
+    if (!resolvedIdForBack) return;
+    setDismissedPackageRoute(false);
+    // Block OPD package selection mode when admitted in IPD; open services-only mode instead
+    setDialog({ kind: "opd", selectPackageFirst: !isAdmittedOrIpd });
+    if (!isAdmittedOrIpd && typeof window !== "undefined") {
+      window.history.replaceState(null, "", registerPackageUrl);
+    }
+  }
+
+  function exitTransientPackageRoute() {
+    setDismissedPackageRoute(true);
+    if (
+      typeof window !== "undefined" &&
+      resolvedIdForBack &&
+      /\/patients\/[^/]+\/register-package(?:\/|$)/.test(window.location.pathname)
+    ) {
+      const cleanPatientUrl = `/patients/${resolvedIdForBack}`;
+      window.history.replaceState(null, "", cleanPatientUrl);
+      navigate(cleanPatientUrl);
+    }
+  }
+
+  function handleCloseOpdDialog() {
+    const wasPackageMode = Boolean(
+      (effectiveDialog?.kind === "opd" && effectiveDialog.selectPackageFirst) ||
+        isRegisterPackageRoute ||
+        autoOpenPackage,
+    );
+    setDialog(null);
+    if (wasPackageMode) {
+      exitTransientPackageRoute();
+    }
+  }
+
+  function handleSavedOpdDialog() {
+    const wasPackageMode = Boolean(
+      (effectiveDialog?.kind === "opd" && effectiveDialog.selectPackageFirst) ||
+        isRegisterPackageRoute ||
+        autoOpenPackage,
+    );
+    refreshPatient();
+    setDialog(null);
+    if (wasPackageMode) {
+      exitTransientPackageRoute();
+    }
+  }
 
   if (!patientId) {
     return (
@@ -385,9 +706,7 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
         />
         <div className="flex justify-center gap-2">
           <Button asChild variant="outline" size="sm">
-            <Link to="/patients">
-              <ArrowLeft className="mr-1.5 size-3.5" /> Back to patients
-            </Link>
+            <Link to="/patients">Patients list</Link>
           </Button>
           <Button asChild variant="ghost" size="sm">
             <Link to="/clinic">Clinic board</Link>
@@ -410,10 +729,8 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
       <div className="mx-auto max-w-[1520px] space-y-2 p-2">
         <ErrorState message={patientQuery.error.message} onRetry={() => patientQuery.refetch()} />
         <div className="flex justify-center gap-2">
-          <Button asChild variant="outline" size="sm">
-            <Link to="/patients">
-              <ArrowLeft className="mr-1.5 size-3.5" /> Back to patients
-            </Link>
+          <Button type="button" variant="outline" size="sm" onClick={handleBackNavigation}>
+            Patients list
           </Button>
           <Button asChild variant="ghost" size="sm">
             <Link to="/clinic">Clinic board</Link>
@@ -431,10 +748,8 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
       <div className="mx-auto max-w-[1520px] space-y-2 p-2">
         <EmptyState title="Patient not found" body="This patient record may have been removed." />
         <div className="flex justify-center gap-2">
-          <Button asChild variant="outline" size="sm">
-            <Link to="/patients">
-              <ArrowLeft className="mr-1.5 size-3.5" /> Back to patients
-            </Link>
+          <Button type="button" variant="outline" size="sm" onClick={handleBackNavigation}>
+            Patients list
           </Button>
           <Button asChild variant="ghost" size="sm">
             <Link to="/clinic">Clinic board</Link>
@@ -446,11 +761,12 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
 
   const currency = settings.data?.currency ?? "NPR";
   const resolvedId = String(patient.id ?? patientId);
-  const fullName = String(patient.fullName ?? patient.name ?? "Unnamed patient");
+  const fullName = String(patient.fullName ?? patient.name ?? queryNameFallback ?? "Unnamed patient");
   const code = String(patient.code ?? "");
   const stageRaw = String(patient.stage ?? raw?.stage ?? "registered");
   const stage: Stage = stageRaw in STAGE_META ? (stageRaw as Stage) : "registered";
   const stageMeta = STAGE_META[stage];
+  const showStageBadge = stage !== "discharged";
 
   const admissionsList = (raw?.admissions ?? patient.admissions ?? []) as Array<Record<string, any>>;
   const activeFromList =
@@ -462,10 +778,7 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
     activeFromList) as Record<string, any> | null;
 
   const hasAdmission = Boolean(admission && (stage === "ipd" || !admission.dischargedAt));
-  // Staff can issue bill once 7-day / multi-day package is completed;
-  // if patient stops early before completing all days, only owner can issue bill.
-  const canShowCompleteOpdBill =
-    canAct && stage === "opd" && !hasAdmission && (!isIncompleteMultiDayPackage || isOwner);
+  const canShowCompleteOpdBill = canAct && stage === "opd" && !hasAdmission;
 
   const bills = (raw?.bills ?? patient.bills ?? []) as Array<Record<string, any>>;
   const receipts = (raw?.receipts ?? patient.receipts ?? []) as Array<Record<string, any>>;
@@ -474,7 +787,8 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
 
   const hasOpdServicesOrVisits =
     unbilledList.length > 0 ||
-    opdVisits.some((v) => Number(v.fee ?? v.amount ?? v.charge ?? v.total ?? 0) > 0) ||
+    opdVisits.length > 0 ||
+    hasOpdPackage ||
     opdFeeTotal > 0;
 
   const rawHistory = (raw?.history ??
@@ -593,21 +907,37 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
 
   return (
     <div className="mx-auto max-w-[1520px] space-y-1.5 px-2 py-1 text-[clamp(0.68rem,0.13vw+0.64rem,0.78rem)] sm:px-3 lg:min-h-[calc(100vh-4.5rem)]">
-      <div className="flex flex-wrap items-center justify-between gap-1.5">
-        <Button asChild variant="ghost" size="sm" className="h-6 gap-1 px-1.5 text-[0.68rem]">
-          <Link to="/patients">
-            <ArrowLeft className="size-3" /> Back to patients
-          </Link>
-        </Button>
-
+      <div className="flex flex-wrap items-center justify-end gap-1.5">
         <div className="flex flex-wrap items-center gap-1">
+          {canAct && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 gap-1 px-2 text-[0.68rem]"
+              onClick={handleNewOpdIpdPackage}
+            >
+              <PackagePlus className="size-3" /> New OPD / IPD package
+            </Button>
+          )}
+          {canAct && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 gap-1 px-2 text-[0.68rem]"
+              onClick={() => setDialog({ kind: "edit_patient" })}
+            >
+              <Pencil className="size-3" /> Edit patient
+            </Button>
+          )}
           {canAct && stage !== "discharged" && (
             <Button
               type="button"
               variant="outline"
               size="sm"
               className="h-6 gap-1 px-2 text-[0.68rem]"
-              onClick={() => setDialog({ kind: "opd" })}
+              onClick={() => setDialog({ kind: "opd", selectPackageFirst: false })}
             >
               <Plus className="size-3" /> {stage === "registered" ? "OPD" : "Add services"}
             </Button>
@@ -653,9 +983,27 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
                 <h1 className="truncate font-display text-[clamp(0.9rem,0.65vw+0.72rem,1.15rem)] leading-tight font-bold">
                   {fullName}
                 </h1>
-                <Pill tone={stageMeta.tone} className="px-1.5 py-0 text-[0.6rem]">
-                  {stageMeta.label}
-                </Pill>
+                {showStageBadge && (
+                  <Pill tone={stageMeta.tone} className="px-1.5 py-0 text-[0.6rem]">
+                    {stageMeta.label}
+                  </Pill>
+                )}
+                {canShowCompleteOpdBill && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={!hasOpdServicesOrVisits}
+                    title={
+                      hasOpdServicesOrVisits
+                        ? "OPD completed / Issue bill"
+                        : "Add an OPD visit, package, or service first"
+                    }
+                    className="h-6 gap-1 rounded-md bg-teal-700 px-2 text-[0.64rem] font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50"
+                    onClick={() => setDialog({ kind: "complete_opd" })}
+                  >
+                    <ReceiptText className="size-3" /> OPD completed / Issue bill
+                  </Button>
+                )}
               </div>
               <p className="truncate text-[clamp(0.6rem,0.11vw+0.56rem,0.68rem)] text-muted-foreground">
                 {code ? `${code} · ` : ""}
@@ -707,39 +1055,6 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
 
       <div className="grid gap-1.5 lg:grid-cols-12">
         <div className="space-y-1.5 lg:col-span-6">
-          {canShowCompleteOpdBill && (
-            <section className="card-soft rounded-xl border bg-card px-3 py-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="font-display text-[clamp(0.76rem,0.2vw+0.7rem,0.86rem)] font-bold">
-                    Complete OPD & issue bill
-                  </h2>
-                  <p className="text-[0.64rem] text-muted-foreground">
-                    {!hasOpdServicesOrVisits
-                      ? "Add at least one OPD service first to issue an OPD bill."
-                      : isIncompleteMultiDayPackage
-                        ? `Early discontinuation (${pkgStatus.completedDays}/${pkgStatus.totalDays} days completed) — owner billing`
-                        : "Issue OPD bill with session/package fee and extra services"}
-                  </p>
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={!hasOpdServicesOrVisits}
-                  title={
-                    hasOpdServicesOrVisits
-                      ? "Issue OPD bill"
-                      : "Add at least one OPD service first"
-                  }
-                  className="h-7 gap-1.5 rounded-lg bg-teal-700 px-3 text-[0.68rem] font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50"
-                  onClick={() => setDialog({ kind: "complete_opd" })}
-                >
-                  <ReceiptText className="size-3" /> Complete OPD & issue bill
-                </Button>
-              </div>
-            </section>
-          )}
-
           {canAct && hasAdmission && (
             <section className="card-soft rounded-xl border bg-card px-3 py-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1027,19 +1342,32 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
         </div>
       </div>
 
-      {canAct && dialog?.kind === "opd" && (
-        <OpdDialog
+      {canAct && effectiveDialog?.kind === "edit_patient" && (
+        <EditPatientModal
           open
           onClose={() => setDialog(null)}
           patientId={resolvedId}
-          patientName={fullName}
-          currency={currency}
-          isAdmitted={hasAdmission}
-          selectPackageFirst={stage === "registered"}
+          initialData={editInitialData}
           onDone={refreshPatient}
         />
       )}
-      {canShowCompleteOpdBill && dialog?.kind === "complete_opd" && (
+      {canAct && effectiveDialog?.kind === "opd" && (
+        <OpdDialog
+          open
+          onClose={handleCloseOpdDialog}
+          patientId={resolvedId}
+          patientName={fullName}
+          currency={currency}
+          isAdmitted={hasAdmission || stage === "ipd"}
+          selectPackageFirst={
+            !(hasAdmission || stage === "ipd") &&
+            (effectiveDialog.selectPackageFirst ??
+              (stage === "registered" || isRegisterPackageRoute || autoOpenPackage))
+          }
+          onDone={handleSavedOpdDialog}
+        />
+      )}
+      {canShowCompleteOpdBill && effectiveDialog?.kind === "complete_opd" && (
         <CompleteOpdDialog
           open
           onClose={() => setDialog(null)}
@@ -1054,7 +1382,7 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
           }}
         />
       )}
-      {canAct && dialog?.kind === "admit" && (
+      {canAct && effectiveDialog?.kind === "admit" && (
         <AdmitDialog
           open
           onClose={() => setDialog(null)}
@@ -1067,7 +1395,7 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
           onDone={refreshPatient}
         />
       )}
-      {canAct && dialog?.kind === "discharge" && (
+      {canAct && effectiveDialog?.kind === "discharge" && (
         <DischargeDialog
           open
           onClose={() => setDialog(null)}
@@ -1087,15 +1415,15 @@ export default function PatientDetail({ patientIdProp }: { patientIdProp?: strin
           }}
         />
       )}
-      {canAct && dialog?.kind === "receipt" && (
+      {canAct && effectiveDialog?.kind === "receipt" && (
         <PatientReceiptModal
           open
           onClose={() => setDialog(null)}
           patientId={resolvedId}
           patientName={fullName}
-          billId={dialog.billId}
-          billNo={dialog.billNo}
-          defaultAmount={dialog.defaultAmount}
+          billId={effectiveDialog.billId}
+          billNo={effectiveDialog.billNo}
+          defaultAmount={effectiveDialog.defaultAmount}
           currency={currency}
           onDone={refreshPatient}
         />

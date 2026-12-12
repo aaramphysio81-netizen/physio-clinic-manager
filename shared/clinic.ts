@@ -1,3 +1,4 @@
+// File: shared/clinic.ts
 // Shared clinic domain logic — used by BOTH the server (bill calculation on
 // discharge) and the client (live previews, badges, formatting). Keeping the
 // money math in one place is what stops the printed bill from drifting away
@@ -63,8 +64,13 @@ export const EXPENSE_CATEGORIES = [
   "Other",
 ] as const;
 
+function safeNum(value: unknown, fallback = 0): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 export function round2(n: number): number {
-  const v = Number(n) || 0;
+  const v = safeNum(n, 0);
   // Binary floats make 1.005 * 100 land on 100.49999999999999, which rounds
   // DOWN and loses a paisa. Nudging by a relative epsilon before rounding is
   // what makes half-up behave the way a cashier expects.
@@ -73,16 +79,35 @@ export function round2(n: number): number {
   return Math.round(nudged) / 100;
 }
 
+const MS_PER_DAY = 86_400_000;
+
+function toDayUtcMs(isoOrDate: unknown): number | null {
+  if (!isoOrDate) return null;
+  if (isoOrDate instanceof Date) {
+    if (Number.isNaN(isoOrDate.getTime())) return null;
+    return Date.UTC(isoOrDate.getFullYear(), isoOrDate.getMonth(), isoOrDate.getDate());
+  }
+  const trimmed = String(isoOrDate).trim();
+  if (!trimmed) return null;
+  const ymdMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
+  if (ymdMatch) {
+    return Date.UTC(Number(ymdMatch[1]), Number(ymdMatch[2]) - 1, Number(ymdMatch[3]));
+  }
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+}
+
 /**
  * Days charged for an admission, from the admission date to the discharge date.
  * Calendar days (not 24-hour blocks), minimum 1 — a patient admitted and
  * discharged the same day is charged one day, which is how clinics bill it.
  */
 export function billingDays(admittedAt: string, dischargedAt: string): number {
-  const a = Date.parse(`${admittedAt.slice(0, 10)}T00:00:00Z`);
-  const d = Date.parse(`${dischargedAt.slice(0, 10)}T00:00:00Z`);
-  if (!Number.isFinite(a) || !Number.isFinite(d)) return 1;
-  return Math.max(1, Math.round((d - a) / 86_400_000));
+  const a = toDayUtcMs(admittedAt);
+  const d = toDayUtcMs(dischargedAt);
+  if (a === null || d === null) return 1;
+  return Math.max(1, Math.round((d - a) / MS_PER_DAY));
 }
 
 export type BillInput = {
@@ -104,26 +129,32 @@ export type BillTotals = {
 
 /** Room + food + OPD + other, minus discount. Never negative. */
 export function calcBill(input: BillInput): BillTotals {
-  const days = Math.max(0, Number(input.days) || 0);
-  const roomTotal = round2(days * (Number(input.ratePerDay) || 0));
-  const foodTotal = input.foodIncluded ? round2(days * (Number(input.foodRatePerDay) || 0)) : 0;
-  const subtotal = round2(
-    roomTotal + foodTotal + (Number(input.opdFee) || 0) + (Number(input.otherCharges) || 0),
-  );
-  const total = round2(Math.max(0, subtotal - (Number(input.discount) || 0)));
+  const days = Math.max(0, safeNum(input.days, 0));
+  const ratePerDay = Math.max(0, safeNum(input.ratePerDay, 0));
+  const foodRatePerDay = Math.max(0, safeNum(input.foodRatePerDay, 0));
+  const opdFee = Math.max(0, safeNum(input.opdFee, 0));
+  const otherCharges = Math.max(0, safeNum(input.otherCharges, 0));
+  const discount = Math.max(0, safeNum(input.discount, 0));
+
+  const roomTotal = round2(days * ratePerDay);
+  const foodTotal = input.foodIncluded ? round2(days * foodRatePerDay) : 0;
+  const subtotal = round2(roomTotal + foodTotal + opdFee + otherCharges);
+  const total = round2(Math.max(0, subtotal - discount));
   return { roomTotal, foodTotal, subtotal, total };
 }
 
 /** Money left after the receipts recorded against a bill. */
 export function dueOf(total: number, paid: number): number {
-  return round2(Math.max(0, (Number(total) || 0) - (Number(paid) || 0)));
+  const cleanTotal = Math.max(0, round2(safeNum(total, 0)));
+  const cleanPaid = Math.max(0, round2(safeNum(paid, 0)));
+  return round2(Math.max(0, cleanTotal - cleanPaid));
 }
 
 export type BillStatus = "paid" | "partial" | "unpaid";
 
 export function billStatus(total: number, paid: number): BillStatus {
-  const t = round2(total);
-  const p = round2(paid);
+  const t = Math.max(0, round2(safeNum(total, 0)));
+  const p = Math.max(0, round2(safeNum(paid, 0)));
   if (t <= 0) return "paid";
   if (p >= t - 0.005) return "paid";
   if (p > 0) return "partial";
@@ -149,7 +180,7 @@ const SYMBOL: Record<string, string> = {
 };
 
 export function money(amount: number, currency = "NPR"): string {
-  const n = Number(amount) || 0;
+  const n = round2(safeNum(amount, 0));
   const symbol = SYMBOL[currency] ?? `${currency} `;
   const abs = Math.abs(n);
   const fixed =
@@ -160,9 +191,10 @@ export function money(amount: number, currency = "NPR"): string {
 }
 
 export function todayISO(d = new Date()): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
+  const validDate = d instanceof Date && !Number.isNaN(d.getTime()) ? d : new Date();
+  const y = validDate.getFullYear();
+  const m = String(validDate.getMonth() + 1).padStart(2, "0");
+  const day = String(validDate.getDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
 }
 
@@ -222,21 +254,9 @@ export const BS_MONTHS_NE = [
 const NEPALI_DIGITS = ["०", "१", "२", "३", "४", "५", "६", "७", "८", "९"];
 const ANCHOR_BS_YEAR = 2080;
 const ANCHOR_AD_UTC_MS = Date.UTC(2023, 3, 14);
-const MS_PER_DAY = 86_400_000;
 
 function parseAdToUtcMidnightMs(input: string | Date): number | null {
-  if (input instanceof Date) {
-    if (Number.isNaN(input.getTime())) return null;
-    return Date.UTC(input.getFullYear(), input.getMonth(), input.getDate());
-  }
-  const trimmed = input.trim();
-  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (isoMatch) {
-    return Date.UTC(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]));
-  }
-  const parsed = new Date(trimmed);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+  return toDayUtcMs(input);
 }
 
 export function adToBs(input: string | Date) {
@@ -304,7 +324,7 @@ export function bsToAd(year: number, month: number, day: number): string | null 
   const targetMonths = BS_MONTH_DAYS[year];
   if (!targetMonths || month < 1 || month > 12) return null;
   const maxDay = targetMonths[month - 1];
-  const clampedDay = Math.min(Math.max(1, Math.floor(day)), maxDay);
+  const clampedDay = Math.min(Math.max(1, Math.floor(safeNum(day, 1))), maxDay);
 
   let diffDays = 0;
   if (year >= ANCHOR_BS_YEAR) {
@@ -385,7 +405,7 @@ export function formatDate(value: string | Date | null | undefined): string {
 export function formatDateTime(value: string | Date | null | undefined): string {
   if (!value) return "—";
   const d = typeof value === "string" ? new Date(value) : value;
-  if (Number.isNaN(d.getTime())) return "—";
+  if (!(d instanceof Date) || Number.isNaN(d.getTime())) return "—";
   const bs = adToBs(d);
   const datePart = bs
     ? `${String(bs.day).padStart(2, "0")} ${bs.monthNameEn} ${bs.year}`
@@ -415,23 +435,6 @@ export function parsePackageDaysFromName(name: string): number {
   return match ? Number(match[1]) : 0;
 }
 
-function toDayUtcMs(isoOrDate: unknown): number | null {
-  if (!isoOrDate) return null;
-  if (isoOrDate instanceof Date) {
-    if (Number.isNaN(isoOrDate.getTime())) return null;
-    return Date.UTC(isoOrDate.getFullYear(), isoOrDate.getMonth(), isoOrDate.getDate());
-  }
-  const trimmed = String(isoOrDate).trim();
-  if (!trimmed) return null;
-  const ymdMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
-  if (ymdMatch) {
-    return Date.UTC(Number(ymdMatch[1]), Number(ymdMatch[2]) - 1, Number(ymdMatch[3]));
-  }
-  const parsed = new Date(trimmed);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
-}
-
 /**
  * Inclusive calendar-day package progress: e.g., 18, 19, and 20 Mangsir ->
  * (20 - 18) + 1 = 3 completed days out of 7, leaving 4 days remaining.
@@ -452,17 +455,20 @@ export function computeInclusivePackageDays({
   isCompleted: boolean;
   status: "active" | "expiring" | "completed";
 } {
-  const safeTotal = totalDays > 0 ? totalDays : Math.max(1, Number(baseCompleted) || 1);
+  const safeBase = Math.max(0, safeNum(baseCompleted, 0));
+  const safeTotal = totalDays > 0 ? totalDays : Math.max(1, safeBase || 1);
   const startMs = toDayUtcMs(startDate);
   const endMs = toDayUtcMs(todayStr);
 
   let daysCompleted: number;
   if (startMs === null || endMs === null) {
-    daysCompleted = Math.min(safeTotal, Math.max(0, Number(baseCompleted) || 0));
+    daysCompleted = Math.min(safeTotal, safeBase);
+  } else if (endMs < startMs) {
+    daysCompleted = Math.min(safeTotal, safeBase);
   } else {
     const diffDays = Math.max(0, Math.floor((endMs - startMs) / MS_PER_DAY));
     const inclusiveDays = diffDays + 1;
-    daysCompleted = Math.min(safeTotal, Math.max(Number(baseCompleted) || 0, inclusiveDays));
+    daysCompleted = Math.min(safeTotal, Math.max(safeBase, inclusiveDays));
   }
 
   const daysRemaining = Math.max(0, safeTotal - daysCompleted);
@@ -486,13 +492,14 @@ export function getPatientPackageStatus(
   for (let idx = 0; idx < packages.length; idx += 1) {
     const pkg = packages[idx];
     const pkgName = String(pkg.packageName ?? pkg.name ?? "OPD Package");
-    const total = Number(
+    const total = safeNum(
       pkg.sessionsIncluded ??
         pkg.totalSessions ??
         pkg.totalDays ??
         pkg.daysIncluded ??
         pkg.days ??
         parsePackageDaysFromName(pkgName),
+      0,
     );
     const completedRaw =
       pkg.sessionsCompleted ??
@@ -502,7 +509,7 @@ export function getPatientPackageStatus(
       pkg.usedSessions ??
       pkg.usedDays;
     const baseCompleted =
-      completedRaw != null ? Number(completedRaw) : opdVisits.length > 0 ? 1 : 0;
+      completedRaw != null ? safeNum(completedRaw, 0) : opdVisits.length > 0 ? 1 : 0;
     const startDate =
       pkg.startedAt ??
       pkg.startDate ??

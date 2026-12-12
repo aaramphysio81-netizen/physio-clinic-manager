@@ -38,3 +38,7 @@ export function canEditPostedEntries(role?: string | null): boolean {
 export function canManageUsersAndSettings(role?: string | null): boolean {
   return normalizeRole(role) === "owner";
 }
+
+export function canDeleteVouchers(role?: string | null): boolean {
+  return normalizeRole(role) === "owner";
+}
