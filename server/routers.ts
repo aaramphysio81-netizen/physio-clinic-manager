@@ -102,6 +102,46 @@ function roundMoney(value: number): number {
   return Math.round((Number(value) || 0) * 100) / 100;
 }
 
+function computeSupplierDueSummary(purchaseRows: unknown): {
+  suppliersDueTotal: number;
+  unpaidSupplierCount: number;
+} {
+  const list = Array.isArray(purchaseRows) ? purchaseRows : [];
+  let dueTotal = 0;
+  let unpaidCount = 0;
+
+  for (const raw of list) {
+    if (!raw || typeof raw !== "object") continue;
+    const row = raw as Record<string, unknown>;
+
+    const explicitDue =
+      row.due ?? row.balanceDue ?? row.dueAmount ?? row.amountDue ?? row.payable ?? null;
+
+    let itemDue = 0;
+    if (explicitDue !== null && explicitDue !== undefined && explicitDue !== "") {
+      itemDue = Math.max(0, Number(explicitDue) || 0);
+    } else {
+      const total = Number(row.total ?? row.grandTotal ?? row.amount ?? row.subtotal ?? 0) || 0;
+      const paid =
+        Number(
+          row.paid ?? row.paidTotal ?? row.paidAmount ?? row.amountPaid ?? row.received ?? 0,
+        ) || 0;
+      itemDue = Math.max(0, total - paid);
+    }
+
+    const roundedDue = roundMoney(itemDue);
+    if (roundedDue > 0) {
+      dueTotal = roundMoney(dueTotal + roundedDue);
+      unpaidCount += 1;
+    }
+  }
+
+  return {
+    suppliersDueTotal: dueTotal,
+    unpaidSupplierCount: unpaidCount,
+  };
+}
+
 async function completeOpdStageIfNotInIpd(clinicOwnerId: string, patientId: string) {
   const dbHelpers = q as Record<string, unknown>;
   const markFn =
@@ -1665,7 +1705,37 @@ const salesPurchaseRouter = router({
 });
 
 const accountingRouter = router({
-  overview: protectedProcedure.query(({ ctx }) => q.accountingOverview(ctx.clinicOwnerId)),
+  overview: protectedProcedure.query(async ({ ctx }) => {
+    const overviewData = await q.accountingOverview(ctx.clinicOwnerId);
+
+    let purchaseRows: unknown[] = [];
+    try {
+      if (typeof q.listPurchaseBills === "function") {
+        const res = await q.listPurchaseBills(ctx.clinicOwnerId);
+        if (Array.isArray(res)) purchaseRows = res;
+      }
+    } catch {
+      purchaseRows = [];
+    }
+
+    const { suppliersDueTotal, unpaidSupplierCount } = computeSupplierDueSummary(purchaseRows);
+    const baseObj =
+      overviewData && typeof overviewData === "object"
+        ? (overviewData as Record<string, unknown>)
+        : {};
+    const basePayable = roundMoney(
+      Number(baseObj.payable ?? baseObj.totalPayable ?? baseObj.liabilitiesTotal ?? 0) || 0,
+    );
+    const totalPayableWithSuppliers = roundMoney(basePayable + suppliersDueTotal);
+
+    return {
+      ...baseObj,
+      liabilitiesPayableTotal: basePayable,
+      suppliersDueTotal,
+      unpaidSupplierCount,
+      totalPayableWithSuppliers,
+    };
+  }),
 
   ledgers: protectedProcedure.query(({ ctx }) => q.listLedgers(ctx.clinicOwnerId)),
 

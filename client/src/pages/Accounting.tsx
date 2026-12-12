@@ -99,6 +99,16 @@ type CombinedCustomerReceivable = {
   salesBillCount: number;
 };
 
+type SupplierDueItem = {
+  key: string;
+  supplierName: string;
+  due: number;
+  billCount: number;
+  ledgerId: string | null;
+  ledgerCode: string | null;
+  ledgerName: string | null;
+};
+
 export type PrintableVoucher = {
   voucherType: string;
   entryNo?: string;
@@ -134,9 +144,56 @@ type SalePaymentInput = {
   notes?: string | null;
 };
 
+type PurchaseRecord = {
+  id: string;
+  purchaseNo?: string | null;
+  billNo?: string | null;
+  invoiceNo?: string | null;
+  supplierName?: string | null;
+  vendorName?: string | null;
+  partyName?: string | null;
+  supplierPhone?: string | null;
+  ledgerId?: string | null;
+  supplierLedgerId?: string | null;
+  paymentMode?: string | null;
+  paymentMethod?: string | null;
+  paidFrom?: string | null;
+  method?: string | null;
+  dueAmount?: number | string | null;
+  balanceDue?: number | string | null;
+  due?: number | string | null;
+  balance?: number | string | null;
+  amountDue?: number | string | null;
+  pendingAmount?: number | string | null;
+  remainingAmount?: number | string | null;
+  total?: number | string | null;
+  totalAmount?: number | string | null;
+  grandTotal?: number | string | null;
+  amount?: number | string | null;
+  subtotal?: number | string | null;
+  paidAmount?: number | string | null;
+  amountPaid?: number | string | null;
+  paid?: number | string | null;
+  status?: string | null;
+  billDate?: string | Date | null;
+  date?: string | Date | null;
+  createdAt?: string | Date | null;
+};
+
 type SalesPurchaseRouterShape = {
   overview?: { invalidate?: () => void };
-  listPurchases?: { invalidate?: () => void };
+  listPurchases?: {
+    invalidate?: () => void;
+    useQuery?: (
+      input?: undefined,
+      opts?: typeof LIVE_QUERY_OPTIONS,
+    ) => {
+      data?: PurchaseRecord[];
+      isLoading?: boolean;
+      error?: { message: string } | null;
+      refetch?: () => void;
+    };
+  };
   listItems?: { invalidate?: () => void };
   recordSalePayment?: {
     useMutation: () => {
@@ -399,7 +456,8 @@ const DEFAULT_FY: `${number}/${string}` = getBsFiscalYearForDate(todayISO()) ?? 
 function parseNumeric(val: unknown): number {
   if (typeof val === "number") return Number.isFinite(val) ? val : 0;
   if (typeof val === "string" && val.trim() !== "") {
-    const parsed = Number(val);
+    const cleaned = val.replace(/,/g, "").trim();
+    const parsed = Number(cleaned);
     return Number.isFinite(parsed) ? parsed : 0;
   }
   return 0;
@@ -449,6 +507,72 @@ function getClinicBillDue(bill: unknown): number {
   }
 
   return due;
+}
+
+/**
+ * Returns only the unpaid / credit due balance owed to a supplier.
+ * Cash purchases and fully paid bills always return 0 so they never show under Suppliers Due.
+ */
+function getPurchaseDue(purchase: PurchaseRecord): number {
+  const statusNorm = String(purchase.status ?? "").trim().toLowerCase();
+  const modeNorm = String(
+    purchase.paymentMode ??
+      purchase.paymentMethod ??
+      purchase.paidFrom ??
+      purchase.method ??
+      "",
+  )
+    .trim()
+    .toLowerCase();
+
+  const totalVal =
+    purchase.totalAmount ??
+    purchase.grandTotal ??
+    purchase.total ??
+    purchase.amount ??
+    purchase.subtotal;
+  const paidVal = purchase.paidAmount ?? purchase.amountPaid ?? purchase.paid;
+
+  const hasTotal = totalVal !== undefined && totalVal !== null && String(totalVal).trim() !== "";
+  const hasPaid = paidVal !== undefined && paidVal !== null && String(paidVal).trim() !== "";
+
+  if (statusNorm === "paid" || statusNorm === "settled" || statusNorm === "completed") {
+    return 0;
+  }
+
+  // If cash purchase and no explicit positive remaining balance is recorded, treat as settled (0 due).
+  const isCashMode = modeNorm === "cash" || modeNorm === "cash_in_hand" || statusNorm === "cash";
+  const explicitDue =
+    purchase.dueAmount ??
+    purchase.balanceDue ??
+    purchase.due ??
+    purchase.balance ??
+    purchase.amountDue ??
+    purchase.pendingAmount ??
+    purchase.remainingAmount;
+
+  const hasExplicitDue =
+    explicitDue !== undefined && explicitDue !== null && String(explicitDue).trim() !== "";
+  const explicitDueNum = hasExplicitDue ? roundMoney(Math.max(0, parseNumeric(explicitDue))) : 0;
+
+  if (isCashMode) {
+    // Only count if an explicit partial credit due was left open; otherwise 0.
+    return hasExplicitDue && explicitDueNum > 0.005 ? explicitDueNum : 0;
+  }
+
+  if (hasTotal && hasPaid) {
+    return roundMoney(Math.max(0, parseNumeric(totalVal) - parseNumeric(paidVal)));
+  }
+
+  if (hasExplicitDue) {
+    return explicitDueNum;
+  }
+
+  if (hasTotal && ["unpaid", "due", "pending", "credit", "partial", "partially_paid"].includes(statusNorm)) {
+    return roundMoney(Math.max(0, parseNumeric(totalVal)));
+  }
+
+  return 0;
 }
 
 function NepaliDateInput({
@@ -526,12 +650,14 @@ export default function Accounting() {
   const canViewBooks = !isStaff;
 
   const utils = trpc.useUtils();
+  const spRouter = trpc.salesPurchase as unknown as SalesPurchaseRouterShape;
 
   const overview = trpc.accounting.overview.useQuery(undefined, LIVE_QUERY_OPTIONS);
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
   const patientsQuery = trpc.patients.list.useQuery(undefined, { staleTime: 2 * 60_000 });
   const billsQuery = trpc.bills.list.useQuery(undefined, LIVE_QUERY_OPTIONS);
   const salesQuery = trpc.salesPurchase.listSales.useQuery(undefined, LIVE_QUERY_OPTIONS);
+  const purchasesQuery = spRouter.listPurchases?.useQuery?.(undefined, LIVE_QUERY_OPTIONS);
 
   const currency = settings.data?.currency ?? "NPR";
   const clinicName = settings.data?.clinicName || "Clinic Accounts";
@@ -551,6 +677,179 @@ export default function Accounting() {
   const [voucherToPrint, setVoucherToPrint] = useState<PrintableVoucher | null>(null);
 
   const o = overview.data;
+  const overviewExt = o as
+    | (typeof o & {
+        liabilitiesPayableTotal?: number;
+        suppliersDueTotal?: number;
+        suppliersDue?: number;
+        unpaidSupplierCount?: number;
+        totalPayableWithSuppliers?: number;
+        suppliersSummary?: {
+          dueAmount?: number;
+          unpaidCount?: number;
+          billCount?: number;
+        };
+        figures?: typeof o extends { figures: infer F }
+          ? F & {
+              suppliersDue?: number;
+            }
+          : never;
+      })
+    | undefined;
+
+  const nonSupplierLiabilityRows = useMemo(() => {
+    return (o?.payableRows ?? []).filter((r) => {
+      const name = String(r.name ?? "").trim().toLowerCase();
+      const group = String(
+        (r as { group?: string | null; kind?: string | null }).group ??
+          (r as { group?: string | null; kind?: string | null }).kind ??
+          "",
+      )
+        .trim()
+        .toLowerCase();
+      const isSupplierLedger =
+        group.includes("supplier") ||
+        (name.includes("supplier") && name !== "accounts payable");
+      return !isSupplierLedger;
+    });
+  }, [o?.payableRows]);
+
+  const liabilitiesFromRows = useMemo(() => {
+    return roundMoney(
+      nonSupplierLiabilityRows.reduce(
+        (sum, r) => sum + Math.max(0, Number(r.balance ?? 0) || 0),
+        0,
+      ),
+    );
+  }, [nonSupplierLiabilityRows]);
+
+  const liabilitiesPayable = useMemo(() => {
+    if (!o) return 0;
+    const rawFromBackend = Number(
+      overviewExt?.liabilitiesPayableTotal ?? o.figures?.totalPayable ?? 0,
+    );
+    if (Number.isFinite(rawFromBackend) && rawFromBackend > 0) {
+      return roundMoney(rawFromBackend);
+    }
+    return liabilitiesFromRows;
+  }, [o, overviewExt?.liabilitiesPayableTotal, liabilitiesFromRows]);
+
+  const supplierDueItems = useMemo<SupplierDueItem[]>(() => {
+    const purchases = purchasesQuery?.data ?? [];
+    const balances = (o?.balances ?? []) as Balance[];
+    const payableRows = o?.payableRows ?? [];
+
+    const apLedger =
+      balances.find((b) => String(b.code).trim() === "2000") ??
+      balances.find((b) => b.name.trim().toLowerCase() === "accounts payable") ??
+      payableRows.find((r) => String(r.code).trim() === "2000") ??
+      payableRows.find((r) => r.name.trim().toLowerCase() === "accounts payable") ??
+      null;
+
+    const byKey = new Map<string, SupplierDueItem>();
+
+    for (const p of purchases) {
+      // Only credit / unpaid supplier balances count; cash purchases evaluate to 0
+      const due = getPurchaseDue(p);
+      if (due <= 0.005) continue;
+
+      const rawName = String(
+        p.supplierName ?? p.vendorName ?? p.partyName ?? "Supplier",
+      ).trim();
+      const normName = rawName.toLowerCase();
+      const explicitLedgerId = p.supplierLedgerId ?? p.ledgerId ?? null;
+
+      const matchedLedger =
+        (explicitLedgerId
+          ? balances.find((b) => b.id === explicitLedgerId) ??
+            payableRows.find((r) => r.ledgerId === explicitLedgerId)
+          : undefined) ??
+        balances.find(
+          (b) => b.type === "liability" && b.name.trim().toLowerCase() === normName,
+        ) ??
+        payableRows.find((r) => r.name.trim().toLowerCase() === normName) ??
+        apLedger;
+
+      const resolvedLedgerId = matchedLedger
+        ? "ledgerId" in matchedLedger
+          ? matchedLedger.ledgerId
+          : matchedLedger.id
+        : null;
+      const resolvedCode = matchedLedger?.code ?? null;
+      const resolvedName = matchedLedger?.name ?? null;
+
+      const key = `supplier:${normName || p.id}`;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, {
+          key,
+          supplierName: rawName || "Supplier",
+          due,
+          billCount: 1,
+          ledgerId: resolvedLedgerId,
+          ledgerCode: resolvedCode,
+          ledgerName: resolvedName,
+        });
+      } else {
+        existing.due = roundMoney(existing.due + due);
+        existing.billCount += 1;
+        if (!existing.ledgerId && resolvedLedgerId) {
+          existing.ledgerId = resolvedLedgerId;
+          existing.ledgerCode = resolvedCode;
+          existing.ledgerName = resolvedName;
+        }
+      }
+    }
+
+    return [...byKey.values()].sort((a, b) => b.due - a.due);
+  }, [purchasesQuery?.data, o?.balances, o?.payableRows]);
+
+  // Only unpaid / credit balance owed to suppliers is included
+  const suppliersDue = useMemo(() => {
+    const fromCreditPurchases = roundMoney(
+      supplierDueItems.reduce((sum, item) => sum + item.due, 0),
+    );
+    if (purchasesQuery?.data !== undefined) {
+      return fromCreditPurchases;
+    }
+    return roundMoney(
+      Math.max(
+        0,
+        Number(
+          overviewExt?.suppliersDueTotal ??
+            overviewExt?.suppliersDue ??
+            overviewExt?.suppliersSummary?.dueAmount ??
+            overviewExt?.figures?.suppliersDue ??
+            0,
+        ) || 0,
+      ),
+    );
+  }, [purchasesQuery?.data, supplierDueItems, overviewExt]);
+
+  const unpaidSupplierCount = useMemo(() => {
+    if (purchasesQuery?.data !== undefined) {
+      return supplierDueItems.reduce((sum, item) => sum + item.billCount, 0);
+    }
+    return Math.max(
+      0,
+      Number(
+        overviewExt?.unpaidSupplierCount ??
+          overviewExt?.suppliersSummary?.unpaidCount ??
+          0,
+      ) || 0,
+    );
+  }, [purchasesQuery?.data, supplierDueItems, overviewExt]);
+
+  const combinedPayable = useMemo(() => {
+    if (
+      overviewExt?.totalPayableWithSuppliers !== undefined &&
+      Number(overviewExt.totalPayableWithSuppliers) >= 0 &&
+      purchasesQuery?.data === undefined
+    ) {
+      return roundMoney(Number(overviewExt.totalPayableWithSuppliers) || 0);
+    }
+    return roundMoney(liabilitiesPayable + suppliersDue);
+  }, [overviewExt?.totalPayableWithSuppliers, purchasesQuery?.data, liabilitiesPayable, suppliersDue]);
 
   const matchesFy = (dateVal: unknown) => {
     if (fiscalYear === "ALL" || !hasManualFySelection) return true;
@@ -825,6 +1124,19 @@ export default function Accounting() {
     hasManualFySelection,
   ]);
 
+  function openCustomerDueForParty(partyName: string) {
+    const norm = partyName.trim().toLowerCase();
+    const matched = combinedReceivables.find(
+      (c) => c.customerName.trim().toLowerCase() === norm,
+    );
+    setFigure(null);
+    if (matched) {
+      setReceiptTarget(matched);
+    } else {
+      setFigure("receivable");
+    }
+  }
+
   const liabilityOptions = useMemo(() => {
     if (!o) return [];
     const byId = new Map<
@@ -961,8 +1273,14 @@ export default function Accounting() {
             />
             <FigureCard
               label="Total payable"
-              value={money(o.figures.totalPayable, currency)}
-              hint={`${o.counts.liabilities} liabilit${o.counts.liabilities === 1 ? "y" : "ies"}`}
+              value={money(combinedPayable, currency)}
+              hint={
+                <span className="tabular-nums">
+                  Liabilities {money(liabilitiesPayable, currency)} + Supplier Credit Due{" "}
+                  <strong className="font-semibold text-foreground">{money(suppliersDue, currency)}</strong>
+                  {unpaidSupplierCount > 0 ? ` (${unpaidSupplierCount} credit)` : ""}
+                </span>
+              }
               icon={<Landmark className="size-4" />}
               tone="bg-violet-100 text-violet-700"
               accent="from-violet-500/12"
@@ -1322,12 +1640,28 @@ export default function Accounting() {
 
       {o && figure === "payable" && (
         <DetailSheet
-          title="Total payable — liability ledgers"
-          subtitle={`${o.counts.liabilities} ledger${o.counts.liabilities === 1 ? "" : "s"} · ${money(o.figures.totalPayable, currency)}`}
+          title="Total payable — liabilities & supplier credit due"
+          subtitle={`Combined ${money(combinedPayable, currency)} · Liabilities ${money(liabilitiesPayable, currency)} + Suppliers Due ${money(suppliersDue, currency)}${unpaidSupplierCount > 0 ? ` (${unpaidSupplierCount} credit)` : ""}`}
           onClose={() => setFigure(null)}
           action={
             canAct ? (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="rounded-lg text-xs"
+                  onClick={() => {
+                    const topReceivable = combinedReceivables[0] ?? null;
+                    setFigure(null);
+                    if (topReceivable) {
+                      setReceiptTarget(topReceivable);
+                    } else {
+                      setFigure("receivable");
+                    }
+                  }}
+                >
+                  <Users className="size-3.5" /> Customer Due ({money(totalCombinedReceivable, currency)})
+                </Button>
                 {liabilityOptions.length > 0 && (
                   <Button
                     size="sm"
@@ -1349,48 +1683,179 @@ export default function Accounting() {
             ) : undefined
           }
         >
-          {o.payableRows.length === 0 ? (
+          <div className="mb-3 grid grid-cols-3 gap-2 rounded-xl border border-border bg-muted/30 p-2.5 text-center">
+            <div>
+              <p className="text-[0.65rem] font-medium text-muted-foreground">Liabilities</p>
+              <p className="text-xs font-bold tabular-nums text-foreground">
+                {money(liabilitiesPayable, currency)}
+              </p>
+            </div>
+            <div>
+              <p className="text-[0.65rem] font-medium text-muted-foreground">Suppliers Due (Credit)</p>
+              <p className="text-xs font-bold tabular-nums text-amber-700">
+                {money(suppliersDue, currency)}
+              </p>
+              {unpaidSupplierCount > 0 && (
+                <p className="text-[0.6rem] tabular-nums text-muted-foreground">
+                  {unpaidSupplierCount} credit
+                </p>
+              )}
+            </div>
+            <div>
+              <p className="text-[0.65rem] font-medium text-muted-foreground">Total Payable</p>
+              <p className="text-xs font-bold tabular-nums text-violet-700">
+                {money(combinedPayable, currency)}
+              </p>
+            </div>
+          </div>
+
+          {nonSupplierLiabilityRows.length === 0 && supplierDueItems.length === 0 ? (
             <EmptyState
               compact
               icon={<Landmark className="size-5" />}
-              title="No liabilities"
-              body="Create a ledger for a party, staff, loan, supplier payable or rent payable to track what the clinic owes."
+              title="No liabilities or supplier credit dues"
+              body="Cash purchases are already settled. Only credit purchases or liability ledgers appear under payable."
             />
           ) : (
-            <ul className="divide-y divide-border/60">
-              {o.payableRows.map((b) => (
-                <li key={b.ledgerId} className="flex items-center gap-2 py-2.5 first:pt-0 last:pb-0">
-                  <button
-                    type="button"
-                    onClick={() => { setFigure(null); setStatementId(b.ledgerId); }}
-                    className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-semibold">{b.name}</p>
-                      <p className="text-[0.68rem] text-muted-foreground">
-                        Ledger {b.code}
-                        {b.isSystem ? " · system" : ""}
-                      </p>
-                    </div>
-                    <p className="shrink-0 text-sm font-bold tabular-nums text-violet-700">{money(b.balance, currency)}</p>
-                    <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
-                  </button>
-                  {canAct && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-7 shrink-0 rounded-lg px-2 text-[0.68rem]"
-                      onClick={() => {
-                        setFigure(null);
-                        setPayLiabilityId(b.ledgerId);
-                      }}
-                    >
-                      Payment
-                    </Button>
-                  )}
-                </li>
-              ))}
-            </ul>
+            <div className="space-y-4">
+              {nonSupplierLiabilityRows.length > 0 && (
+                <div>
+                  <p className="mb-1.5 text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
+                    Liability Ledgers ({nonSupplierLiabilityRows.length})
+                  </p>
+                  <ul className="divide-y divide-border/60">
+                    {nonSupplierLiabilityRows.map((b) => (
+                      <li key={b.ledgerId} className="flex items-center gap-2 py-2.5 first:pt-0 last:pb-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFigure(null);
+                            setStatementId(b.ledgerId);
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left transition hover:bg-secondary/40"
+                          title={`Open ${b.name} ledger statement`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-semibold text-foreground underline-offset-4 hover:text-primary hover:underline">
+                              {b.name}
+                            </p>
+                            <p className="text-[0.68rem] text-muted-foreground">
+                              Ledger {b.code}
+                              {b.isSystem ? " · system" : ""}
+                            </p>
+                          </div>
+                          <p className="shrink-0 text-sm font-bold tabular-nums text-violet-700">
+                            {money(b.balance, currency)}
+                          </p>
+                          <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+                        </button>
+                        {canAct && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 shrink-0 rounded-lg px-2 text-[0.68rem]"
+                            onClick={() => {
+                              setFigure(null);
+                              setPayLiabilityId(b.ledgerId);
+                            }}
+                          >
+                            Payment
+                          </Button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {supplierDueItems.length > 0 && (
+                <div>
+                  <p className="mb-1.5 text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
+                    Suppliers Due — Credit Balance Only ({supplierDueItems.length})
+                  </p>
+                  <ul className="divide-y divide-border/60">
+                    {supplierDueItems.map((sup) => {
+                      const matchedCustomer = combinedReceivables.find(
+                        (c) => c.customerName.trim().toLowerCase() === sup.supplierName.trim().toLowerCase(),
+                      );
+                      return (
+                        <li key={sup.key} className="flex items-center gap-2 py-2.5 first:pt-0 last:pb-0">
+                          {sup.ledgerId ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFigure(null);
+                                setStatementId(sup.ledgerId);
+                              }}
+                              className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left transition hover:bg-secondary/40"
+                              title={`Open ${sup.ledgerName ?? sup.supplierName} ledger statement`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <p className="truncate text-sm font-semibold text-foreground underline-offset-4 hover:text-primary hover:underline">
+                                    {sup.supplierName}
+                                  </p>
+                                  <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[0.6rem] font-semibold text-amber-800">
+                                    Credit Due
+                                  </span>
+                                </div>
+                                <p className="text-[0.68rem] text-muted-foreground">
+                                  {sup.billCount} credit bill{sup.billCount === 1 ? "" : "s"}
+                                  {sup.ledgerName ? ` · Ledger: ${sup.ledgerName}` : ""}
+                                  {sup.ledgerCode ? ` (${sup.ledgerCode})` : ""}
+                                </p>
+                              </div>
+                              <p className="shrink-0 text-sm font-bold tabular-nums text-amber-700">
+                                {money(sup.due, currency)}
+                              </p>
+                              <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+                            </button>
+                          ) : (
+                            <div className="flex min-w-0 flex-1 items-center gap-3">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <p className="truncate text-sm font-semibold text-foreground">
+                                    {sup.supplierName}
+                                  </p>
+                                  <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[0.6rem] font-semibold text-amber-800">
+                                    Credit Due
+                                  </span>
+                                </div>
+                                <p className="text-[0.68rem] text-muted-foreground">
+                                  {sup.billCount} credit bill{sup.billCount === 1 ? "" : "s"}
+                                </p>
+                              </div>
+                              <p className="shrink-0 text-sm font-bold tabular-nums text-amber-700">
+                                {money(sup.due, currency)}
+                              </p>
+                            </div>
+                          )}
+
+                          {canAct && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 shrink-0 rounded-lg px-2 text-[0.68rem]"
+                              onClick={() => openCustomerDueForParty(sup.supplierName)}
+                              title={
+                                matchedCustomer
+                                  ? `Record receipt for ${matchedCustomer.customerName} (${money(matchedCustomer.totalDue, currency)} due)`
+                                  : "Open customer receivables"
+                              }
+                            >
+                              <Banknote className="size-3" />
+                              {matchedCustomer
+                                ? `Customer Due (${money(matchedCustomer.totalDue, currency)})`
+                                : "Customer Due"}
+                            </Button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+            </div>
           )}
         </DetailSheet>
       )}
@@ -2381,7 +2846,7 @@ function FigureCard({
 }: {
   label: string;
   value: string;
-  hint: string;
+  hint: React.ReactNode;
   icon: React.ReactNode;
   tone: string;
   accent: string;

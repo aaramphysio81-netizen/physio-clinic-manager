@@ -506,6 +506,64 @@ async function ensurePartyLedger(ownerId: string, partyName: string, tx?: Ledger
   });
 }
 
+/**
+ * Finds or creates an individual supplier liability ledger (`Supplier - <Name>`)
+ * so unpaid/credit supplier bills map directly to that supplier's ledger.
+ */
+async function ensureSupplierLedger(ownerId: string, supplierName: string, tx?: LedgerExecutor) {
+  return await withLedgerTx(tx, async (d) => {
+    await acquireOwnerLock(d, ownerId);
+    await ensureChart(ownerId, d);
+
+    const cleanName = normalizePartyName(supplierName, "Supplier");
+    const prefixedTarget = `supplier - ${cleanName}`.toLowerCase();
+    const plainTarget = cleanName.toLowerCase();
+
+    const existing = await d.select().from(ledgers).where(eq(ledgers.ownerId, ownerId));
+
+    const matched =
+      existing.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget) ??
+      existing.find(
+        (l) =>
+          l.type === "liability" &&
+          l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget,
+      );
+
+    if (matched) {
+      return matched;
+    }
+
+    const used = new Set(existing.map((r) => r.code));
+    let n = 2001;
+    while (used.has(String(n))) n += 1;
+    const code = String(n);
+
+    const [created] = await d
+      .insert(ledgers)
+      .values({
+        ownerId,
+        code,
+        name: `Supplier - ${cleanName}`,
+        type: "liability",
+        group: "supplier",
+        isCashBank: false,
+        isSystem: false,
+        notes: `Supplier payable ledger for ${cleanName}`,
+      })
+      .onConflictDoNothing()
+      .returning();
+
+    if (created) return created;
+
+    const [refetched] = await d
+      .select()
+      .from(ledgers)
+      .where(and(eq(ledgers.ownerId, ownerId), eq(ledgers.code, code)))
+      .limit(1);
+    return refetched ?? existing[0];
+  });
+}
+
 export async function createLedger(
   ownerId: string,
   input: {
@@ -885,7 +943,7 @@ export async function postExpense(
   });
 }
 
-/** Purchase bill → Dr Purchases/Expenses, Cr Cash/Bank OR chosen Liability Ledger (when on credit). */
+/** Purchase bill → Dr Purchases/Expenses, Cr Cash/Bank OR Cr Supplier Liability Ledger (when on credit). */
 export async function postPurchase(
   ownerId: string,
   purchase: {
@@ -909,25 +967,37 @@ export async function postPurchase(
     let payeeLabel: string | null = null;
 
     if (isCredit) {
-      if (!purchase.liabilityLedgerId) {
-        throw new Error("Select a supplier/liability ledger for credit purchases.");
-      }
-      const [targetLedger] = await d
-        .select({
-          id: ledgers.id,
-          code: ledgers.code,
-          name: ledgers.name,
-          type: ledgers.type,
-        })
-        .from(ledgers)
-        .where(and(eq(ledgers.id, purchase.liabilityLedgerId), eq(ledgers.ownerId, ownerId)))
-        .limit(1);
+      let targetLedger:
+        | { id: string; code: string; name: string; type: string }
+        | undefined;
 
-      if (!targetLedger) {
-        throw new Error("Selected supplier liability ledger was not found.");
-      }
-      if (targetLedger.type !== "liability") {
-        throw new Error("Credit purchase supplier must be a ledger under Liability.");
+      if (purchase.liabilityLedgerId) {
+        const [found] = await d
+          .select({
+            id: ledgers.id,
+            code: ledgers.code,
+            name: ledgers.name,
+            type: ledgers.type,
+          })
+          .from(ledgers)
+          .where(and(eq(ledgers.id, purchase.liabilityLedgerId), eq(ledgers.ownerId, ownerId)))
+          .limit(1);
+
+        if (!found) {
+          throw new Error("Selected supplier liability ledger was not found.");
+        }
+        if (found.type !== "liability") {
+          throw new Error("Credit purchase supplier must be a ledger under Liability.");
+        }
+        targetLedger = found;
+      } else {
+        const ensured = await ensureSupplierLedger(ownerId, purchase.supplierName, d);
+        targetLedger = {
+          id: ensured.id,
+          code: ensured.code,
+          name: ensured.name,
+          type: ensured.type,
+        };
       }
 
       creditCode = targetLedger.code;
@@ -1488,6 +1558,62 @@ export async function syncBooks(ownerId: string, tx?: LedgerExecutor) {
       return resolved;
     };
 
+    const supplierLedgerCache = new Map<string, (typeof allLedgers)[number]>();
+    const getOrCreateSupplierLedger = async (supplierName: string) => {
+      const cleanName = normalizePartyName(supplierName, "Supplier");
+      const prefixedTarget = `supplier - ${cleanName}`.toLowerCase();
+      const plainTarget = cleanName.toLowerCase();
+
+      const cached = supplierLedgerCache.get(prefixedTarget);
+      if (cached) return cached;
+
+      const matched =
+        allLedgers.find(
+          (l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget,
+        ) ??
+        allLedgers.find(
+          (l) =>
+            l.type === "liability" &&
+            l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget,
+        );
+
+      if (matched) {
+        supplierLedgerCache.set(prefixedTarget, matched);
+        return matched;
+      }
+
+      let n = 2001;
+      while (usedCodes.has(String(n))) n += 1;
+      const code = String(n);
+      usedCodes.add(code);
+
+      const [created] = await d
+        .insert(ledgers)
+        .values({
+          ownerId,
+          code,
+          name: `Supplier - ${cleanName}`,
+          type: "liability",
+          group: "supplier",
+          isCashBank: false,
+          isSystem: false,
+          notes: `Supplier payable ledger for ${cleanName}`,
+        })
+        .onConflictDoNothing()
+        .returning();
+
+      const resolved =
+        created ??
+        allLedgers.find((l) => l.code === code) ??
+        allLedgers[0];
+
+      if (resolved) {
+        allLedgers.push(resolved);
+        supplierLedgerCache.set(prefixedTarget, resolved);
+      }
+      return resolved;
+    };
+
     const entryTargetsParty = async (
       sourceType: "invoice" | "receipt" | "sale" | "sale_receipt",
       sourceId: string,
@@ -1575,9 +1701,37 @@ export async function syncBooks(ownerId: string, tx?: LedgerExecutor) {
     }
 
     for (const p of purchaseRows) {
-      if (entriesBySource.has(`purchase:${p.id}`)) continue;
-      if (p.paymentMethod === "credit") continue;
       try {
+        if (p.paymentMethod === "credit") {
+          const supplierLedger = await getOrCreateSupplierLedger(p.supplierName);
+          const eList = entriesBySource.get(`purchase:${p.id}`) ?? [];
+          const hasSupplierLine =
+            Boolean(supplierLedger) &&
+            eList.some((item) => ledgersInEntry.get(item.id)?.has(supplierLedger.id));
+          if (hasSupplierLine) continue;
+
+          if (eList.length > 0) {
+            await replaceJournalEntryForSource(ownerId, "purchase", p.id, d);
+            entriesBySource.delete(`purchase:${p.id}`);
+          }
+
+          await postPurchase(
+            ownerId,
+            {
+              id: p.id,
+              purchaseNo: p.purchaseNo,
+              supplierName: p.supplierName,
+              total: num(p.total),
+              purchasedAt: toLocalDateISO(p.purchasedAt) ?? todayISO(),
+              paymentMethod: "credit",
+              liabilityLedgerId: supplierLedger?.id ?? null,
+            },
+            d,
+          );
+          continue;
+        }
+
+        if (entriesBySource.has(`purchase:${p.id}`)) continue;
         await postPurchase(
           ownerId,
           {
@@ -1847,7 +2001,7 @@ export async function ledgerStatement(ownerId: string, ledgerId: string, tx?: Le
 
 export async function accountingOverview(ownerId: string, tx?: LedgerExecutor) {
   const runner = tx ?? db;
-  const [balances, billRows, saleRowsRaw, receiptRows, expenseRows, patientRows] =
+  const [balances, billRows, saleRowsRaw, receiptRows, expenseRows, purchaseRows, patientRows] =
     await Promise.all([
       ledgerBalances(ownerId, tx),
       runner
@@ -1866,6 +2020,11 @@ export async function accountingOverview(ownerId: string, tx?: LedgerExecutor) {
         .from(expenses)
         .where(eq(expenses.ownerId, ownerId))
         .orderBy(desc(expenses.spentAt), desc(expenses.createdAt)),
+      runner
+        .select()
+        .from(purchaseBills)
+        .where(eq(purchaseBills.ownerId, ownerId))
+        .orderBy(desc(purchaseBills.purchasedAt), desc(purchaseBills.createdAt)),
       runner
         .select({
           id: patients.id,
@@ -1978,6 +2137,33 @@ export async function accountingOverview(ownerId: string, tx?: LedgerExecutor) {
   }));
   const totalExpenses = round2(expenseList.reduce((s, e) => s + e.amount, 0));
 
+  const supplierLedgersByName = new Map<string, (typeof balances)[number]>();
+  for (const b of balances) {
+    if (b.type !== "liability") continue;
+    const normalized = b.name.trim().replace(/\s+/g, " ").toLowerCase();
+    const stripped = normalized.replace(/^supplier\s*-\s*/i, "");
+    supplierLedgersByName.set(normalized, b);
+    supplierLedgersByName.set(stripped, b);
+  }
+
+  const supplierBillsTotal = round2(
+    purchaseRows.reduce((s, p) => s + round2(num(p.total)), 0),
+  );
+
+  const unpaidSupplierBills = purchaseRows.filter((p) => {
+    if (p.paymentMethod !== "credit") return false;
+    const cleanName = normalizePartyName(p.supplierName, "Supplier").toLowerCase();
+    const matchedLedger =
+      supplierLedgersByName.get(`supplier - ${cleanName}`) ??
+      supplierLedgersByName.get(cleanName);
+    if (!matchedLedger) return true;
+    return matchedLedger.balance > 0.005;
+  });
+
+  const suppliersDue = round2(
+    unpaidSupplierBills.reduce((s, p) => s + round2(num(p.total)), 0),
+  );
+
   const payableRows = balances
     .filter((b) => b.type === "liability")
     .map((b) => ({
@@ -1989,7 +2175,9 @@ export async function accountingOverview(ownerId: string, tx?: LedgerExecutor) {
       isSystem: b.isSystem,
     }))
     .filter((b) => Math.abs(b.balance) > 0.005);
-  const totalPayable = round2(payableRows.reduce((s, b) => s + b.balance, 0));
+
+  const liabilitiesBalanceTotal = round2(payableRows.reduce((s, b) => s + b.balance, 0));
+  const totalPayable = round2(liabilitiesBalanceTotal);
 
   const cashBankLedgers = balances.filter((b) => b.isCashBank);
   const cashBankIds = cashBankLedgers.map((b) => b.id);
@@ -2078,12 +2266,20 @@ export async function accountingOverview(ownerId: string, tx?: LedgerExecutor) {
       receivable,
       totalExpenses,
       totalPayable,
+      suppliersTotal: supplierBillsTotal,
+      suppliersDue,
       cashBankBalance,
     },
     salesRows,
     receivableRows,
     expenseList,
     payableRows,
+    suppliersSummary: {
+      totalAmount: supplierBillsTotal,
+      dueAmount: suppliersDue,
+      unpaidCount: unpaidSupplierBills.length,
+      billCount: purchaseRows.length,
+    },
     cashBankLedgers: cashBankLedgers.map((b) => ({
       id: b.id,
       code: b.code,
@@ -2100,6 +2296,8 @@ export async function accountingOverview(ownerId: string, tx?: LedgerExecutor) {
       customersWithDues: receivableRows.length,
       expenses: expenseList.length,
       liabilities: payableRows.length,
+      suppliers: purchaseRows.length,
+      unpaidSuppliers: unpaidSupplierBills.length,
       movements: cashBankMovements.length,
     },
   };
