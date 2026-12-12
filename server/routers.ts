@@ -1,7 +1,10 @@
 // File: server/routers.ts
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { promisify } from "node:util";
+import pg from "pg";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { compare, hash as bcryptHash } from "bcryptjs";
@@ -35,6 +38,7 @@ import {
 import * as q from "./db";
 import { recordSalePayment } from "./ledger";
 
+const { Pool } = pg;
 const execFileAsync = promisify(execFile);
 
 const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
@@ -237,6 +241,307 @@ function mapMutationError(err: unknown, fallback: string): TRPCError {
     code: "BAD_REQUEST",
     message,
   });
+}
+
+const DEFAULT_SUPABASE_HOST = ["aws-0-ap-south-1", "pooler", "supabase", "com"].join(".");
+const DEFAULT_LIVE_DB_URL = `postgresql://postgres.eaagtwzqtkhhveqllqwh:Badimalika%4077@${DEFAULT_SUPABASE_HOST}:6543/postgres`;
+const DEFAULT_LOCAL_DB_URL =
+  "postgresql://postgres:Badimalika%4077@localhost:5432/physio_clinic_local";
+
+const SYNC_SKIP_TABLES = new Set(["__drizzle_migrations"]);
+const SYNC_STATE_FILE = path.resolve(process.cwd(), ".local-live-sync-state.json");
+
+function readLastPushTimestamp(): string | null {
+  try {
+    if (!fs.existsSync(SYNC_STATE_FILE)) return null;
+    const raw = JSON.parse(fs.readFileSync(SYNC_STATE_FILE, "utf8")) as {
+      lastPushedAt?: unknown;
+    };
+    return typeof raw.lastPushedAt === "string" && raw.lastPushedAt.trim()
+      ? raw.lastPushedAt
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastPushTimestamp(isoTimestamp: string) {
+  try {
+    fs.writeFileSync(
+      SYNC_STATE_FILE,
+      JSON.stringify({ lastPushedAt: isoTimestamp }, null, 2),
+      "utf8",
+    );
+  } catch {
+    // non-fatal if filesystem is read-only
+  }
+}
+
+function quoteIdent(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+function serializeDbValue(val: unknown): unknown {
+  if (
+    val !== null &&
+    typeof val === "object" &&
+    !(val instanceof Date) &&
+    !Array.isArray(val) &&
+    !Buffer.isBuffer(val)
+  ) {
+    return JSON.stringify(val);
+  }
+  return val;
+}
+
+function createSyncPools() {
+  const liveUrl = process.env.LIVE_DATABASE_URL?.trim() || DEFAULT_LIVE_DB_URL;
+  const localUrl = process.env.LOCAL_DATABASE_URL?.trim() || DEFAULT_LOCAL_DB_URL;
+
+  const livePool = new Pool({
+    connectionString: liveUrl,
+    ssl: { rejectUnauthorized: false },
+    max: 2,
+  });
+  const localPool = new Pool({
+    connectionString: localUrl,
+    max: 2,
+  });
+
+  return { livePool, localPool };
+}
+
+async function getPrimaryKeyColumns(
+  client: pg.PoolClient,
+  tableName: string,
+): Promise<string[]> {
+  const res = await client.query<{ attname: string }>(
+    `
+    SELECT a.attname
+    FROM pg_index i
+    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+    WHERE i.indrelid = $1::regclass
+      AND i.indisprimary
+    ORDER BY array_position(i.indkey, a.attnum)
+    `,
+    [quoteIdent(tableName)],
+  );
+  return res.rows.map((r) => r.attname);
+}
+
+async function getTableColumns(
+  client: pg.PoolClient,
+  tableName: string,
+): Promise<Set<string>> {
+  const res = await client.query<{ column_name: string }>(
+    `
+    SELECT column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = $1
+    `,
+    [tableName],
+  );
+  return new Set(res.rows.map((r) => r.column_name));
+}
+
+async function copyAllTablesBetweenClients(
+  sourceClient: pg.PoolClient,
+  targetClient: pg.PoolClient,
+) {
+  const tablesRes = await sourceClient.query<{ tablename: string }>(
+    `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
+  );
+  const tables = tablesRes.rows
+    .map((r) => r.tablename)
+    .filter((name) => !SYNC_SKIP_TABLES.has(name));
+
+  await targetClient.query("BEGIN");
+  await targetClient.query("SET session_replication_role = 'replica';");
+
+  try {
+    if (tables.length > 0) {
+      const quotedList = tables.map(quoteIdent).join(", ");
+      await targetClient.query(`TRUNCATE TABLE ${quotedList} RESTART IDENTITY CASCADE;`);
+    }
+
+    let totalRows = 0;
+
+    for (const tablename of tables) {
+      const { rows } = await sourceClient.query<Record<string, unknown>>(
+        `SELECT * FROM ${quoteIdent(tablename)}`,
+      );
+      if (rows.length === 0) continue;
+
+      const colNames = Object.keys(rows[0]);
+      const cols = colNames.map(quoteIdent).join(", ");
+      const placeholders = colNames.map((_, idx) => `$${idx + 1}`).join(", ");
+      const insertSql = `INSERT INTO ${quoteIdent(tablename)} (${cols}) VALUES (${placeholders})`;
+
+      for (const row of rows) {
+        const vals = colNames.map((col) => serializeDbValue(row[col]));
+        await targetClient.query(insertSql, vals);
+      }
+
+      totalRows += rows.length;
+    }
+
+    await targetClient.query("SET session_replication_role = 'origin';");
+    await targetClient.query("COMMIT");
+
+    return {
+      tablesSynced: tables.length,
+      totalRows,
+    };
+  } catch (err) {
+    try {
+      await targetClient.query("SET session_replication_role = 'origin';");
+      await targetClient.query("ROLLBACK");
+    } catch {
+      // ignore rollback errors
+    }
+    throw err;
+  }
+}
+
+async function syncDatabaseFromLive() {
+  const { livePool, localPool } = createSyncPools();
+  const liveClient = await livePool.connect();
+  const localClient = await localPool.connect();
+
+  try {
+    const { tablesSynced, totalRows } = await copyAllTablesBetweenClients(
+      liveClient,
+      localClient,
+    );
+    return {
+      ok: true,
+      synced: true,
+      direction: "live_to_local" as const,
+      tablesSynced,
+      totalRows,
+      syncedAt: new Date().toISOString(),
+      message: `Synced ${totalRows} rows across ${tablesSynced} tables from Live Supabase to local database.`,
+    };
+  } finally {
+    liveClient.release();
+    localClient.release();
+    await livePool.end().catch(() => {});
+    await localPool.end().catch(() => {});
+  }
+}
+
+async function pushDatabaseToLive(options?: { forceFull?: boolean }) {
+  const { livePool, localPool } = createSyncPools();
+  const liveClient = await livePool.connect();
+  const localClient = await localPool.connect();
+  const sinceTimestamp = options?.forceFull ? null : readLastPushTimestamp();
+  const pushStartedAt = new Date().toISOString();
+
+  try {
+    const tablesRes = await localClient.query<{ tablename: string }>(
+      `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
+    );
+    const tables = tablesRes.rows
+      .map((r) => r.tablename)
+      .filter((name) => !SYNC_SKIP_TABLES.has(name));
+
+    await liveClient.query("BEGIN");
+    await liveClient.query("SET session_replication_role = 'replica';");
+
+    let tablesTouched = 0;
+    let totalRowsPushed = 0;
+
+    for (const tablename of tables) {
+      const cols = await getTableColumns(localClient, tablename);
+      const pkCols = await getPrimaryKeyColumns(localClient, tablename);
+
+      const tsCol = cols.has("updated_at")
+        ? "updated_at"
+        : cols.has("updatedAt")
+          ? "updatedAt"
+          : cols.has("created_at")
+            ? "created_at"
+            : cols.has("createdAt")
+              ? "createdAt"
+              : null;
+
+      let queryText = `SELECT * FROM ${quoteIdent(tablename)}`;
+      const queryParams: unknown[] = [];
+
+      if (sinceTimestamp && tsCol) {
+        queryText += ` WHERE ${quoteIdent(tsCol)} >= $1::timestamptz`;
+        queryParams.push(sinceTimestamp);
+      }
+
+      const { rows } = await localClient.query<Record<string, unknown>>(
+        queryText,
+        queryParams,
+      );
+      if (rows.length === 0) continue;
+
+      const colNames = Object.keys(rows[0]);
+      const insertCols = colNames.map(quoteIdent).join(", ");
+      const placeholders = colNames.map((_, idx) => `$${idx + 1}`).join(", ");
+
+      let sql: string;
+      if (pkCols.length > 0) {
+        const conflictTarget = pkCols.map(quoteIdent).join(", ");
+        const updateCols = colNames.filter((c) => !pkCols.includes(c));
+
+        if (updateCols.length > 0) {
+          const updateSet = updateCols
+            .map((c) => `${quoteIdent(c)} = EXCLUDED.${quoteIdent(c)}`)
+            .join(", ");
+          sql = `INSERT INTO ${quoteIdent(tablename)} (${insertCols}) VALUES (${placeholders}) ON CONFLICT (${conflictTarget}) DO UPDATE SET ${updateSet}`;
+        } else {
+          sql = `INSERT INTO ${quoteIdent(tablename)} (${insertCols}) VALUES (${placeholders}) ON CONFLICT (${conflictTarget}) DO NOTHING`;
+        }
+      } else {
+        sql = `INSERT INTO ${quoteIdent(tablename)} (${insertCols}) VALUES (${placeholders})`;
+      }
+
+      for (const row of rows) {
+        const vals = colNames.map((col) => serializeDbValue(row[col]));
+        await liveClient.query(sql, vals);
+      }
+
+      tablesTouched += 1;
+      totalRowsPushed += rows.length;
+    }
+
+    await liveClient.query("SET session_replication_role = 'origin';");
+    await liveClient.query("COMMIT");
+
+    writeLastPushTimestamp(pushStartedAt);
+
+    return {
+      ok: true,
+      synced: true,
+      pushed: true,
+      incremental: Boolean(sinceTimestamp),
+      since: sinceTimestamp,
+      direction: "local_to_live" as const,
+      tablesSynced: tablesTouched,
+      totalRows: totalRowsPushed,
+      syncedAt: pushStartedAt,
+      message: sinceTimestamp
+        ? `Pushed ${totalRowsPushed} updated/new rows across ${tablesTouched} tables since ${sinceTimestamp}.`
+        : `Pushed ${totalRowsPushed} rows across ${tablesTouched} tables from local database to Live Supabase.`,
+    };
+  } catch (err) {
+    try {
+      await liveClient.query("SET session_replication_role = 'origin';");
+      await liveClient.query("ROLLBACK");
+    } catch {
+      // ignore rollback errors
+    }
+    throw err;
+  } finally {
+    liveClient.release();
+    localClient.release();
+    await livePool.end().catch(() => {});
+    await localPool.end().catch(() => {});
+  }
 }
 
 async function pushCodeToGitHub(commitMessage?: string) {
@@ -2088,6 +2393,38 @@ const dashboardRouter = router({
 });
 
 const deploymentRouter = router({
+  syncFromLive: ownerProcedure.mutation(async () => {
+    try {
+      return await syncDatabaseFromLive();
+    } catch (e: unknown) {
+      if (e instanceof TRPCError) throw e;
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: getErrorMessage(e, "Database sync from live failed"),
+      });
+    }
+  }),
+
+  pushLocalToLive: ownerProcedure
+    .input(
+      z
+        .object({
+          forceFull: z.boolean().optional(),
+        })
+        .optional(),
+    )
+    .mutation(async ({ input }) => {
+      try {
+        return await pushDatabaseToLive({ forceFull: input?.forceFull });
+      } catch (e: unknown) {
+        if (e instanceof TRPCError) throw e;
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: getErrorMessage(e, "Pushing local database to live failed"),
+        });
+      }
+    }),
+
   pushToLive: ownerProcedure
     .input(
       z

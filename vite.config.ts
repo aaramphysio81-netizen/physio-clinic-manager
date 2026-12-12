@@ -22,6 +22,7 @@ export default defineConfig({
   // it auto-detects content, theme tokens live in client/src/index.css (@theme).
   plugins: [react(), tailwindcss()],
   resolve: {
+    dedupe: ["react", "react-dom"],
     alias: {
       "@": path.resolve(import.meta.dirname, "client/src"),
       "@shared": path.resolve(import.meta.dirname, "shared"),
@@ -31,36 +32,11 @@ export default defineConfig({
   server: {
     port: WEB_PORT,
     host: true,
-    // This dev server is reachable from the public internet: a preview share
-    // link (platform-side `create_preview_share_link`) proxies straight to this
-    // port, and the holder is by definition someone outside the project. Both
-    // options below are load-bearing because of that, not general hardening.
-    //
-    // allowedHosts — Vite's default is `[]`, which 403s every Host header that
-    // is not an IP or localhost. Previews work today only because the upstream
-    // proxy happens to rewrite Host before the request reaches this process:
-    // somebody else's implementation detail standing in for configuration. If
-    // that ever changes, every preview turns into "Blocked request" at once,
-    // and the failure is invisible from this repo. Naming the domains makes the
-    // dependency explicit and survives the day the upstream stops rewriting.
-    // Leading dot = that host and any subdomain (Vite's `isHostAllowed`).
     allowedHosts: [
       ".preview.teamily.run",
       ".preview.chainopera.run",
       ".proxy.daytona.works",
     ],
-    // fs.allow — the default is the workspace root, i.e. the WHOLE app tree, so
-    // `/@fs/<app>/server/routers.ts` hands the server source (auth wiring, tRPC
-    // procedure definitions, schema) to anyone holding a preview link. `.env`
-    // is denied either way by `fs.deny`, so no credential leaks; what leaks is
-    // the map of which procedures are unauthenticated — which is exactly the
-    // thing a share-link visitor would need it for.
-    //
-    // The client only ever needs its own tree plus `shared/` (the `@shared/*`
-    // alias). `server/` reaches the client through `import type` alone, which
-    // esbuild erases, so it never enters the module graph. Narrowing the list
-    // does not break real imports: import analysis marks each resolved module
-    // path safe as it is served, which is how node_modules deps stay reachable.
     fs: {
       allow: [
         path.resolve(import.meta.dirname, "client"),
@@ -82,5 +58,7 @@ export default defineConfig({
     // from client/public keeps its name, even under assets/, and must be asked
     // for again after a republish.
     manifest: true,
+    // 👇 Added so Chrome DevTools shows the exact file & line number for React error #310
+    sourcemap: true,
   },
 });

@@ -11,11 +11,13 @@ import {
   Loader2,
   PackageCheck,
   ReceiptText,
+  RefreshCw,
   Rocket,
   Settings as SettingsIcon,
   ShoppingBag,
   Stethoscope,
   TrendingUp,
+  UploadCloud,
 } from "lucide-react";
 import { useAuth } from "@/_core/useAuth";
 import { trpc } from "@/_core/trpc";
@@ -74,6 +76,151 @@ function HeaderClock() {
   );
 }
 
+function SyncFromLiveButton() {
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [isError, setIsError] = useState(false);
+  const utils = trpc.useUtils();
+
+  const syncMutation = trpc.deployment.syncFromLive.useMutation({
+    onSuccess: async (data) => {
+      setIsError(false);
+      setStatusMessage(data?.message || `Synced ${data?.totalRows ?? 0} rows`);
+      await utils.invalidate();
+      window.location.reload();
+    },
+    onError: (err) => {
+      setIsError(true);
+      setStatusMessage(err.message || "Could not sync from Live database.");
+    },
+  });
+
+  const isLocalhost =
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1");
+
+  if (!isLocalhost) return null;
+
+  function handleSyncFromLive() {
+    if (syncMutation.isPending) return;
+    setStatusMessage(null);
+    setIsError(false);
+    syncMutation.mutate();
+  }
+
+  return (
+    <div className="flex items-center gap-1.5">
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        onClick={handleSyncFromLive}
+        disabled={syncMutation.isPending}
+        title="Pull database rows from Live Supabase into your local PostgreSQL database"
+        className="h-7 gap-1.5 rounded-full border-teal-700/30 bg-background px-2.5 text-[11px] font-semibold text-teal-800 shadow-2xs transition hover:bg-teal-50"
+      >
+        {syncMutation.isPending ? (
+          <>
+            <Loader2 className="size-3.5 animate-spin" />
+            <span>Syncing...</span>
+          </>
+        ) : (
+          <>
+            <RefreshCw className="size-3.5" />
+            <span>Sync from Live</span>
+          </>
+        )}
+      </Button>
+      {statusMessage ? (
+        <span
+          className={cn(
+            "hidden max-w-[160px] truncate text-[10px] font-medium xl:inline",
+            isError ? "text-rose-600" : "text-emerald-700",
+          )}
+          title={statusMessage}
+        >
+          {statusMessage}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function PushDataToLiveButton() {
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [isError, setIsError] = useState(false);
+
+  const pushDataMutation = trpc.deployment.pushLocalToLive.useMutation({
+    onSuccess: (data) => {
+      setIsError(false);
+      setStatusMessage(
+        data?.message || `Pushed ${data?.totalRows ?? 0} rows to Live Supabase`,
+      );
+      window.setTimeout(() => setStatusMessage(null), 6000);
+    },
+    onError: (err) => {
+      setIsError(true);
+      setStatusMessage(err.message || "Could not push local data to Live.");
+    },
+  });
+
+  const isLocalhost =
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1");
+
+  if (!isLocalhost) return null;
+
+  function handlePushDataToLive() {
+    if (pushDataMutation.isPending) return;
+    const confirmed = window.confirm(
+      "Push your local PostgreSQL database rows up to Live Supabase (replacing current live data)?",
+    );
+    if (!confirmed) return;
+
+    setStatusMessage(null);
+    setIsError(false);
+    pushDataMutation.mutate();
+  }
+
+  return (
+    <div className="flex items-center gap-1.5">
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        onClick={handlePushDataToLive}
+        disabled={pushDataMutation.isPending}
+        title="Push local PostgreSQL database rows up to Live Supabase"
+        className="h-7 gap-1.5 rounded-full border-sky-700/30 bg-background px-2.5 text-[11px] font-semibold text-sky-800 shadow-2xs transition hover:bg-sky-50"
+      >
+        {pushDataMutation.isPending ? (
+          <>
+            <Loader2 className="size-3.5 animate-spin" />
+            <span>Pushing DB...</span>
+          </>
+        ) : (
+          <>
+            <UploadCloud className="size-3.5" />
+            <span>Push Data to Live</span>
+          </>
+        )}
+      </Button>
+      {statusMessage ? (
+        <span
+          className={cn(
+            "hidden max-w-[160px] truncate text-[10px] font-medium xl:inline",
+            isError ? "text-rose-600" : "text-emerald-700",
+          )}
+          title={statusMessage}
+        >
+          {statusMessage}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 function LocalGitPushButton() {
   const [status, setStatus] = useState<"idle" | "pushing" | "pushed">("idle");
   const pushToLiveMutation = trpc.deployment.pushToLive.useMutation();
@@ -120,7 +267,7 @@ function LocalGitPushButton() {
       size="sm"
       onClick={handlePushToLive}
       disabled={status === "pushing" || pushToLiveMutation.isPending}
-      title="Commit all local changes and push to GitHub (triggers Vercel deployment)"
+      title="Commit all local changes and push code to GitHub (triggers Vercel deployment)"
       className={cn(
         "h-7 gap-1.5 rounded-full px-2.5 text-[11px] font-semibold shadow-sm transition",
         status === "pushed"
@@ -148,11 +295,6 @@ function LocalGitPushButton() {
   );
 }
 
-/**
- * The app frame: a compact sticky top bar for clinic identity, user greeting, date/time, and account
- * actions, a left-hand vertical navigation column on desktop/tablet, a bottom tab bar on phones,
- * and the main workspace content area.
- */
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { user, logout } = useAuth();
   const meQuery = trpc.auth.me.useQuery(undefined, { staleTime: 5 * 60_000 });
@@ -211,7 +353,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const canGoBack = path !== homeHref;
 
   function handleBack() {
-    // If currently on /patients/:id/register-package, go directly to /patients/:id (never looping)
     const pkgMatch = path.match(/^\/patients\/([^/]+)\/register-package(?:\/|$)/);
     if (pkgMatch?.[1]) {
       const targetPatientUrl = `/patients/${pkgMatch[1]}`;
@@ -223,7 +364,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    // Find the most recent non-transient previous route in our stack
     for (let i = historyStack.length - 2; i >= 0; i -= 1) {
       const candidate = historyStack[i];
       const candidatePath = getCleanPath(candidate);
@@ -234,7 +374,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       }
     }
 
-    // Fallback when on a patient detail page or direct entry without prior non-package history
     if (/^\/patients\/[^/]+$/.test(path)) {
       navigate("/patients", { replace: true });
       return;
@@ -320,7 +459,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen bg-background">
-      {/* ── Top bar ─────────────────────────────────────────────────────── */}
       <header className="no-print sticky top-0 z-30 border-b border-border/70 bg-background/85 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl items-center gap-2 px-3 py-1.5 sm:gap-3 sm:px-5 sm:py-2">
           <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
@@ -364,6 +502,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
+            <SyncFromLiveButton />
+            <PushDataToLiveButton />
             <LocalGitPushButton />
 
             <div className="hidden shrink-0 items-center gap-1 lg:flex">
@@ -384,7 +524,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </header>
 
-      {/* ── Left Column + Content Workspace ─────────────────────────────── */}
       <div className="mx-auto flex w-full max-w-7xl flex-col sm:flex-row sm:items-start">
         <aside
           aria-label="Primary navigation"
@@ -433,7 +572,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </main>
       </div>
 
-      {/* ── Mobile tab bar ──────────────────────────────────────────────── */}
       <nav className="no-print safe-bottom fixed inset-x-0 bottom-0 z-30 border-t border-border/80 bg-background/95 backdrop-blur-md sm:hidden">
         <div className="mx-auto flex max-w-lg items-stretch">
           {tabs.map((t) => {

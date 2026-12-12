@@ -846,6 +846,13 @@ export default function PatientDetail({
     []) as Array<Record<string, any>>;
   const unbilledList = (unbilledQuery.data ?? []) as Array<Record<string, any>>;
   const billsForPkg = (rawData?.bills ?? patientEntity?.bills ?? []) as Array<Record<string, any>>;
+  const receiptsList = (rawData?.receipts ?? patientEntity?.receipts ?? []) as Array<
+    Record<string, any>
+  >;
+  const admissionsList = (rawData?.admissions ?? patientEntity?.admissions ?? []) as Array<
+    Record<string, any>
+  >;
+  const currency = settings.data?.currency ?? "NPR";
 
   const pkgStatus = useMemo(
     () =>
@@ -876,6 +883,29 @@ export default function PatientDetail({
     [packagesList, visitsForPkg, billsForPkg, patientEntity, rawData],
   );
 
+  const visitWiseHistory = useMemo(
+    () =>
+      buildVisitWiseHistory({
+        patient: patientEntity ?? rawData,
+        opdVisits: visitsForPkg,
+        packagesList,
+        admissionsList,
+        billsList: billsForPkg,
+        receiptsList,
+        currency,
+      }),
+    [
+      patientEntity,
+      rawData,
+      visitsForPkg,
+      packagesList,
+      admissionsList,
+      billsForPkg,
+      receiptsList,
+      currency,
+    ],
+  );
+
   const hasIncompleteOpdPackage = packageEval.hasIncompletePackage;
 
   const hasOpdPackage = useMemo(() => {
@@ -901,11 +931,8 @@ export default function PatientDetail({
   }`;
 
   const preStageRaw = String(patientEntity?.stage ?? rawData?.stage ?? "registered");
-  const preAdmissionsList = (rawData?.admissions ?? patientEntity?.admissions ?? []) as Array<
-    Record<string, any>
-  >;
   const preActiveFromList =
-    preAdmissionsList.find((a) => !a.dischargedAt) ?? preAdmissionsList[0] ?? null;
+    admissionsList.find((a) => !a.dischargedAt) ?? admissionsList[0] ?? null;
   const preAdmission = (rawData?.admission ??
     rawData?.activeAdmission ??
     rawData?.currentAdmission ??
@@ -1101,7 +1128,6 @@ export default function PatientDetail({
     );
   }
 
-  const currency = settings.data?.currency ?? "NPR";
   const resolvedId = String(patient.id ?? patientId);
   const fullName = String(patient.fullName ?? patient.name ?? queryNameFallback ?? "Unnamed patient");
   const code = String(patient.code ?? "");
@@ -1110,7 +1136,6 @@ export default function PatientDetail({
   const stageMeta = STAGE_META[stage];
   const showStageBadge = stage !== "discharged";
 
-  const admissionsList = (raw?.admissions ?? patient.admissions ?? []) as Array<Record<string, any>>;
   const activeFromList =
     admissionsList.find((a) => !a.dischargedAt) ?? admissionsList[0] ?? null;
   const admission = (raw?.admission ??
@@ -1123,7 +1148,7 @@ export default function PatientDetail({
   const canShowCompleteOpdBill = canAct && stage === "opd" && !hasAdmission;
 
   const bills = billsForPkg;
-  const receipts = (raw?.receipts ?? patient.receipts ?? []) as Array<Record<string, any>>;
+  const receipts = receiptsList;
   const opdVisits = visitsForPkg;
   const opdFeeTotal = Number(raw?.opdFeeTotal ?? patient.opdFeeTotal ?? 0);
 
@@ -1132,20 +1157,6 @@ export default function PatientDetail({
     opdVisits.length > 0 ||
     hasOpdPackage ||
     opdFeeTotal > 0;
-
-  const visitWiseHistory = useMemo(
-    () =>
-      buildVisitWiseHistory({
-        patient: patient ?? raw,
-        opdVisits,
-        packagesList,
-        admissionsList,
-        billsList: bills,
-        receiptsList: receipts,
-        currency,
-      }),
-    [patient, raw, opdVisits, packagesList, admissionsList, bills, receipts, currency],
-  );
 
   const billsSum = bills.reduce((sum, b) => sum + Number(b.total ?? 0), 0);
   const receiptsSum = receipts.reduce((sum, r) => sum + Number(r.amount ?? 0), 0);
