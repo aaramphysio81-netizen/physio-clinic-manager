@@ -5,6 +5,7 @@ import {
   Clock,
   FileText,
   Loader2,
+  PackageCheck,
   PackagePlus,
   Pencil,
   Plus,
@@ -17,7 +18,6 @@ import { trpc } from "@/_core/trpc";
 import { useAuth } from "@/_core/useAuth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { cn } from "@/lib/utils";
 import { EmptyState, ErrorState, Pill, SkeletonList } from "@/components/clinic/ui";
 import {
   AdmitDialog,
@@ -26,11 +26,12 @@ import {
   OpdDialog,
   VISITOR_FOOD_TAG,
 } from "@/components/clinic/actions";
+import { evaluateOpdPackageCompletion } from "@/lib/opdPackageCompletion";
+import { buildVisitWiseHistory, type VisitHistoryGroup } from "@/lib/visitWiseHistory";
 import {
   PAYMENT_LABEL,
   STAGE_META,
   formatDate,
-  formatDateTime,
   getPatientPackageStatus,
   money,
   round2,
@@ -63,6 +64,282 @@ function isSafeNonPopupReturnPath(candidate: string | null | undefined): string 
   if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return null;
   if (/\/register-package(?:\/|\?|$)/.test(trimmed)) return null;
   return trimmed;
+}
+
+function VisitDetailModal({
+  visit,
+  patientId,
+  patientName,
+  currency,
+  onClose,
+}: {
+  visit: VisitHistoryGroup | null;
+  patientId: string;
+  patientName: string;
+  currency: string;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    if (!visit) return;
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [visit, onClose]);
+
+  if (!visit) return null;
+
+  const billed = Number(visit.visitBilledTotal ?? 0);
+  const received = Number(visit.visitReceivedTotal ?? 0);
+  const due = Math.max(0, billed - received);
+  const packages = Array.isArray(visit.packages) ? visit.packages : [];
+  const sessions = Array.isArray(visit.sessions) ? visit.sessions : [];
+  const bills = Array.isArray(visit.bills) ? visit.bills : [];
+  const receipts = Array.isArray(visit.receipts) ? visit.receipts : [];
+  const details = Array.isArray(visit.details) ? visit.details : [];
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Visit-${visit.visitNumber} details`}
+      onClick={onClose}
+    >
+      <div
+        className="max-h-[85vh] w-full max-w-lg overflow-hidden rounded-2xl border bg-card shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-2 border-b px-4 py-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <h3 className="font-display text-sm font-bold sm:text-base">
+                Visit-{visit.visitNumber}
+              </h3>
+              <Pill
+                tone={
+                  visit.statusLabel === "Completed" || visit.statusLabel === "Discharged"
+                    ? "success"
+                    : "warning"
+                }
+                className="px-1.5 py-0 text-[0.6rem]"
+              >
+                {visit.statusLabel}
+              </Pill>
+            </div>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {patientName} · Start: {visit.startAt ? formatDate(visit.startAt) : "—"} · End:{" "}
+              {visit.endAt ? formatDate(visit.endAt) : "In progress"}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close visit details"
+            className="rounded-lg p-1 text-muted-foreground hover:bg-secondary"
+          >
+            <X className="size-4" />
+          </button>
+        </div>
+
+        <div className="max-h-[62vh] space-y-3 overflow-y-auto px-4 py-3 text-xs">
+          <div className="grid grid-cols-3 divide-x divide-border rounded-xl border bg-secondary/20 text-center">
+            <div className="px-2 py-1.5">
+              <p className="text-[0.6rem] font-bold tracking-wider text-muted-foreground uppercase">
+                Visit billed
+              </p>
+              <p className="mt-0.5 font-bold tabular-nums">{money(billed, currency)}</p>
+            </div>
+            <div className="px-2 py-1.5">
+              <p className="text-[0.6rem] font-bold tracking-wider text-muted-foreground uppercase">
+                Visit received
+              </p>
+              <p className="mt-0.5 font-bold text-emerald-700 tabular-nums">
+                {money(received, currency)}
+              </p>
+            </div>
+            <div className="px-2 py-1.5">
+              <p className="text-[0.6rem] font-bold tracking-wider text-muted-foreground uppercase">
+                Visit due
+              </p>
+              <p className="mt-0.5 font-bold text-rose-600 tabular-nums">
+                {money(due, currency)}
+              </p>
+            </div>
+          </div>
+
+          {packages.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[0.65rem] font-bold tracking-wider text-muted-foreground uppercase">
+                Packages
+              </p>
+              {packages.map((pkg, idx) => (
+                <div
+                  key={`${pkg.name}-${idx}`}
+                  className="flex items-center justify-between gap-2 rounded-lg border bg-secondary/15 px-2.5 py-1.5"
+                >
+                  <div>
+                    <p className="font-semibold">{pkg.name}</p>
+                    <p className="text-[0.68rem] text-muted-foreground">
+                      {pkg.daysCompleted} / {pkg.totalDays} days ·{" "}
+                      {pkg.daysRemaining === 0
+                        ? "0 days left"
+                        : `${pkg.daysRemaining} ${pkg.daysRemaining === 1 ? "day" : "days"} left`}
+                    </p>
+                  </div>
+                  <Pill
+                    tone={pkg.isCompleted ? "success" : "warning"}
+                    className="px-1.5 py-0 text-[0.58rem]"
+                  >
+                    {pkg.statusText}
+                  </Pill>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {visit.admissionInfo && (
+            <div className="space-y-1 rounded-lg border bg-secondary/15 px-2.5 py-2">
+              <p className="text-[0.65rem] font-bold tracking-wider text-muted-foreground uppercase">
+                IPD stay
+              </p>
+              <p className="font-semibold">
+                {visit.admissionInfo.roomLabel} · {visit.admissionInfo.days}{" "}
+                {visit.admissionInfo.days === 1 ? "day" : "days"}
+              </p>
+              <p className="text-[0.68rem] text-muted-foreground">
+                Room: {money(visit.admissionInfo.ratePerDay, currency)}/day
+                {visit.admissionInfo.foodIncluded
+                  ? ` · Food: ${money(visit.admissionInfo.foodRatePerDay, currency)}/day`
+                  : ""}
+              </p>
+              {visit.admissionInfo.notes && (
+                <p className="text-[0.68rem] text-foreground/85">{visit.admissionInfo.notes}</p>
+              )}
+            </div>
+          )}
+
+          {sessions.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[0.65rem] font-bold tracking-wider text-muted-foreground uppercase">
+                OPD visits & services
+              </p>
+              {sessions.map((s, idx) => (
+                <div
+                  key={idx}
+                  className="flex items-start justify-between gap-2 rounded-lg border bg-secondary/15 px-2.5 py-1.5"
+                >
+                  <div>
+                    <p className="font-semibold">{s.label}</p>
+                    <p className="text-[0.68rem] text-muted-foreground">
+                      {s.date ? formatDate(s.date) : ""}
+                      {s.date && s.meta ? " · " : ""}
+                      {s.meta ?? ""}
+                    </p>
+                  </div>
+                  {s.amount != null && s.amount > 0 && (
+                    <span className="font-semibold tabular-nums">
+                      {money(s.amount, currency)}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {bills.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[0.65rem] font-bold tracking-wider text-muted-foreground uppercase">
+                Bills
+              </p>
+              {bills.map((b, idx) => (
+                <div
+                  key={`${b.billNo}-${idx}`}
+                  className="flex items-center justify-between gap-2 rounded-lg border bg-secondary/15 px-2.5 py-1.5"
+                >
+                  <div>
+                    <p className="font-semibold">
+                      {b.billNo} · {money(b.total, currency)}
+                    </p>
+                    <p className="text-[0.68rem] text-muted-foreground">
+                      {b.issuedAt ? formatDate(b.issuedAt) : ""}
+                    </p>
+                  </div>
+                  {b.id && (
+                    <Button asChild size="sm" variant="outline" className="h-6 px-2 text-[0.62rem]">
+                      <Link to={`/patients/${patientId}/bill/${b.id}`} onClick={onClose}>
+                        View bill
+                      </Link>
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {receipts.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[0.65rem] font-bold tracking-wider text-muted-foreground uppercase">
+                Receipts
+              </p>
+              {receipts.map((r, idx) => (
+                <div
+                  key={r.id ?? idx}
+                  className="flex items-center justify-between gap-2 rounded-lg border bg-secondary/15 px-2.5 py-1.5"
+                >
+                  <div>
+                    <p className="font-semibold">
+                      {money(r.amount, currency)} ({r.method})
+                    </p>
+                    <p className="text-[0.68rem] text-muted-foreground">
+                      {r.receivedAt ? formatDate(r.receivedAt) : ""}
+                      {r.receivedAt && r.note ? " · " : ""}
+                      {r.note ?? ""}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {packages.length === 0 &&
+            !visit.admissionInfo &&
+            sessions.length === 0 &&
+            bills.length === 0 &&
+            receipts.length === 0 &&
+            details.length > 0 && (
+              <div className="space-y-1">
+                <p className="text-[0.65rem] font-bold tracking-wider text-muted-foreground uppercase">
+                  Recorded entries
+                </p>
+                <ul className="space-y-1 rounded-lg border bg-secondary/15 px-3 py-2">
+                  {details.map((line, idx) => (
+                    <li key={idx} className="text-foreground/90">
+                      {line}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+          {details.length === 0 && (
+            <p className="py-4 text-center text-muted-foreground">
+              No additional entries recorded in this visit.
+            </p>
+          )}
+        </div>
+
+        <div className="flex justify-end border-t bg-muted/30 px-4 py-2">
+          <Button type="button" size="sm" className="h-7 rounded-lg text-xs" onClick={onClose}>
+            Close
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function EditPatientModal({
@@ -503,11 +780,13 @@ export default function PatientDetail({
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
 
   const [dialog, setDialog] = useState<DialogState>(null);
+  const [selectedVisit, setSelectedVisit] = useState<VisitHistoryGroup | null>(null);
   const [dismissedPackageRoute, setDismissedPackageRoute] = useState(false);
 
   useEffect(() => {
     setDismissedPackageRoute(false);
     setDialog(null);
+    setSelectedVisit(null);
   }, [rawLocationParts[0], searchStr, autoOpenPackage]);
 
   const deletePatient = trpc.patients.delete.useMutation({
@@ -566,6 +845,7 @@ export default function PatientDetail({
     patientEntity?.opdPackages ??
     []) as Array<Record<string, any>>;
   const unbilledList = (unbilledQuery.data ?? []) as Array<Record<string, any>>;
+  const billsForPkg = (rawData?.bills ?? patientEntity?.bills ?? []) as Array<Record<string, any>>;
 
   const pkgStatus = useMemo(
     () =>
@@ -576,6 +856,27 @@ export default function PatientDetail({
       ),
     [packagesList, visitsForPkg, patientEntity?.registeredAt],
   );
+
+  const packageEval = useMemo(
+    () =>
+      evaluateOpdPackageCompletion({
+        packagesList,
+        visitsList: visitsForPkg,
+        billsList: billsForPkg,
+        fallbackStartDate: patientEntity?.registeredAt,
+        flags: {
+          opdCompleted: Boolean(patientEntity?.opdCompleted ?? rawData?.opdCompleted),
+          opdBilled: Boolean(patientEntity?.opdBilled ?? rawData?.opdBilled),
+          packageCompleted: Boolean(
+            patientEntity?.packageCompleted ?? rawData?.packageCompleted,
+          ),
+          stage: String(patientEntity?.stage ?? rawData?.stage ?? ""),
+        },
+      }),
+    [packagesList, visitsForPkg, billsForPkg, patientEntity, rawData],
+  );
+
+  const hasIncompleteOpdPackage = packageEval.hasIncompletePackage;
 
   const hasOpdPackage = useMemo(() => {
     const fromPackages = packagesList.length > 0 || Boolean(pkgStatus.activePackageName);
@@ -589,7 +890,7 @@ export default function PatientDetail({
         item.itemType === "package" || isMultiDayPackageText(String(item.itemName ?? "")),
     );
     return fromPackages || fromVisits || fromUnbilled;
-  }, [packagesList, pkgStatus.activePackageName, visitsForPkg, unbilledList]);
+  }, [packagesList.length, pkgStatus.activePackageName, visitsForPkg, unbilledList]);
 
   const resolvedIdForBack = String(patientEntity?.id ?? patientId);
   const resolvedNameForBack = String(
@@ -614,11 +915,60 @@ export default function PatientDetail({
     preStageRaw.trim().toLowerCase() === "ipd" ||
     Boolean(preAdmission && (preStageRaw === "ipd" || !preAdmission.dischargedAt));
 
-  const effectiveDialog: DialogState =
-    dialog ??
-    (isRegisterPackageRoute && canAct && !dismissedPackageRoute
-      ? { kind: "opd", selectPackageFirst: !isAdmittedOrIpd }
-      : null);
+  const shouldBlockNewOpdPackage = hasIncompleteOpdPackage && !isAdmittedOrIpd;
+  const shouldBlockAdmitIpd = hasIncompleteOpdPackage;
+
+  function exitTransientPackageRoute() {
+    setDismissedPackageRoute(true);
+    if (
+      typeof window !== "undefined" &&
+      resolvedIdForBack &&
+      /\/patients\/[^/]+\/register-package(?:\/|$)/.test(window.location.pathname)
+    ) {
+      const cleanPatientUrl = `/patients/${resolvedIdForBack}`;
+      window.history.replaceState(null, "", cleanPatientUrl);
+      navigate(cleanPatientUrl);
+    }
+  }
+
+  useEffect(() => {
+    if (isRegisterPackageRoute && shouldBlockNewOpdPackage && resolvedIdForBack) {
+      setDismissedPackageRoute(true);
+      setDialog(null);
+      if (
+        typeof window !== "undefined" &&
+        /\/patients\/[^/]+\/register-package(?:\/|$)/.test(window.location.pathname)
+      ) {
+        const cleanPatientUrl = `/patients/${resolvedIdForBack}`;
+        window.history.replaceState(null, "", cleanPatientUrl);
+        navigate(cleanPatientUrl);
+      }
+    }
+  }, [isRegisterPackageRoute, shouldBlockNewOpdPackage, resolvedIdForBack, navigate]);
+
+  const effectiveDialog: DialogState = useMemo(() => {
+    const candidate =
+      dialog ??
+      (isRegisterPackageRoute && canAct && !dismissedPackageRoute
+        ? { kind: "opd" as const, selectPackageFirst: !isAdmittedOrIpd }
+        : null);
+
+    if (candidate?.kind === "opd" && candidate.selectPackageFirst && shouldBlockNewOpdPackage) {
+      return null;
+    }
+    if (candidate?.kind === "admit" && shouldBlockAdmitIpd) {
+      return null;
+    }
+    return candidate;
+  }, [
+    dialog,
+    isRegisterPackageRoute,
+    canAct,
+    dismissedPackageRoute,
+    isAdmittedOrIpd,
+    shouldBlockNewOpdPackage,
+    shouldBlockAdmitIpd,
+  ]);
 
   const editInitialData = useMemo<EditablePatientFields>(
     () => ({
@@ -651,25 +1001,17 @@ export default function PatientDetail({
 
   function handleNewOpdIpdPackage() {
     if (!resolvedIdForBack) return;
+    if (shouldBlockNewOpdPackage) return;
     setDismissedPackageRoute(false);
-    // Block OPD package selection mode when admitted in IPD; open services-only mode instead
     setDialog({ kind: "opd", selectPackageFirst: !isAdmittedOrIpd });
     if (!isAdmittedOrIpd && typeof window !== "undefined") {
       window.history.replaceState(null, "", registerPackageUrl);
     }
   }
 
-  function exitTransientPackageRoute() {
-    setDismissedPackageRoute(true);
-    if (
-      typeof window !== "undefined" &&
-      resolvedIdForBack &&
-      /\/patients\/[^/]+\/register-package(?:\/|$)/.test(window.location.pathname)
-    ) {
-      const cleanPatientUrl = `/patients/${resolvedIdForBack}`;
-      window.history.replaceState(null, "", cleanPatientUrl);
-      navigate(cleanPatientUrl);
-    }
+  function handleAdmitIpd() {
+    if (shouldBlockAdmitIpd) return;
+    setDialog({ kind: "admit" });
   }
 
   function handleCloseOpdDialog() {
@@ -780,7 +1122,7 @@ export default function PatientDetail({
   const hasAdmission = Boolean(admission && (stage === "ipd" || !admission.dischargedAt));
   const canShowCompleteOpdBill = canAct && stage === "opd" && !hasAdmission;
 
-  const bills = (raw?.bills ?? patient.bills ?? []) as Array<Record<string, any>>;
+  const bills = billsForPkg;
   const receipts = (raw?.receipts ?? patient.receipts ?? []) as Array<Record<string, any>>;
   const opdVisits = visitsForPkg;
   const opdFeeTotal = Number(raw?.opdFeeTotal ?? patient.opdFeeTotal ?? 0);
@@ -791,82 +1133,19 @@ export default function PatientDetail({
     hasOpdPackage ||
     opdFeeTotal > 0;
 
-  const rawHistory = (raw?.history ??
-    raw?.events ??
-    raw?.timeline ??
-    raw?.logs ??
-    patient.history ??
-    []) as Array<Record<string, any>>;
-
-  const history =
-    rawHistory.length > 0
-      ? rawHistory
-      : [
-          ...receipts.map((r) => ({
-            id: `receipt-${r.id}`,
-            title: `Receipt recorded (${money(Number(r.amount ?? 0), currency)})`,
-            subtitle: [r.method, r.reference].filter(Boolean).join(" · "),
-            occurredAt: r.receivedAt ?? r.createdAt,
-          })),
-          ...bills.map((b) => ({
-            id: `bill-${b.id}`,
-            title: `Bill ${b.billNo ?? b.billNumber ?? ""} issued (${money(Number(b.total ?? 0), currency)})`,
-            subtitle: b.billType ? String(b.billType).toUpperCase() : undefined,
-            occurredAt: b.issuedAt ?? b.createdAt,
-          })),
-          ...opdVisits.map((v, idx) => {
-            const visitDate =
-              v.visitDate ?? v.visitedAt ?? v.date ?? v.performedAt ?? v.createdAt ?? patient.registeredAt;
-            const visitCharge = Number(v.fee ?? v.amount ?? v.charge ?? v.total ?? 0);
-            const rawSvcNames = Array.isArray(v.serviceNames)
-              ? v.serviceNames.map((s: unknown) => String(s).trim()).filter(Boolean)
-              : [];
-            const filteredSvcNames = v.packageName
-              ? rawSvcNames.filter(
-                  (name: string) => name.toLowerCase() !== String(v.packageName).trim().toLowerCase(),
-                )
-              : rawSvcNames;
-            const servicesSummary =
-              filteredSvcNames.length > 0 ? `Services: ${filteredSvcNames.join(", ")}` : null;
-
-            const subParts = [
-              v.packageName ? `Package: ${v.packageName}` : null,
-              servicesSummary,
-              visitCharge > 0 ? money(visitCharge, currency) : null,
-              v.treatmentNotes ?? v.notes ?? v.remarks ?? v.treatment ?? null,
-            ].filter(Boolean);
-            return {
-              id: `opd-${v.id ?? idx}`,
-              title: v.packageName
-                ? `OPD visit · ${v.packageName}`
-                : filteredSvcNames.length > 0
-                  ? `OPD visit · ${filteredSvcNames.join(", ")}`
-                  : "OPD visit logged",
-              subtitle: subParts.join(" · ") || undefined,
-              occurredAt: visitDate,
-            };
-          }),
-          ...admissionsList.map((adm, idx) => ({
-            id: `admit-${adm.id ?? idx}`,
-            title: "Admitted to IPD",
-            subtitle: adm.bedWard ? `Bed/ward: ${adm.bedWard}` : undefined,
-            occurredAt: adm.admittedAt ?? adm.createdAt,
-          })),
-          ...(patient.registeredAt
-            ? [
-                {
-                  id: `reg-${resolvedId}`,
-                  title: "Patient registered",
-                  subtitle: code || undefined,
-                  occurredAt: patient.registeredAt,
-                },
-              ]
-            : []),
-        ].sort((a, b) => {
-          const ta = a.occurredAt ? new Date(a.occurredAt).getTime() : 0;
-          const tb = b.occurredAt ? new Date(b.occurredAt).getTime() : 0;
-          return tb - ta;
-        });
+  const visitWiseHistory = useMemo(
+    () =>
+      buildVisitWiseHistory({
+        patient: patient ?? raw,
+        opdVisits,
+        packagesList,
+        admissionsList,
+        billsList: bills,
+        receiptsList: receipts,
+        currency,
+      }),
+    [patient, raw, opdVisits, packagesList, admissionsList, bills, receipts, currency],
+  );
 
   const billsSum = bills.reduce((sum, b) => sum + Number(b.total ?? 0), 0);
   const receiptsSum = receipts.reduce((sum, r) => sum + Number(r.amount ?? 0), 0);
@@ -914,7 +1193,8 @@ export default function PatientDetail({
               type="button"
               variant="outline"
               size="sm"
-              className="h-6 gap-1 px-2 text-[0.68rem]"
+              disabled={shouldBlockNewOpdPackage}
+              className="h-6 gap-1 px-2 text-[0.68rem] disabled:cursor-not-allowed disabled:opacity-50"
               onClick={handleNewOpdIpdPackage}
             >
               <PackagePlus className="size-3" /> New OPD / IPD package
@@ -947,8 +1227,14 @@ export default function PatientDetail({
               type="button"
               variant="outline"
               size="sm"
-              className="h-6 gap-1 px-2 text-[0.68rem]"
-              onClick={() => setDialog({ kind: "admit" })}
+              disabled={shouldBlockAdmitIpd}
+              title={
+                shouldBlockAdmitIpd
+                  ? "Complete the OPD package and issue OPD bill before admitting to IPD"
+                  : "Admit IPD"
+              }
+              className="h-6 gap-1 px-2 text-[0.68rem] disabled:cursor-not-allowed disabled:opacity-50"
+              onClick={handleAdmitIpd}
             >
               <Plus className="size-3" /> Admit IPD
             </Button>
@@ -1074,6 +1360,62 @@ export default function PatientDetail({
                 >
                   <ReceiptText className="size-3" /> Discharge & issue bill
                 </Button>
+              </div>
+            </section>
+          )}
+
+          {packageEval.items.length > 0 && (
+            <section className="card-soft rounded-xl border bg-card px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="flex items-center gap-1.5 font-display text-[clamp(0.76rem,0.2vw+0.7rem,0.86rem)] font-bold">
+                  <PackageCheck className="size-3.5 text-muted-foreground" /> OPD packages
+                </h2>
+                <span className="text-[0.6rem] text-muted-foreground">
+                  Completed only after all days & OPD bill issued
+                </span>
+              </div>
+
+              <div className="mt-1.5 space-y-1.5">
+                {packageEval.items.map((pkg) => (
+                  <div
+                    key={pkg.key}
+                    className="rounded-lg border border-border/70 bg-secondary/20 px-2.5 py-1.5 text-[0.64rem]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-bold text-foreground">{pkg.name}</span>
+                      <Pill
+                        tone={
+                          pkg.isCompleted
+                            ? "success"
+                            : pkg.awaitingOpdBill || pkg.status === "expiring"
+                              ? "warning"
+                              : "info"
+                        }
+                        className="px-1.5 py-0 text-[0.55rem]"
+                      >
+                        {pkg.isCompleted
+                          ? "Completed"
+                          : pkg.awaitingOpdBill
+                            ? "Pending OPD bill"
+                            : pkg.status === "expiring"
+                              ? "Expiring"
+                              : "In progress"}
+                      </Pill>
+                    </div>
+                    <div className="mt-1 flex items-center justify-between gap-2 text-[0.6rem] tabular-nums">
+                      <span className="text-muted-foreground">
+                        {pkg.daysCompleted} / {pkg.totalDays} days completed
+                      </span>
+                      <span className="font-semibold text-foreground">
+                        {pkg.allDaysCompleted
+                          ? "0 days remaining"
+                          : pkg.daysRemaining === 1
+                            ? "1 day remaining"
+                            : `${pkg.daysRemaining} days remaining`}
+                      </span>
+                    </div>
+                  </div>
+                ))}
               </div>
             </section>
           )}
@@ -1302,45 +1644,64 @@ export default function PatientDetail({
           <section className="card-soft rounded-xl border bg-card px-3 py-2">
             <div className="flex items-center justify-between gap-2">
               <h2 className="flex items-center gap-1.5 font-display text-[clamp(0.76rem,0.2vw+0.7rem,0.86rem)] font-bold">
-                <Clock className="size-3.5 text-muted-foreground" /> History
+                <Clock className="size-3.5 text-muted-foreground" /> History ({visitWiseHistory.length})
               </h2>
               <span className="text-[0.6rem] text-muted-foreground">
-                Everything that happened, newest first.
+                Click a visit for details · newest first
               </span>
             </div>
 
-            {history.length === 0 ? (
+            {visitWiseHistory.length === 0 ? (
               <p className="mt-1 text-[0.66rem] text-muted-foreground">No history yet.</p>
             ) : (
-              <ol className="mt-1.5 space-y-1 text-[0.64rem]">
-                {history.map((item, idx) => (
-                  <li
-                    key={item.id ?? idx}
-                    className={cn(
-                      "flex items-center justify-between gap-3 rounded-md px-2 py-1",
-                      idx % 2 === 0 ? "bg-secondary/35" : "bg-transparent",
-                    )}
+              <div className="mt-1.5 space-y-1.5">
+                {visitWiseHistory.map((visit) => (
+                  <button
+                    key={`visit-${visit.visitNumber}`}
+                    type="button"
+                    onClick={() => setSelectedVisit(visit)}
+                    className="w-full rounded-lg border border-border/70 bg-secondary/20 px-2.5 py-1.5 text-left text-[0.64rem] transition hover:border-primary/40 hover:bg-secondary/35 focus:ring-2 focus:ring-primary/30 focus:outline-none"
                   >
-                    <div className="min-w-0 flex-1">
-                      <span className="font-bold">
-                        {idx + 1}. {item.title}
-                      </span>
-                      {item.subtitle && (
-                        <span className="ml-2 text-[0.6rem] text-muted-foreground">
-                          {item.subtitle}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-bold text-foreground">
+                          Visit-{visit.visitNumber}
                         </span>
-                      )}
+                        <Pill
+                          tone={
+                            visit.statusLabel === "Completed" ||
+                            visit.statusLabel === "Discharged"
+                              ? "success"
+                              : "warning"
+                          }
+                          className="px-1.5 py-0 text-[0.55rem]"
+                        >
+                          {visit.statusLabel}
+                        </Pill>
+                        <span className="text-[0.58rem] font-medium text-teal-700 underline">
+                          Details
+                        </span>
+                      </div>
+                      <span className="text-[0.58rem] text-muted-foreground tabular-nums">
+                        Start: {visit.startAt ? formatDate(visit.startAt) : "—"} · End:{" "}
+                        {visit.endAt ? formatDate(visit.endAt) : "In progress"}
+                      </span>
                     </div>
-                    <span className="shrink-0 text-[0.58rem] text-muted-foreground tabular-nums">
-                      {formatDateTime(item.occurredAt)}
-                    </span>
-                  </li>
+                  </button>
                 ))}
-              </ol>
+              </div>
             )}
           </section>
         </div>
       </div>
+
+      <VisitDetailModal
+        visit={selectedVisit}
+        patientId={resolvedId}
+        patientName={fullName}
+        currency={currency}
+        onClose={() => setSelectedVisit(null)}
+      />
 
       {canAct && effectiveDialog?.kind === "edit_patient" && (
         <EditPatientModal
@@ -1361,6 +1722,7 @@ export default function PatientDetail({
           isAdmitted={hasAdmission || stage === "ipd"}
           selectPackageFirst={
             !(hasAdmission || stage === "ipd") &&
+            !shouldBlockNewOpdPackage &&
             (effectiveDialog.selectPackageFirst ??
               (stage === "registered" || isRegisterPackageRoute || autoOpenPackage))
           }
@@ -1382,7 +1744,7 @@ export default function PatientDetail({
           }}
         />
       )}
-      {canAct && effectiveDialog?.kind === "admit" && (
+      {canAct && !shouldBlockAdmitIpd && effectiveDialog?.kind === "admit" && (
         <AdmitDialog
           open
           onClose={() => setDialog(null)}

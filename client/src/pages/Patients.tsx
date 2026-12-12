@@ -7,6 +7,7 @@ import { useAuth } from "@/_core/useAuth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { EmptyState, ErrorState, Pill, SkeletonList } from "@/components/clinic/ui";
+import { evaluateOpdPackageCompletion } from "@/lib/opdPackageCompletion";
 import { buildRegisterPackageHref } from "@/lib/patientLinks";
 import { STAGE_META, STAGES, formatDate, money, type Stage } from "@shared/clinic";
 import { canPerformActivity } from "@shared/constants";
@@ -71,6 +72,31 @@ function hasActiveAdmissionRecord(patient: Record<string, any>): boolean {
   return false;
 }
 
+function hasIncompleteOpdPackageForPatient(patient: Record<string, any>): boolean {
+  const packagesList = (patient.opdPackages ?? patient.packages ?? []) as Array<
+    Record<string, any>
+  >;
+  const visitsList = (patient.opdVisits ?? patient.visits ?? []) as Array<
+    Record<string, any>
+  >;
+  const billsList = (patient.bills ?? []) as Array<Record<string, any>>;
+
+  const evalSummary = evaluateOpdPackageCompletion({
+    packagesList,
+    visitsList,
+    billsList,
+    fallbackStartDate: patient.registeredAt,
+    flags: {
+      opdCompleted: Boolean(patient.opdCompleted),
+      opdBilled: Boolean(patient.opdBilled),
+      packageCompleted: Boolean(patient.packageCompleted),
+      stage: String(patient.stage ?? ""),
+    },
+  });
+
+  return evalSummary.hasIncompletePackage;
+}
+
 function resolveEffectiveStage(patient: Record<string, any>): Stage {
   const hasActiveIpd = hasActiveAdmissionRecord(patient);
   if (hasActiveIpd) {
@@ -80,11 +106,12 @@ function resolveEffectiveStage(patient: Record<string, any>): Stage {
   const rawStage = String(patient.stage ?? "").trim().toLowerCase();
   const baseStage: Stage = rawStage in STAGE_META ? (rawStage as Stage) : "registered";
 
-  // If an OPD bill was already issued and the patient is not admitted in IPD,
-  // treat them as discharged rather than leaving them lingering in active OPD.
+  // If an OPD bill was already issued and the patient is not admitted in IPD
+  // and has no incomplete OPD package, treat them as discharged.
   const billedTotal = Number(patient.billedTotal ?? 0);
   const opdFeeTotal = Number(patient.opdFeeTotal ?? 0);
-  if (baseStage === "opd" && (billedTotal > 0 || opdFeeTotal > 0)) {
+  const hasIncompletePkg = hasIncompleteOpdPackageForPatient(patient);
+  if (baseStage === "opd" && !hasIncompletePkg && (billedTotal > 0 || opdFeeTotal > 0)) {
     return "discharged";
   }
 
@@ -136,10 +163,17 @@ export default function Patients() {
 
   const patientsWithStage = useMemo(() => {
     const list = patientsQuery.data ?? [];
-    return list.map((patient) => ({
-      patient,
-      effectiveStage: resolveEffectiveStage(patient as Record<string, any>),
-    }));
+    return list.map((patient) => {
+      const record = patient as Record<string, any>;
+      const effectiveStage = resolveEffectiveStage(record);
+      const hasIncompletePkg = hasIncompleteOpdPackageForPatient(record);
+      const blockRegisterPackage = hasIncompletePkg && effectiveStage !== "ipd";
+      return {
+        patient,
+        effectiveStage,
+        blockRegisterPackage,
+      };
+    });
   }, [patientsQuery.data]);
 
   const stageCounts = useMemo(() => {
@@ -175,7 +209,11 @@ export default function Patients() {
           String(patient.phone ?? "").toLowerCase().includes(normalizedSearch)
         );
       })
-      .map(({ patient, effectiveStage }) => ({ patient, effectiveStage }));
+      .map(({ patient, effectiveStage, blockRegisterPackage }) => ({
+        patient,
+        effectiveStage,
+        blockRegisterPackage,
+      }));
   }, [patientsWithStage, stageFilter, queryText]);
 
   if (patientsQuery.isLoading) {
@@ -262,7 +300,7 @@ export default function Patients() {
         />
       ) : (
         <div className="divide-y rounded-xl border bg-card">
-          {filteredPatients.map(({ patient, effectiveStage }) => {
+          {filteredPatients.map(({ patient, effectiveStage, blockRegisterPackage }) => {
             const meta = STAGE_META[effectiveStage];
             const registerPackageHref = buildRegisterPackageHref({
               patientId: String(patient.id),
@@ -302,10 +340,27 @@ export default function Patients() {
                     </p>
                   </div>
                   {canAct && (
-                    <Button asChild size="sm" variant="outline" className="h-6 gap-1 px-2 text-xs">
-                      <Link to={registerPackageHref}>
-                        <PackagePlus className="size-3" /> Register package
-                      </Link>
+                    <Button
+                      asChild={!blockRegisterPackage}
+                      disabled={blockRegisterPackage}
+                      size="sm"
+                      variant="outline"
+                      title={
+                        blockRegisterPackage
+                          ? "Complete all days and issue OPD bill before registering a new package"
+                          : "Register package"
+                      }
+                      className="h-6 gap-1 px-2 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {blockRegisterPackage ? (
+                        <span className="inline-flex items-center gap-1">
+                          <PackagePlus className="size-3" /> Register package
+                        </span>
+                      ) : (
+                        <Link to={registerPackageHref}>
+                          <PackagePlus className="size-3" /> Register package
+                        </Link>
+                      )}
                     </Button>
                   )}
                   <Button asChild size="sm" variant="outline" className="h-6 px-2 text-xs">

@@ -1,4 +1,4 @@
-// File: src/pages/ClinicBoard.tsx (or wherever ClinicBoard lives)
+// File: src/pages/ClinicBoard.tsx
 import { useMemo, useState } from "react";
 import { Link, useLocation } from "wouter";
 import {
@@ -25,6 +25,7 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { ErrorState, PageHeader, Pill, SkeletonList } from "@/components/clinic/ui";
 import { AdmitDialog, DischargeDialog, OpdDialog } from "@/components/clinic/actions";
+import { evaluateOpdPackageCompletion } from "@/lib/opdPackageCompletion";
 import { buildRegisterPackageHref } from "@/lib/patientLinks";
 import {
   STAGE_META,
@@ -57,8 +58,12 @@ type PackageReportRow = {
   daysCompleted: number;
   totalDays: number;
   daysRemaining: number;
-  status: "active" | "expiring" | "completed" | string;
+  status: "active" | "expiring" | "awaiting_opd_bill" | "completed" | string;
   lastVisitAt?: string | null;
+  opdCompleted?: boolean;
+  opdBilled?: boolean;
+  packageCompleted?: boolean;
+  billId?: string | null;
 };
 
 type ServiceBreakdownItem = {
@@ -147,6 +152,31 @@ function getStageMeta(stage: string | null | undefined) {
   return STAGE_META.registered;
 }
 
+function hasIncompleteOpdPackageForPatient(patient: Record<string, any>): boolean {
+  const packagesList = (patient.opdPackages ?? patient.packages ?? []) as Array<
+    Record<string, any>
+  >;
+  const visitsList = (patient.opdVisits ?? patient.visits ?? []) as Array<
+    Record<string, any>
+  >;
+  const billsList = (patient.bills ?? []) as Array<Record<string, any>>;
+
+  const evalSummary = evaluateOpdPackageCompletion({
+    packagesList,
+    visitsList,
+    billsList,
+    fallbackStartDate: patient.registeredAt,
+    flags: {
+      opdCompleted: Boolean(patient.opdCompleted),
+      opdBilled: Boolean(patient.opdBilled),
+      packageCompleted: Boolean(patient.packageCompleted),
+      stage: String(patient.stage ?? ""),
+    },
+  });
+
+  return evalSummary.hasIncompletePackage;
+}
+
 function computeInclusivePackageDays(
   row: Pick<PackageReportRow, "totalDays" | "daysCompleted" | "status" | "lastVisitAt">,
   todayStr: string,
@@ -218,7 +248,11 @@ function CompactAppShell({ children }: { children: React.ReactNode }) {
   );
 }
 
-function PackageSessionTracker() {
+function PackageSessionTracker({
+  patientsById,
+}: {
+  patientsById: Map<string, PatientRow>;
+}) {
   const packagesQuery = trpc.reports.packages.useQuery();
   const [statusFilter, setStatusFilter] = useState<PackageFilter>("all");
   const [pkgSearch, setPkgSearch] = useState("");
@@ -226,21 +260,67 @@ function PackageSessionTracker() {
   const normalizedRows = useMemo(() => {
     const rawRows = (packagesQuery.data ?? []) as PackageReportRow[];
     const today = todayISO();
+
     return rawRows.map((row) => {
-      const computed = computeInclusivePackageDays(row, today);
+      const patientRecord = (patientsById.get(row.patientId) ?? {}) as Record<string, any>;
+      const billsList = (patientRecord.bills ?? []) as Array<Record<string, any>>;
+      const visitsList = (patientRecord.opdVisits ?? patientRecord.visits ?? []) as Array<
+        Record<string, any>
+      >;
+
+      const evalResult = evaluateOpdPackageCompletion({
+        packagesList: [
+          {
+            packageName: row.packageName,
+            totalDays: row.totalDays,
+            daysCompleted: row.daysCompleted,
+            lastVisitAt: row.lastVisitAt,
+            opdCompleted: row.opdCompleted,
+            opdBilled: row.opdBilled,
+            packageCompleted: row.packageCompleted,
+            billId: row.billId,
+          },
+        ],
+        visitsList,
+        billsList,
+        fallbackStartDate: row.lastVisitAt ?? patientRecord.registeredAt,
+        flags: {
+          opdCompleted: Boolean(row.opdCompleted ?? patientRecord.opdCompleted),
+          opdBilled: Boolean(row.opdBilled ?? patientRecord.opdBilled),
+          packageCompleted: Boolean(row.packageCompleted ?? patientRecord.packageCompleted),
+          stage: String(patientRecord.stage ?? ""),
+        },
+        todayStr: today,
+      });
+
+      const evaluated = evalResult.items[0];
+      if (!evaluated) {
+        const fallback = computeInclusivePackageDays(row, today);
+        return {
+          ...row,
+          daysCompleted: fallback.daysCompleted,
+          daysRemaining: fallback.daysRemaining,
+          status: fallback.status === "completed" ? "awaiting_opd_bill" : fallback.status,
+          awaitingOpdBill: fallback.status === "completed",
+        };
+      }
+
       return {
         ...row,
-        daysCompleted: computed.daysCompleted,
-        daysRemaining: computed.daysRemaining,
-        status: computed.status,
+        daysCompleted: evaluated.daysCompleted,
+        daysRemaining: evaluated.daysRemaining,
+        status: evaluated.status,
+        awaitingOpdBill: evaluated.awaitingOpdBill,
       };
     });
-  }, [packagesQuery.data]);
+  }, [packagesQuery.data, patientsById]);
 
   const stats = useMemo(() => {
     const activeRows = normalizedRows.filter((r) => r.status !== "completed");
     const activeCount = activeRows.length;
-    const expiringCount = normalizedRows.filter((r) => r.status === "expiring").length;
+    const expiringCount = normalizedRows.filter(
+      (r) => r.status === "expiring" || r.status === "awaiting_opd_bill",
+    ).length;
     const completedCount = normalizedRows.filter((r) => r.status === "completed").length;
     const maxRemainingDays =
       activeRows.length > 0 ? Math.max(...activeRows.map((r) => r.daysRemaining)) : 0;
@@ -257,7 +337,14 @@ function PackageSessionTracker() {
   const filteredRows = useMemo(() => {
     const term = pkgSearch.trim().toLowerCase();
     return normalizedRows.filter((row) => {
-      if (statusFilter !== "all" && row.status !== statusFilter) return false;
+      if (statusFilter === "active") {
+        if (row.status === "completed") return false;
+      } else if (statusFilter === "expiring") {
+        if (row.status !== "expiring" && row.status !== "awaiting_opd_bill") return false;
+      } else if (statusFilter !== "all" && row.status !== statusFilter) {
+        return false;
+      }
+
       if (!term) return true;
       return (
         row.patientName.toLowerCase().includes(term) ||
@@ -280,7 +367,7 @@ function PackageSessionTracker() {
             <h2 className="font-display text-sm font-bold sm:text-base">Package session tracker</h2>
           </div>
           <p className="text-xs text-muted-foreground">
-            Shows each patient on a package, sessions/days completed, and days remaining.
+            Shows each patient on a package, sessions/days completed, and days remaining. Completed only after all days &amp; OPD bill issued.
           </p>
         </div>
 
@@ -289,7 +376,7 @@ function PackageSessionTracker() {
             [
               ["all", "All"],
               ["active", "Active"],
-              ["expiring", "Expiring"],
+              ["expiring", "Expiring / Pending bill"],
               ["completed", "Completed"],
             ] as const
           ).map(([key, label]) => (
@@ -325,7 +412,7 @@ function PackageSessionTracker() {
         </div>
         <div className="rounded-lg border border-border bg-muted/25 px-3 py-2">
           <p className="text-[0.65rem] font-semibold text-muted-foreground">
-            Expiring soon (2 days or less)
+            Expiring / pending bill
           </p>
           <p className="mt-0.5 text-sm font-bold tabular-nums text-amber-700">{stats.expiringCount}</p>
         </div>
@@ -418,16 +505,18 @@ function PackageSessionTracker() {
                       tone={
                         row.status === "completed"
                           ? "bg-muted text-muted-foreground ring-border"
-                          : row.status === "expiring"
+                          : row.status === "awaiting_opd_bill" || row.status === "expiring"
                             ? "bg-amber-100 text-amber-700 ring-amber-200"
                             : "bg-emerald-100 text-emerald-700 ring-emerald-200"
                       }
                     >
                       {row.status === "completed"
                         ? "Completed"
-                        : row.status === "expiring"
-                          ? "Expiring soon"
-                          : "Active"}
+                        : row.status === "awaiting_opd_bill"
+                          ? "Pending OPD bill"
+                          : row.status === "expiring"
+                            ? "Expiring soon"
+                            : "Active"}
                     </Pill>
                   </td>
                   <td className="py-2 whitespace-nowrap text-muted-foreground">
@@ -845,9 +934,13 @@ export default function ClinicBoard() {
     return Array.from(seen.values());
   }, [stagesMap]);
 
+  const patientsById = useMemo(
+    () => new Map(allPatients.map((p) => [p.id, p])),
+    [allPatients],
+  );
+
   const counts = useMemo(() => {
     const today = todayISO();
-    const byId = new Map(allPatients.map((p) => [p.id, p]));
 
     const registeredTodayMatches = allPatients.filter((p) =>
       isSameLocalDayAsToday(p.registeredAt, today),
@@ -857,7 +950,7 @@ export default function ClinicBoard() {
     const uniqueOpdIds = Array.isArray(opdIds) ? Array.from(new Set(opdIds)) : [];
     const opdTodayMatches =
       uniqueOpdIds.length > 0
-        ? uniqueOpdIds.map((id) => byId.get(id)).filter((p): p is PatientRow => Boolean(p))
+        ? uniqueOpdIds.map((id) => patientsById.get(id)).filter((p): p is PatientRow => Boolean(p))
         : (stagesMap.opd ?? []).filter((p) => isSameLocalDayAsToday(p.updatedAt, today));
 
     const opdTodayPatientsCount =
@@ -894,7 +987,7 @@ export default function ClinicBoard() {
       duePatients,
       ipdPatients,
     };
-  }, [boardData, stagesMap, allPatients, stats]);
+  }, [boardData, stagesMap, allPatients, patientsById, stats]);
 
   const searchResults = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -1193,6 +1286,10 @@ export default function ClinicBoard() {
                 ) : (
                   searchResults.map((p) => {
                     const meta = getStageMeta(p.stage);
+                    const record = p as Record<string, any>;
+                    const hasIncompletePkg = hasIncompleteOpdPackageForPatient(record);
+                    const blockNewOpdPkg = hasIncompletePkg && p.stage !== "ipd";
+                    const blockAdmitIpd = hasIncompletePkg;
                     const pkgHref = buildRegisterPackageHref({
                       patientId: p.id,
                       patientName: p.fullName,
@@ -1216,10 +1313,27 @@ export default function ClinicBoard() {
                         </Link>
                         {canAct && (
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <Button asChild size="sm" variant="outline" className="h-7 rounded-lg px-2 text-xs">
-                              <Link to={pkgHref}>
-                                <PackagePlus className="mr-1 size-3" /> Package
-                              </Link>
+                            <Button
+                              asChild={!blockNewOpdPkg}
+                              disabled={blockNewOpdPkg}
+                              size="sm"
+                              variant="outline"
+                              title={
+                                blockNewOpdPkg
+                                  ? "Complete all days and issue OPD bill before registering a new package"
+                                  : "Package"
+                              }
+                              className="h-7 rounded-lg px-2 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {blockNewOpdPkg ? (
+                                <span className="inline-flex items-center">
+                                  <PackagePlus className="mr-1 size-3" /> Package
+                                </span>
+                              ) : (
+                                <Link to={pkgHref}>
+                                  <PackagePlus className="mr-1 size-3" /> Package
+                                </Link>
+                              )}
                             </Button>
                             {p.stage !== "discharged" && (
                               <Button
@@ -1235,8 +1349,18 @@ export default function ClinicBoard() {
                               <Button
                                 size="sm"
                                 variant="outline"
-                                className="h-7 rounded-lg px-2 text-xs"
-                                onClick={() => setDialog({ kind: "admit", patient: p })}
+                                disabled={blockAdmitIpd}
+                                title={
+                                  blockAdmitIpd
+                                    ? "Complete the OPD package and issue OPD bill before admitting to IPD"
+                                    : "Admit"
+                                }
+                                className="h-7 rounded-lg px-2 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+                                onClick={() => {
+                                  if (!blockAdmitIpd) {
+                                    setDialog({ kind: "admit", patient: p });
+                                  }
+                                }}
                               >
                                 Admit
                               </Button>
@@ -1264,7 +1388,7 @@ export default function ClinicBoard() {
               <ErrorState message={board.error.message} onRetry={() => board.refetch()} />
             )}
 
-            <PackageSessionTracker />
+            <PackageSessionTracker patientsById={patientsById} />
           </>
         )}
 
@@ -1309,6 +1433,9 @@ export default function ClinicBoard() {
                 ) : (
                   counts.duePatients.map((p) => {
                     const meta = getStageMeta(p.stage);
+                    const record = p as Record<string, any>;
+                    const hasIncompletePkg = hasIncompleteOpdPackageForPatient(record);
+                    const blockNewOpdPkg = hasIncompletePkg && p.stage !== "ipd";
                     const pkgHref = buildRegisterPackageHref({
                       patientId: p.id,
                       patientName: p.fullName,
@@ -1339,10 +1466,25 @@ export default function ClinicBoard() {
                             {money(Number(p.due ?? 0), currency)}
                           </span>
                           {canAct && (
-                            <Button asChild size="sm" variant="ghost" className="h-7 rounded-lg px-2 text-xs">
-                              <Link to={pkgHref} onClick={() => setDuesModalOpen(false)}>
-                                Package
-                              </Link>
+                            <Button
+                              asChild={!blockNewOpdPkg}
+                              disabled={blockNewOpdPkg}
+                              size="sm"
+                              variant="ghost"
+                              title={
+                                blockNewOpdPkg
+                                  ? "Complete all days and issue OPD bill before registering a new package"
+                                  : "Package"
+                              }
+                              className="h-7 rounded-lg px-2 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {blockNewOpdPkg ? (
+                                <span>Package</span>
+                              ) : (
+                                <Link to={pkgHref} onClick={() => setDuesModalOpen(false)}>
+                                  Package
+                                </Link>
+                              )}
                             </Button>
                           )}
                           <Button asChild size="sm" variant="outline" className="h-7 rounded-lg px-2 text-xs">
