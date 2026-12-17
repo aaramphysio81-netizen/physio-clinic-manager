@@ -121,6 +121,26 @@ function roundMoney(value: number): number {
   return Math.round((Number(value) || 0) * 100) / 100;
 }
 
+function normalizePhoneDigits(raw: string | null | undefined): string {
+  const digits = String(raw ?? "").replace(/\D+/g, "");
+  if (!digits) return "";
+  if (digits.startsWith("977") && digits.length > 10) {
+    return digits.slice(3);
+  }
+  return digits;
+}
+
+function extractPatientRows(raw: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(raw)) return raw as Array<Record<string, unknown>>;
+  if (Array.isArray((raw as { patients?: unknown })?.patients)) {
+    return (raw as { patients: Array<Record<string, unknown>> }).patients;
+  }
+  if (Array.isArray((raw as { items?: unknown })?.items)) {
+    return (raw as { items: Array<Record<string, unknown>> }).items;
+  }
+  return [];
+}
+
 function computeSupplierDueSummary(purchaseRows: unknown): {
   suppliersDueTotal: number;
   unpaidSupplierCount: number;
@@ -1075,12 +1095,7 @@ function mapMutationError(err: unknown, fallback: string): TRPCError {
   });
 }
 
-const DEFAULT_LIVE_DB_URL =
-  process.env.LIVE_DATABASE_URL?.trim() ||
-  "postgresql://postgres:postgres@localhost:5432/physio_clinic_live";
-const DEFAULT_LOCAL_DB_URL =
-  process.env.LOCAL_DATABASE_URL?.trim() ||
-  "postgresql://postgres:postgres@localhost:5432/physio_clinic_local";
+const DEFAULT_LOCAL_DB_URL = "postgresql://postgres:postgres@localhost:5432/physio_clinic_local";
 
 const SYNC_SKIP_TABLES = new Set(["__drizzle_migrations"]);
 const SYNC_STATE_FILE = path.resolve(process.cwd(), ".local-live-sync-state.json");
@@ -1128,8 +1143,25 @@ function serializeDbValue(val: unknown): unknown {
   return val;
 }
 
+function resolveLiveDatabaseUrl(): string {
+  const url =
+    process.env.LIVE_DATABASE_URL?.trim() ||
+    process.env.SUPABASE_DATABASE_URL?.trim() ||
+    process.env.REMOTE_DATABASE_URL?.trim() ||
+    "";
+
+  if (!url) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message:
+        "LIVE_DATABASE_URL is not configured in .env. Add your live PostgreSQL/Supabase connection string to LIVE_DATABASE_URL and restart the server.",
+    });
+  }
+  return url;
+}
+
 function createSyncPools() {
-  const liveUrl = process.env.LIVE_DATABASE_URL?.trim() || DEFAULT_LIVE_DB_URL;
+  const liveUrl = resolveLiveDatabaseUrl();
   const localUrl = process.env.LOCAL_DATABASE_URL?.trim() || DEFAULT_LOCAL_DB_URL;
   const requiresSsl = /supabase\.co|pooler\.supabase\.com|sslmode=require/i.test(liveUrl);
 
@@ -1864,6 +1896,28 @@ const patientsRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       try {
+        const normalizedPhone = normalizePhoneDigits(input.phone);
+        if (normalizedPhone.length >= 6 && typeof q.listPatients === "function") {
+          const existingList = await q.listPatients(ctx.clinicOwnerId);
+          const rows = extractPatientRows(existingList);
+          const duplicate = rows.find(
+            (row) =>
+              normalizePhoneDigits(
+                typeof row?.phone === "string" ? row.phone : null,
+              ) === normalizedPhone,
+          );
+          if (duplicate) {
+            const dupName = String(
+              duplicate.fullName ?? duplicate.name ?? "an existing patient",
+            );
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: `Contact number is already registered to ${dupName}.`,
+              cause: { code: "DUPLICATE_PHONE", reason: "duplicate_phone" },
+            });
+          }
+        }
+
         return await q.createPatient(ctx.clinicOwnerId, input);
       } catch (e) {
         throw mapMutationError(e, "Could not register patient.");
