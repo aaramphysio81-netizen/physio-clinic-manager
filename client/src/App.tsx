@@ -142,25 +142,25 @@ export default function App() {
 
         <Route path="/sales">
           <Shell>
-            <SalesPurchase />
+            <SalesPurchase mode="sales_purchase" />
           </Shell>
         </Route>
 
         <Route path="/purchase">
           <Shell>
-            <SalesPurchase />
+            <SalesPurchase mode="sales_purchase" />
           </Shell>
         </Route>
 
         <Route path="/sales-purchase">
           <Shell>
-            <SalesPurchase />
+            <SalesPurchase mode="sales_purchase" />
           </Shell>
         </Route>
 
         <Route path="/stock">
           <Shell>
-            <SalesPurchase />
+            <SalesPurchase mode="stock" />
           </Shell>
         </Route>
 

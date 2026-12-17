@@ -1,5 +1,5 @@
 // File: src/pages/ClinicBoard.tsx
-import { useMemo, useState } from "react";
+import { useMemo, useState, useTransition } from "react";
 import { Link, useLocation } from "wouter";
 import {
   ArrowRight,
@@ -253,9 +253,18 @@ function PackageSessionTracker({
 }: {
   patientsById: Map<string, PatientRow>;
 }) {
-  const packagesQuery = trpc.reports.packages.useQuery();
+  const packagesQuery = trpc.reports.packages.useQuery(undefined, {
+    staleTime: 30_000,
+  });
   const [statusFilter, setStatusFilter] = useState<PackageFilter>("all");
   const [pkgSearch, setPkgSearch] = useState("");
+  const [, startFilterTransition] = useTransition();
+
+  const handleStatusFilter = (nextFilter: PackageFilter) => {
+    startFilterTransition(() => {
+      setStatusFilter(nextFilter);
+    });
+  };
 
   const normalizedRows = useMemo(() => {
     const rawRows = (packagesQuery.data ?? []) as PackageReportRow[];
@@ -383,10 +392,10 @@ function PackageSessionTracker({
             <button
               key={key}
               type="button"
-              onClick={() => setStatusFilter(key)}
+              onClick={() => handleStatusFilter(key)}
               aria-pressed={statusFilter === key}
               className={cn(
-                "rounded-lg px-2.5 py-1 text-xs font-semibold transition",
+                "rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors",
                 statusFilter === key
                   ? "bg-primary text-primary-foreground"
                   : "border border-border bg-background text-muted-foreground hover:text-foreground",
@@ -534,8 +543,18 @@ function PackageSessionTracker({
 
 function ClinicReportTab({ currency }: { currency: string }) {
   const [period, setPeriod] = useState<ReportPeriod>("month");
-  const summaryQuery = trpc.reports.clinicSummary.useQuery({ period });
+  const [, startPeriodTransition] = useTransition();
+  const summaryQuery = trpc.reports.clinicSummary.useQuery(
+    { period },
+    { staleTime: 30_000 },
+  );
   const data = summaryQuery.data as ClinicSummaryData | undefined;
+
+  const handlePeriodChange = (nextPeriod: ReportPeriod) => {
+    startPeriodTransition(() => {
+      setPeriod(nextPeriod);
+    });
+  };
 
   const incomeItems = useMemo(() => {
     const inc = data?.incomeSources;
@@ -669,10 +688,10 @@ function ClinicReportTab({ currency }: { currency: string }) {
             <button
               key={key}
               type="button"
-              onClick={() => setPeriod(key)}
+              onClick={() => handlePeriodChange(key)}
               aria-pressed={period === key}
               className={cn(
-                "rounded-lg px-2.5 py-1 text-xs font-semibold transition",
+                "rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors",
                 period === key
                   ? "bg-primary text-primary-foreground"
                   : "border border-border bg-background text-muted-foreground hover:text-foreground",
@@ -880,16 +899,24 @@ export default function ClinicBoard() {
 
   const [, navigate] = useLocation();
   const utils = trpc.useUtils();
+  const [, startTabTransition] = useTransition();
 
-  const board = trpc.dashboard.clinic.useQuery();
+  const board = trpc.dashboard.clinic.useQuery(undefined, { staleTime: 30_000 });
   const patientsFallback = trpc.patients.list.useQuery(undefined, {
     enabled: !board.data?.stages,
+    staleTime: 30_000,
   });
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
   const [activeTab, setActiveTab] = useState<DashboardTab>("board");
   const [dialog, setDialog] = useState<DialogState>(null);
   const [query, setQuery] = useState("");
   const [duesModalOpen, setDuesModalOpen] = useState(false);
+
+  const handleTabChange = (nextTab: DashboardTab) => {
+    startTabTransition(() => {
+      setActiveTab(nextTab);
+    });
+  };
 
   const currency = settings.data?.currency ?? "NPR";
   const settingsRecord = (settings.data ?? {}) as Record<string, unknown>;
@@ -1043,9 +1070,9 @@ export default function ClinicBoard() {
             type="button"
             role="tab"
             aria-selected={activeTab === "board"}
-            onClick={() => setActiveTab("board")}
+            onClick={() => handleTabChange("board")}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition",
+              "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors",
               activeTab === "board"
                 ? "bg-primary text-primary-foreground"
                 : "border border-border bg-card text-muted-foreground hover:text-foreground",
@@ -1057,9 +1084,9 @@ export default function ClinicBoard() {
             type="button"
             role="tab"
             aria-selected={activeTab === "report"}
-            onClick={() => setActiveTab("report")}
+            onClick={() => handleTabChange("report")}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition",
+              "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors",
               activeTab === "report"
                 ? "bg-primary text-primary-foreground"
                 : "border border-border bg-card text-muted-foreground hover:text-foreground",
@@ -1077,7 +1104,7 @@ export default function ClinicBoard() {
               <button
                 type="button"
                 onClick={() => openStagePatients("registered")}
-                className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition hover:border-sky-300 hover:shadow-sm focus:outline-none focus:ring-2 focus:ring-sky-500/40 sm:p-3"
+                className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition-colors hover:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-500/40 sm:p-3"
               >
                 <div className="flex items-start justify-between gap-1.5">
                   <div className="min-w-0">
@@ -1104,7 +1131,7 @@ export default function ClinicBoard() {
               <button
                 type="button"
                 onClick={() => openStagePatients("opd")}
-                className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition hover:border-teal-300 hover:shadow-sm focus:outline-none focus:ring-2 focus:ring-teal-500/40 sm:p-3"
+                className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition-colors hover:border-teal-300 focus:outline-none focus:ring-2 focus:ring-teal-500/40 sm:p-3"
               >
                 <div className="flex items-start justify-between gap-1.5">
                   <div className="min-w-0">
@@ -1129,7 +1156,7 @@ export default function ClinicBoard() {
                 </div>
               </button>
 
-              <div className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition hover:border-amber-300 hover:shadow-sm sm:p-3">
+              <div className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition-colors hover:border-amber-300 sm:p-3">
                 <button
                   type="button"
                   onClick={() => openStagePatients("ipd")}
@@ -1177,7 +1204,7 @@ export default function ClinicBoard() {
               <button
                 type="button"
                 onClick={() => openStagePatients("discharged")}
-                className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition hover:border-emerald-300 hover:shadow-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/40 sm:p-3"
+                className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition-colors hover:border-emerald-300 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 sm:p-3"
               >
                 <div className="flex items-start justify-between gap-1.5">
                   <div className="min-w-0">
@@ -1204,7 +1231,7 @@ export default function ClinicBoard() {
               <button
                 type="button"
                 onClick={() => navigate("/billing")}
-                className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition hover:border-indigo-300 hover:shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/40 sm:p-3"
+                className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition-colors hover:border-indigo-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 sm:p-3"
               >
                 <div className="flex items-start justify-between gap-1.5">
                   <div className="min-w-0">
@@ -1231,7 +1258,7 @@ export default function ClinicBoard() {
               <button
                 type="button"
                 onClick={() => setDuesModalOpen(true)}
-                className="col-span-2 card-soft flex flex-col justify-between bg-card p-2.5 text-left transition hover:border-rose-300 hover:shadow-sm focus:outline-none focus:ring-2 focus:ring-rose-500/40 sm:col-span-1 sm:p-3"
+                className="col-span-2 card-soft flex flex-col justify-between bg-card p-2.5 text-left transition-colors hover:border-rose-300 focus:outline-none focus:ring-2 focus:ring-rose-500/40 sm:col-span-1 sm:p-3"
               >
                 <div className="flex items-start justify-between gap-1.5">
                   <div className="min-w-0">
@@ -1394,7 +1421,7 @@ export default function ClinicBoard() {
 
         {duesModalOpen && (
           <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
             role="dialog"
             aria-modal="true"
             aria-label="Outstanding dues patients"

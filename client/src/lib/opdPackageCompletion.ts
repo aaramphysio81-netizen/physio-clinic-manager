@@ -70,6 +70,7 @@ function isOpdBillRecord(bill: Record<string, any>): boolean {
 function hasOpdCompletionOrBillClick(params: {
   pkg: Record<string, any>;
   opdBills: Array<Record<string, any>>;
+  allPackagesCount: number;
   pkgStartDateStr: string | null;
   flags?: {
     opdCompleted?: boolean;
@@ -78,8 +79,9 @@ function hasOpdCompletionOrBillClick(params: {
     stage?: string;
   };
 }): boolean {
-  const { pkg, opdBills, pkgStartDateStr, flags } = params;
+  const { pkg, opdBills, allPackagesCount, pkgStartDateStr, flags } = params;
 
+  // 1. Package-level explicit completion or billing markers
   if (
     Boolean(
       pkg.opdCompleted ||
@@ -87,10 +89,7 @@ function hasOpdCompletionOrBillClick(params: {
         pkg.packageCompleted ||
         pkg.billId ||
         pkg.billedAt ||
-        pkg.completedAt ||
-        flags?.opdCompleted ||
-        flags?.opdBilled ||
-        flags?.packageCompleted,
+        pkg.completedAt,
     )
   ) {
     return true;
@@ -99,16 +98,33 @@ function hasOpdCompletionOrBillClick(params: {
   const pkgId = pkg.id ?? pkg.packageId;
   if (opdBills.length === 0) return false;
 
-  return opdBills.some((bill) => {
-    if (pkgId != null && bill.packageId != null && String(bill.packageId) === String(pkgId)) {
+  // 2. Direct link between an OPD bill and this specific package
+  const matchedByPackageId = opdBills.some(
+    (bill) =>
+      pkgId != null &&
+      bill.packageId != null &&
+      String(bill.packageId) === String(pkgId),
+  );
+  if (matchedByPackageId) {
+    return true;
+  }
+
+  // 3. Fallback when there is only 1 package and 1 OPD bill without a packageId
+  if (
+    allPackagesCount === 1 &&
+    opdBills.length === 1 &&
+    opdBills[0].packageId == null &&
+    Boolean(flags?.opdCompleted || flags?.opdBilled || flags?.packageCompleted)
+  ) {
+    const billDateStr = toDateOnly(
+      opdBills[0].issuedAt ?? opdBills[0].billedAt ?? opdBills[0].createdAt,
+    );
+    if (!pkgStartDateStr || !billDateStr || billDateStr >= pkgStartDateStr) {
       return true;
     }
-    const billDateStr = toDateOnly(bill.issuedAt ?? bill.billedAt ?? bill.createdAt);
-    if (pkgStartDateStr && billDateStr) {
-      return billDateStr >= pkgStartDateStr;
-    }
-    return false;
-  });
+  }
+
+  return false;
 }
 
 export function evaluateOpdPackageCompletion(params?: {
@@ -126,8 +142,10 @@ export function evaluateOpdPackageCompletion(params?: {
 }): EvaluatedPackageSummary {
   try {
     const safeParams = params ?? {};
-    const packagesList = Array.isArray(safeParams.packagesList)
-      ? safeParams.packagesList
+    const validPackages = Array.isArray(safeParams.packagesList)
+      ? safeParams.packagesList.filter(
+          (pkg): pkg is Record<string, any> => Boolean(pkg && typeof pkg === "object"),
+        )
       : [];
     const visitsList = Array.isArray(safeParams.visitsList) ? safeParams.visitsList : [];
     const billsList = Array.isArray(safeParams.billsList) ? safeParams.billsList : [];
@@ -135,103 +153,103 @@ export function evaluateOpdPackageCompletion(params?: {
 
     const opdBills = billsList.filter(isOpdBillRecord);
 
-    const items: EvaluatedPackage[] = packagesList
-      .filter((pkg) => pkg && typeof pkg === "object")
-      .map((pkg, idx) => {
-        const name =
-          String(pkg.packageName ?? pkg.name ?? pkg.title ?? "OPD Package").trim() ||
-          "OPD Package";
+    const items: EvaluatedPackage[] = validPackages.map((pkg, idx) => {
+      const name =
+        String(pkg.packageName ?? pkg.name ?? pkg.title ?? "OPD Package").trim() ||
+        "OPD Package";
 
-        const rawTotal = Number(
-          pkg.totalDays ??
-            pkg.sessionsIncluded ??
-            pkg.totalSessions ??
-            pkg.daysIncluded ??
-            pkg.days ??
-            parsePackageDaysFromName(name) ??
-            1,
-        );
-        const totalDays = Math.max(
+      const rawTotal = Number(
+        pkg.totalDays ??
+          pkg.sessionsIncluded ??
+          pkg.totalSessions ??
+          pkg.daysIncluded ??
+          pkg.days ??
+          parsePackageDaysFromName(name) ??
           1,
-          Math.floor(Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 1),
-        );
+      );
+      const totalDays = Math.max(
+        1,
+        Math.floor(Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 1),
+      );
 
-        const rawCompleted =
-          pkg.daysCompleted ??
-          pkg.completedDays ??
-          pkg.sessionsCompleted ??
-          pkg.completedSessions ??
-          pkg.usedDays ??
-          pkg.usedSessions;
+      const rawCompleted =
+        pkg.daysCompleted ??
+        pkg.completedDays ??
+        pkg.sessionsCompleted ??
+        pkg.completedSessions ??
+        pkg.usedDays ??
+        pkg.usedSessions;
 
-        const baseCompleted =
-          rawCompleted != null && Number.isFinite(Number(rawCompleted))
-            ? Math.max(0, Math.floor(Number(rawCompleted)))
-            : Array.isArray(pkg.visits) && pkg.visits.length > 0
-              ? pkg.visits.length
-              : 0;
+      const baseCompleted =
+        rawCompleted != null && Number.isFinite(Number(rawCompleted))
+          ? Math.max(0, Math.floor(Number(rawCompleted)))
+          : Array.isArray(pkg.visits) && pkg.visits.length > 0
+            ? pkg.visits.length
+            : 0;
 
-        const startDate =
-          pkg.startDate ??
-          pkg.startedAt ??
-          pkg.lastVisitAt ??
-          pkg.createdAt ??
-          visitsList[0]?.visitAt ??
-          visitsList[0]?.visitDate ??
-          safeParams.fallbackStartDate ??
-          null;
+      const startDate =
+        pkg.startDate ??
+        pkg.startedAt ??
+        pkg.lastVisitAt ??
+        pkg.createdAt ??
+        visitsList[0]?.visitAt ??
+        visitsList[0]?.visitDate ??
+        safeParams.fallbackStartDate ??
+        null;
 
-        const computed = computeInclusivePackageDays({
-          totalDays,
-          baseCompleted,
-          startDate,
-          todayStr,
-        });
-
-        const daysCompleted = Math.min(
-          totalDays,
-          Math.max(0, Number(computed.daysCompleted ?? 0)),
-        );
-        const daysRemaining = Math.max(0, totalDays - daysCompleted);
-        const allDaysCompleted = daysRemaining === 0 && daysCompleted >= totalDays;
-
-        const pkgStartDateStr = toDateOnly(startDate);
-        const opdCompletedBillClicked = hasOpdCompletionOrBillClick({
-          pkg,
-          opdBills,
-          pkgStartDateStr,
-          flags: safeParams.flags,
-        });
-
-        const isCompleted = allDaysCompleted && opdCompletedBillClicked;
-        const awaitingOpdBill = allDaysCompleted && !opdCompletedBillClicked;
-
-        const percent = allDaysCompleted
-          ? 100
-          : Math.min(100, Math.max(0, Math.round((daysCompleted / totalDays) * 100)));
-
-        const status: PackageCompletionStatus = isCompleted
-          ? "completed"
-          : awaitingOpdBill
-            ? "awaiting_opd_bill"
-            : computed.status === "expiring"
-              ? "expiring"
-              : "active";
-
-        return {
-          key: String(pkg.id ?? pkg.packageId ?? `${name}-${idx}`),
-          name,
-          totalDays,
-          daysCompleted,
-          daysRemaining,
-          allDaysCompleted,
-          opdCompletedBillClicked,
-          isCompleted,
-          awaitingOpdBill,
-          percent,
-          status,
-        };
+      const computed = computeInclusivePackageDays({
+        totalDays,
+        baseCompleted,
+        startDate,
+        todayStr,
       });
+
+      const daysCompleted = Math.min(
+        totalDays,
+        Math.max(0, Number(computed.daysCompleted ?? 0)),
+      );
+      const daysRemaining = Math.max(0, totalDays - daysCompleted);
+      const allDaysCompleted = daysRemaining === 0 && daysCompleted >= totalDays;
+
+      const pkgStartDateStr = toDateOnly(startDate);
+      const opdCompletedBillClicked = hasOpdCompletionOrBillClick({
+        pkg,
+        opdBills,
+        allPackagesCount: validPackages.length,
+        pkgStartDateStr,
+        flags: safeParams.flags,
+      });
+
+      // Strictly completed ONLY when all package days are completed AND OPD bill/completion is issued
+      const isCompleted = allDaysCompleted && opdCompletedBillClicked;
+      const awaitingOpdBill = allDaysCompleted && !opdCompletedBillClicked;
+
+      const percent = allDaysCompleted
+        ? 100
+        : Math.min(100, Math.max(0, Math.round((daysCompleted / totalDays) * 100)));
+
+      const status: PackageCompletionStatus = isCompleted
+        ? "completed"
+        : awaitingOpdBill
+          ? "awaiting_opd_bill"
+          : computed.status === "expiring"
+            ? "expiring"
+            : "active";
+
+      return {
+        key: String(pkg.id ?? pkg.packageId ?? `${name}-${idx}`),
+        name,
+        totalDays,
+        daysCompleted,
+        daysRemaining,
+        allDaysCompleted,
+        opdCompletedBillClicked,
+        isCompleted,
+        awaitingOpdBill,
+        percent,
+        status,
+      };
+    });
 
     const incompleteItems = items.filter((item) => !item.isCompleted);
 

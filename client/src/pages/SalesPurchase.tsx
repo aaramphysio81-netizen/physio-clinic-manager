@@ -1,5 +1,13 @@
 // File: client/src/pages/SalesPurchase.tsx
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  startTransition,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import { useLocation } from "wouter";
 import {
   ArrowUpRight,
@@ -10,6 +18,7 @@ import {
   Eye,
   FilePlus2,
   PackagePlus,
+  Pencil,
   Plus,
   Printer,
   RefreshCw,
@@ -40,6 +49,19 @@ type BannerNotice = {
 
 type StockFilter = "all" | "low" | "out";
 type PageMode = "sales_purchase" | "stock";
+type PrintTarget = "invoice" | "report" | null;
+
+type EditableStockItem = {
+  id: string;
+  sku: string;
+  name: string;
+  unit: string;
+  openingStock: number;
+  stockQty: number;
+  lowStockThreshold: number;
+  purchasePrice: number;
+  salePrice: number;
+};
 
 type PrintableInvoice = {
   kind: "sale" | "purchase" | "provision";
@@ -67,25 +89,46 @@ type PrintableInvoice = {
 };
 
 type SaleBillLike = {
-  id: string;
-  salesNo: string;
-  customerName: string;
+  id?: string;
+  salesNo?: string | null;
+  customerName?: string | null;
   customerPhone?: string | null;
-  soldAt: string;
-  paymentMethod: string;
+  soldAt?: string | null;
+  paymentMethod?: string | null;
   subtotal?: number;
   discount?: number;
-  total: number;
+  total?: number;
   paidAmount?: number;
   dueAmount?: number;
   notes?: string | null;
   items?: unknown;
 };
 
-const LIVE_QUERY_OPTIONS = {
-  staleTime: 0,
-  refetchOnMount: "always" as const,
-  refetchOnWindowFocus: true,
+function resolveSaleBillFromResponse(rawRes: unknown): SaleBillLike | null {
+  if (!rawRes || typeof rawRes !== "object") return null;
+  const record = rawRes as Record<string, unknown>;
+  const candidates: unknown[] = [
+    record.salesBill,
+    record.sale,
+    record.bill,
+    record.data,
+    rawRes,
+  ];
+
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== "object") continue;
+    const obj = cand as Record<string, unknown>;
+    if ("salesNo" in obj || "customerName" in obj || "id" in obj) {
+      return obj as SaleBillLike;
+    }
+  }
+  return null;
+}
+
+const FAST_QUERY_OPTIONS = {
+  staleTime: 20_000,
+  refetchOnMount: true as const,
+  refetchOnWindowFocus: false,
 };
 
 const BS_MONTH_NAMES = [
@@ -125,12 +168,23 @@ function formatTypedVoucherNo(
   return cleaned ? `${prefix}-${cleaned.toUpperCase()}` : `${prefix}-0001`;
 }
 
+function toChronologicalSortKey(dateKey: string): string {
+  const raw = String(dateKey ?? "").trim();
+  const parsedMs = Date.parse(raw);
+  if (!Number.isNaN(parsedMs)) {
+    return `${String(parsedMs).padStart(16, "0")}_${raw}`;
+  }
+  return `9999999999999999_${raw}`;
+}
+
 function buildChronologicalVoucherMap<T extends { id: string; dateKey: string }>(
   records: T[],
   prefix: "SV" | "PV" | "PRV",
 ): Map<string, string> {
   const ordered = [...records].sort((a, b) => {
-    const dCmp = String(a.dateKey ?? "").localeCompare(String(b.dateKey ?? ""));
+    const kA = toChronologicalSortKey(a.dateKey);
+    const kB = toChronologicalSortKey(b.dateKey);
+    const dCmp = kA.localeCompare(kB);
     if (dCmp !== 0) return dCmp;
     return String(a.id ?? "").localeCompare(String(b.id ?? ""));
   });
@@ -188,7 +242,10 @@ function matchesSupplierLiabilityLedger(ledgerName: string, targetKey: string) {
   );
 }
 
-function parseBsDateString(isoOrBs: string): { year: number; month: number; day: number } {
+function parseBsDateString(
+  isoOrBs: string,
+  depth = 0,
+): { year: number; month: number; day: number } {
   const bsMatch = /(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})/.exec(isoOrBs);
   if (bsMatch) {
     const day = Number(bsMatch[1]);
@@ -214,7 +271,12 @@ function parseBsDateString(isoOrBs: string): { year: number; month: number; day:
     }
   }
 
-  return { year: 2083, month: 8, day: 25 };
+  const fallbackIso = todayISO();
+  if (depth < 1 && isoOrBs !== fallbackIso) {
+    return parseBsDateString(fallbackIso, depth + 1);
+  }
+
+  return { year: 2083, month: 8, day: 28 };
 }
 
 function approximateBsToAdIso(bsYear: number, bsMonth: number, bsDay: number): string {
@@ -225,8 +287,9 @@ function approximateBsToAdIso(bsYear: number, bsMonth: number, bsDay: number): s
   const targetDay = String(bsDay);
   const targetMonthName = BS_MONTH_NAMES[Math.min(11, Math.max(0, bsMonth - 1))].toLowerCase();
   const targetYearStr = String(bsYear);
+  const dayRegex = new RegExp(`\\b0?${targetDay}\\b`);
 
-  for (let offset = -45; offset <= 45; offset++) {
+  for (let offset = -60; offset <= 60; offset++) {
     const d = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() + offset);
     const y = d.getFullYear();
     const m = String(d.getMonth() + 1).padStart(2, "0");
@@ -237,7 +300,7 @@ function approximateBsToAdIso(bsYear: number, bsMonth: number, bsDay: number): s
     if (
       label.includes(targetYearStr) &&
       label.includes(targetMonthName) &&
-      new RegExp(`\\b0?${targetDay}\\b`).test(label)
+      dayRegex.test(label)
     ) {
       return iso;
     }
@@ -351,25 +414,58 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const clinicName = settingsQuery.data?.clinicName || "Physio Clinic";
 
   const patientsQuery = trpc.patients.list.useQuery(undefined, {
+    enabled: showSalesSection,
     staleTime: 30_000,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: false,
   });
-  const billsQuery = trpc.bills.list.useQuery(undefined, LIVE_QUERY_OPTIONS);
-  const itemsQuery = trpc.salesPurchase.listItems.useQuery(undefined, LIVE_QUERY_OPTIONS);
-  const purchasesQuery = trpc.salesPurchase.listPurchases.useQuery(undefined, LIVE_QUERY_OPTIONS);
-  const salesQuery = trpc.salesPurchase.listSales.useQuery(undefined, LIVE_QUERY_OPTIONS);
-  const provisionsQuery = trpc.salesPurchase.listProvisions.useQuery(undefined, LIVE_QUERY_OPTIONS);
-  const ledgersQuery = trpc.accounting.ledgers.useQuery(undefined, LIVE_QUERY_OPTIONS);
+  const billsQuery = trpc.bills.list.useQuery(undefined, {
+    enabled: showSalesSection,
+    ...FAST_QUERY_OPTIONS,
+  });
+  const itemsQuery = trpc.salesPurchase.listItems.useQuery(undefined, FAST_QUERY_OPTIONS);
+  const purchasesQuery = trpc.salesPurchase.listPurchases.useQuery(undefined, {
+    enabled: showPurchaseSection || isStockMode,
+    ...FAST_QUERY_OPTIONS,
+  });
+  const salesQuery = trpc.salesPurchase.listSales.useQuery(undefined, {
+    enabled: showSalesSection || isStockMode,
+    ...FAST_QUERY_OPTIONS,
+  });
+  const provisionsQuery = trpc.salesPurchase.listProvisions.useQuery(undefined, {
+    enabled: showSalesSection,
+    ...FAST_QUERY_OPTIONS,
+  });
+  const ledgersQuery = trpc.accounting.ledgers.useQuery(undefined, {
+    enabled: !isStockMode,
+    ...FAST_QUERY_OPTIONS,
+  });
 
   const [notice, setNotice] = useState<BannerNotice>(null);
   const [activeInvoice, setActiveInvoice] = useState<PrintableInvoice | null>(null);
+  const [printTarget, setPrintTarget] = useState<PrintTarget>(null);
   const [stockSearch, setStockSearch] = useState("");
   const [stockFilter, setStockFilter] = useState<StockFilter>("all");
   const [isBackfillingCustomers, setIsBackfillingCustomers] = useState(false);
   const [isBackfillingSuppliers, setIsBackfillingSuppliers] = useState(false);
   const [issuingProvisionId, setIssuingProvisionId] = useState<string | null>(null);
+  const [editingProvisionId, setEditingProvisionId] = useState<string | null>(null);
+  const [deletingProvisionId, setDeletingProvisionId] = useState<string | null>(null);
+  const [editingPurchaseId, setEditingPurchaseId] = useState<string | null>(null);
+  const [deletingPurchaseId, setDeletingPurchaseId] = useState<string | null>(null);
   const [deletingSalesId, setDeletingSalesId] = useState<string | null>(null);
+  const [deletingStockId, setDeletingStockId] = useState<string | null>(null);
+
+  // ── Edit Stock Item modal state ──────────────────────────────────────────
+  const [editingStockItem, setEditingStockItem] = useState<EditableStockItem | null>(null);
+  const [editItemName, setEditItemName] = useState("");
+  const [editItemUnit, setEditItemUnit] = useState("pcs");
+  const [editOpeningStock, setEditOpeningStock] = useState("0");
+  const [editLiveStock, setEditLiveStock] = useState("0");
+  const [editLowThreshold, setEditLowThreshold] = useState("5");
+  const [editPurchasePrice, setEditPurchasePrice] = useState("0");
+  const [editSalePrice, setEditSalePrice] = useState("0");
+  const [editItemError, setEditItemError] = useState<string | null>(null);
+  const [isSavingStockEdit, setIsSavingStockEdit] = useState(false);
 
   // ── Consolidate Provision Bills state ─────────────────────────────────────
   const [selectedProvisionIds, setSelectedProvisionIds] = useState<string[]>([]);
@@ -394,15 +490,33 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const [isCreatingSupplier, setIsCreatingSupplier] = useState(false);
   const [createdSupplierNames, setCreatedSupplierNames] = useState<string[]>([]);
 
+  const triggerPrint = useCallback((target: Exclude<PrintTarget, null>) => {
+    setPrintTarget(target);
+    window.requestAnimationFrame(() => {
+      window.print();
+    });
+  }, []);
+
+  useEffect(() => {
+    function handleAfterPrint() {
+      setPrintTarget(null);
+    }
+    window.addEventListener("afterprint", handleAfterPrint);
+    return () => window.removeEventListener("afterprint", handleAfterPrint);
+  }, []);
+
   const closeOverlays = useCallback(() => {
     setSupplierModalOpen(false);
     setConsolidateModalOpen(false);
     setConsolidateFormError(null);
+    setEditingStockItem(null);
+    setEditItemError(null);
     setActiveInvoice(null);
+    setPrintTarget(null);
   }, []);
 
   useEffect(() => {
-    if (!supplierModalOpen && !consolidateModalOpen && !activeInvoice) return;
+    if (!supplierModalOpen && !consolidateModalOpen && !editingStockItem && !activeInvoice) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
         closeOverlays();
@@ -410,7 +524,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [supplierModalOpen, consolidateModalOpen, activeInvoice, closeOverlays]);
+  }, [supplierModalOpen, consolidateModalOpen, editingStockItem, activeInvoice, closeOverlays]);
 
   useEffect(() => {
     return () => {
@@ -484,6 +598,9 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   useEffect(() => {
     const current = todayISO();
     setSoldAt((prev) => (prev !== current ? current : prev));
+    setEditingProvisionId(null);
+    setEditingPurchaseId(null);
+    setNotice(null);
   }, [currentPath]);
 
   const matchedCustomerAssetLedger = useMemo(() => {
@@ -493,6 +610,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   }, [assetLedgers, customerName]);
 
   const unsyncedPastCustomers = useMemo(() => {
+    if (!showSalesSection) return [];
     const uniqueByKey = new Map<string, string>();
     for (const bill of salesQuery.data ?? []) {
       const rawName = String(bill.customerName ?? "").trim();
@@ -509,7 +627,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       }
     }
     return missing;
-  }, [salesQuery.data, assetLedgers]);
+  }, [showSalesSection, salesQuery.data, assetLedgers]);
 
   // ── Purchase bill state ───────────────────────────────────────────────────
   const [supplierName, setSupplierName] = useState("");
@@ -579,6 +697,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   }, [liabilityLedgers, liabilityLedgerId, supplierName]);
 
   const unsyncedPastSuppliers = useMemo(() => {
+    if (!showPurchaseSection) return [];
     const uniqueByKey = new Map<string, string>();
     for (const bill of purchasesQuery.data ?? []) {
       const rawName = String(bill.supplierName ?? "").trim();
@@ -595,9 +714,12 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       }
     }
     return missing;
-  }, [purchasesQuery.data, liabilityLedgers]);
+  }, [showPurchaseSection, purchasesQuery.data, liabilityLedgers]);
 
   const payableSummary = useMemo(() => {
+    if (!showPurchaseSection) {
+      return { totalPayable: 0, partyCount: 0 };
+    }
     const rows = (purchasesQuery.data ?? []) as Record<string, unknown>[];
     let creditPurchaseDue = 0;
     const creditParties = new Set<string>();
@@ -645,7 +767,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       totalPayable,
       partyCount: unionParties.size,
     };
-  }, [purchasesQuery.data, liabilityLedgers]);
+  }, [showPurchaseSection, purchasesQuery.data, liabilityLedgers]);
 
   const matchingPatients = useMemo(() => {
     const q = customerName.trim().toLowerCase();
@@ -700,21 +822,22 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const [newItemUnit, setNewItemUnit] = useState("pcs");
   const [newOpeningStock, setNewOpeningStock] = useState("0");
 
-  const invalidateAll = async () => {
+  const invalidateSalesAndLedger = async () => {
     await Promise.all([
-      utils.patients.list.invalidate(),
       utils.salesPurchase.listItems.invalidate(),
-      utils.salesPurchase.listPurchases.invalidate(),
       utils.salesPurchase.listSales.invalidate(),
       utils.salesPurchase.listProvisions.invalidate(),
-      utils.dashboard.clinic.invalidate(),
-      utils.bills.list.invalidate(),
-      utils.accounting.overview.invalidate(),
-      utils.accounting.balances.invalidate(),
       utils.accounting.ledgers.invalidate(),
-      utils.accounting.statement.invalidate(),
-      utils.accounting.trial.invalidate(),
-      utils.accounting.journal.invalidate(),
+      utils.accounting.overview.invalidate(),
+    ]);
+  };
+
+  const invalidatePurchasesAndLedger = async () => {
+    await Promise.all([
+      utils.salesPurchase.listItems.invalidate(),
+      utils.salesPurchase.listPurchases.invalidate(),
+      utils.accounting.ledgers.invalidate(),
+      utils.accounting.overview.invalidate(),
     ]);
   };
 
@@ -774,10 +897,14 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     }
   }, [openProvisionParties, provisionPatientFilter]);
 
+  const selectedProvisionIdSet = useMemo(
+    () => new Set(selectedProvisionIds),
+    [selectedProvisionIds],
+  );
+
   const selectedProvisionsForConsolidate = useMemo(() => {
-    const idSet = new Set(selectedProvisionIds);
-    return openProvisionBills.filter((p) => idSet.has(p.id));
-  }, [openProvisionBills, selectedProvisionIds]);
+    return openProvisionBills.filter((p) => selectedProvisionIdSet.has(p.id));
+  }, [openProvisionBills, selectedProvisionIdSet]);
 
   const consolidatePreview = useMemo(() => {
     const mergedLines: {
@@ -880,10 +1007,11 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       .map((p) => p.id);
     const allAlreadySelected =
       matchingOpenIds.length > 0 &&
-      matchingOpenIds.every((id) => selectedProvisionIds.includes(id));
+      matchingOpenIds.every((id) => selectedProvisionIdSet.has(id));
 
     if (allAlreadySelected) {
-      setSelectedProvisionIds((prev) => prev.filter((id) => !matchingOpenIds.includes(id)));
+      const matchingSet = new Set(matchingOpenIds);
+      setSelectedProvisionIds((prev) => prev.filter((id) => !matchingSet.has(id)));
     } else {
       setSelectedProvisionIds((prev) => Array.from(new Set([...prev, ...matchingOpenIds])));
     }
@@ -921,12 +1049,20 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
 
   // ── Comprehensive Stock Report Computation ────────────────────────────────
   const stockReportRows = useMemo(() => {
+    if (!isStockMode && !showPurchaseSection) return [];
+
     const purchasedQtyByItem = new Map<string, number>();
     const latestBuyRateByItem = new Map<string, number>();
     const soldQtyByItem = new Map<string, number>();
     const salesRevenueByItem = new Map<string, number>();
 
-    for (const bill of purchasesQuery.data ?? []) {
+    const sortedPurchases = [...(purchasesQuery.data ?? [])].sort((a, b) => {
+      const kA = toChronologicalSortKey(String(a.purchasedAt ?? ""));
+      const kB = toChronologicalSortKey(String(b.purchasedAt ?? ""));
+      return kA.localeCompare(kB) || String(a.id).localeCompare(String(b.id));
+    });
+
+    for (const bill of sortedPurchases) {
       const lines = Array.isArray(bill.items) ? bill.items : [];
       for (const row of lines as Record<string, unknown>[]) {
         const id = String(row.itemId ?? row.id ?? "");
@@ -957,19 +1093,44 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       const currentStock = Math.max(0, Number(it.stockQty ?? 0) || 0);
       const stockIn = purchasedQtyByItem.get(it.id) ?? 0;
       const stockOut = soldQtyByItem.get(it.id) ?? 0;
-      const explicitOpening = (it as { openingStock?: number | null }).openingStock;
-      const openingStock =
-        typeof explicitOpening === "number" && !Number.isNaN(explicitOpening)
-          ? Math.max(0, explicitOpening)
-          : Math.max(0, currentStock - stockIn + stockOut);
+      const rawItem = it as Record<string, unknown>;
 
-      const catalogCost = Number((it as { purchasePrice?: number }).purchasePrice ?? 0) || 0;
-      const unitCost = latestBuyRateByItem.get(it.id) ?? catalogCost;
+      const explicitOpeningRaw = rawItem.openingStock ?? rawItem.openingQty;
+      const hasExplicitOpening =
+        explicitOpeningRaw !== undefined &&
+        explicitOpeningRaw !== null &&
+        explicitOpeningRaw !== "" &&
+        Number.isFinite(Number(explicitOpeningRaw));
+
+      const openingStock = hasExplicitOpening
+        ? Math.max(0, Number(explicitOpeningRaw))
+        : Math.max(0, currentStock - stockIn + stockOut);
+
+      const catalogCostRaw =
+        rawItem.purchasePrice ?? rawItem.buyRate ?? rawItem.openingUnitCost;
+      const catalogCost =
+        catalogCostRaw !== undefined &&
+        catalogCostRaw !== null &&
+        catalogCostRaw !== "" &&
+        Number.isFinite(Number(catalogCostRaw))
+          ? Math.max(0, Number(catalogCostRaw))
+          : 0;
+
+      const unitCost =
+        catalogCost > 0 ? catalogCost : (latestBuyRateByItem.get(it.id) ?? 0);
+
+      const salePrice = Math.max(0, Number(rawItem.salePrice ?? 0) || 0);
       const stockValue = currentStock * unitCost;
       const salesValue = salesRevenueByItem.get(it.id) ?? 0;
 
+      const rawThreshold = rawItem.lowStockThreshold ?? rawItem.reorderLevel;
+      const lowThreshold =
+        typeof rawThreshold === "number" && Number.isFinite(rawThreshold) && rawThreshold >= 0
+          ? rawThreshold
+          : 5;
+
       const status: "out" | "low" | "ok" =
-        currentStock <= 0 ? "out" : currentStock <= 5 ? "low" : "ok";
+        currentStock <= 0 ? "out" : currentStock <= lowThreshold ? "low" : "ok";
 
       return {
         id: it.id,
@@ -980,16 +1141,23 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         stockIn,
         stockOut,
         currentStock,
+        lowThreshold,
         unitCost,
+        salePrice,
         stockValue,
         salesValue,
         status,
       };
     });
-  }, [items, purchasesQuery.data, salesQuery.data]);
+  }, [isStockMode, showPurchaseSection, items, purchasesQuery.data, salesQuery.data]);
 
   const openingByItemId = useMemo(
     () => new Map(stockReportRows.map((r) => [r.id, r.openingStock])),
+    [stockReportRows],
+  );
+
+  const reportRowById = useMemo(
+    () => new Map(stockReportRows.map((r) => [r.id, r])),
     [stockReportRows],
   );
 
@@ -1024,6 +1192,274 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     };
   }, [stockReportRows]);
 
+  function openEditStockModal(itemId: string) {
+    const catalog = itemById.get(itemId);
+    if (!catalog) return;
+    const reportRow = reportRowById.get(itemId);
+    const rawCatalog = catalog as Record<string, unknown>;
+    const currentOpening = reportRow?.openingStock ?? Number(rawCatalog.openingStock ?? 0) ?? 0;
+    const currentQty = Number(catalog.stockQty ?? 0) || 0;
+    const currentThreshold =
+      reportRow?.lowThreshold ??
+      Number(rawCatalog.lowStockThreshold ?? rawCatalog.reorderLevel ?? 5);
+    const safeThreshold =
+      Number.isFinite(currentThreshold) && currentThreshold >= 0 ? currentThreshold : 5;
+    const currentBuyRate =
+      reportRow?.unitCost ?? Number(rawCatalog.purchasePrice ?? rawCatalog.buyRate ?? 0) ?? 0;
+    const currentSellRate =
+      reportRow?.salePrice ?? Number(rawCatalog.salePrice ?? 0) ?? 0;
+
+    setEditItemError(null);
+    setEditingStockItem({
+      id: catalog.id,
+      sku: catalog.sku,
+      name: catalog.name,
+      unit: catalog.unit || "pcs",
+      openingStock: currentOpening,
+      stockQty: currentQty,
+      lowStockThreshold: safeThreshold,
+      purchasePrice: currentBuyRate,
+      salePrice: currentSellRate,
+    });
+    setEditItemName(catalog.name);
+    setEditItemUnit(catalog.unit || "pcs");
+    setEditOpeningStock(String(currentOpening));
+    setEditLiveStock(String(currentQty));
+    setEditLowThreshold(String(safeThreshold));
+    setEditPurchasePrice(String(currentBuyRate));
+    setEditSalePrice(String(currentSellRate));
+  }
+
+  const spRouter = trpc.salesPurchase as unknown as {
+    updateItem?: {
+      useMutation: (opts?: {
+        onSuccess?: () => Promise<void> | void;
+        onError?: (e: { message: string }) => void;
+      }) => {
+        mutateAsync: (input: {
+          id: string;
+          name: string;
+          unit: string;
+          openingStock: number;
+          openingQty: number;
+          stockQty: number;
+          currentStock: number;
+          lowStockThreshold: number;
+          purchasePrice: number;
+          buyRate: number;
+          openingUnitCost: number;
+          salePrice: number;
+        }) => Promise<unknown>;
+      };
+    };
+    deleteItem?: {
+      useMutation: (opts?: {
+        onSuccess?: () => Promise<void> | void;
+        onError?: (e: { message: string }) => void;
+      }) => {
+        mutateAsync: (input: { id: string }) => Promise<unknown>;
+      };
+    };
+    updatePurchase?: {
+      useMutation: (opts?: {
+        onSuccess?: (res?: unknown) => Promise<void> | void;
+        onError?: (e: { message: string }) => void;
+      }) => {
+        isPending?: boolean;
+        mutate: (input: {
+          purchaseId: string;
+          supplierName: string;
+          supplierInvoiceNo?: string | null;
+          purchasedAt: string;
+          paymentMethod: "cash" | "bank" | "credit";
+          liabilityLedgerId?: string | null;
+          discount: number;
+          notes?: string | null;
+          items: { itemId: string; quantity: number; unitCost: number }[];
+        }) => void;
+      };
+    };
+    deletePurchase?: {
+      useMutation: (opts?: {
+        onSuccess?: (res?: unknown) => Promise<void> | void;
+        onError?: (e: { message: string }) => void;
+      }) => {
+        isPending?: boolean;
+        mutate: (input: { purchaseId: string }) => void;
+      };
+    };
+    updateProvision?: {
+      useMutation: (opts?: {
+        onSuccess?: (res?: unknown) => Promise<void> | void;
+        onError?: (e: { message: string }) => void;
+      }) => {
+        isPending?: boolean;
+        mutate: (input: {
+          provisionBillId: string;
+          patientId?: string | null;
+          customerCode?: string | null;
+          customerName: string;
+          customerPhone?: string | null;
+          provisionedAt: string;
+          paymentMethod: "cash" | "bank" | "credit";
+          paidAmount?: number;
+          discount: number;
+          notes?: string | null;
+          items: { itemId: string; quantity: number; unitPrice: number }[];
+        }) => void;
+      };
+    };
+    deleteProvision?: {
+      useMutation: (opts?: {
+        onSuccess?: (res?: unknown) => Promise<void> | void;
+        onError?: (e: { message: string }) => void;
+      }) => {
+        isPending?: boolean;
+        mutate: (input: { provisionBillId: string }) => void;
+      };
+    };
+  };
+
+  const updateItemMutation = spRouter.updateItem?.useMutation({
+    onSuccess: async () => {
+      await Promise.all([
+        utils.salesPurchase.listItems.invalidate(),
+        utils.accounting.overview.invalidate(),
+      ]);
+    },
+    onError: (e) => {
+      setEditItemError(e.message);
+    },
+  });
+
+  const deleteItemMutation = spRouter.deleteItem?.useMutation({
+    onSuccess: async () => {
+      await Promise.all([
+        utils.salesPurchase.listItems.invalidate(),
+        utils.accounting.overview.invalidate(),
+      ]);
+    },
+    onError: (e) => {
+      setEditItemError(e.message);
+    },
+  });
+
+  async function handleSaveEditedItem(e: FormEvent) {
+    e.preventDefault();
+    if (!editingStockItem) return;
+    setEditItemError(null);
+
+    const trimmedName = editItemName.trim();
+    const trimmedUnit = editItemUnit.trim() || "pcs";
+    const parsedOpening = Number(editOpeningStock);
+    const parsedStock = Number(editLiveStock);
+    const parsedThreshold = Number(editLowThreshold);
+    const parsedBuyRate = Number(editPurchasePrice);
+    const parsedSellRate = Number(editSalePrice);
+
+    if (!trimmedName) {
+      setEditItemError("Item name is required.");
+      return;
+    }
+    if (!Number.isFinite(parsedOpening) || parsedOpening < 0) {
+      setEditItemError("Opening stock must be 0 or greater.");
+      return;
+    }
+    if (!Number.isFinite(parsedStock) || parsedStock < 0) {
+      setEditItemError("Live stock must be 0 or greater.");
+      return;
+    }
+    if (!Number.isFinite(parsedThreshold) || parsedThreshold < 0) {
+      setEditItemError("Low stock alert threshold must be 0 or greater.");
+      return;
+    }
+    if (!Number.isFinite(parsedBuyRate) || parsedBuyRate < 0) {
+      setEditItemError("Buy / opening stock rate must be 0 or greater.");
+      return;
+    }
+    if (!Number.isFinite(parsedSellRate) || parsedSellRate < 0) {
+      setEditItemError("Sell rate must be 0 or greater.");
+      return;
+    }
+
+    if (!updateItemMutation) {
+      setEditItemError(
+        "Backend procedure `salesPurchase.updateItem` is not registered on the server yet.",
+      );
+      return;
+    }
+
+    setIsSavingStockEdit(true);
+    try {
+      await updateItemMutation.mutateAsync({
+        id: editingStockItem.id,
+        name: trimmedName,
+        unit: trimmedUnit,
+        openingStock: parsedOpening,
+        openingQty: parsedOpening,
+        stockQty: parsedStock,
+        currentStock: parsedStock,
+        lowStockThreshold: parsedThreshold,
+        purchasePrice: parsedBuyRate,
+        buyRate: parsedBuyRate,
+        openingUnitCost: parsedBuyRate,
+        salePrice: parsedSellRate,
+      });
+      setEditingStockItem(null);
+      setNotice({
+        type: "success",
+        message: `Updated "${trimmedName}" (${editingStockItem.sku}) — Opening: ${parsedOpening} @ ${fmtMoney(parsedBuyRate, currency)}, Live Stock: ${parsedStock} ${trimmedUnit}.`,
+      });
+    } catch (err) {
+      setEditItemError(err instanceof Error ? err.message : "Failed to update stock item.");
+    } finally {
+      setIsSavingStockEdit(false);
+    }
+  }
+
+  async function handleDeleteStockItem(target: { id: string; sku: string; name: string }) {
+    if (deletingStockId) return;
+    setEditItemError(null);
+    setNotice(null);
+
+    if (!deleteItemMutation) {
+      const msg =
+        "Backend procedure `salesPurchase.deleteItem` is not registered on the server yet.";
+      if (editingStockItem?.id === target.id) {
+        setEditItemError(msg);
+      } else {
+        setNotice({ type: "error", message: msg });
+      }
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `Delete stock item "${target.name}" (${target.sku})? This will remove it from your stock catalog and update Opening Stock.`,
+    );
+    if (!confirmed) return;
+
+    setDeletingStockId(target.id);
+    try {
+      await deleteItemMutation.mutateAsync({ id: target.id });
+      if (editingStockItem?.id === target.id) {
+        setEditingStockItem(null);
+      }
+      setNotice({
+        type: "success",
+        message: `Deleted stock item "${target.name}" (${target.sku}).`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to delete stock item.";
+      if (editingStockItem?.id === target.id) {
+        setEditItemError(msg);
+      } else {
+        setNotice({ type: "error", message: msg });
+      }
+    } finally {
+      setDeletingStockId(null);
+    }
+  }
+
   function buildSaleInvoice(bill: SaleBillLike): PrintableInvoice {
     const rawLines = Array.isArray(bill.items) ? bill.items : [];
     const lines = rawLines.map((entry) => {
@@ -1046,18 +1482,20 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       Number(bill.subtotal) || lines.reduce((acc, l) => acc + l.amount, 0);
     const discount = Number(bill.discount) || 0;
     const total = Number(bill.total) || Math.max(0, subtotal - discount);
+    const safeSalesNo = String(bill.salesNo ?? "SV-0001");
     const voucherNo =
-      salesVoucherNoById.get(bill.id) ?? formatTypedVoucherNo(bill.salesNo, "SV");
+      (bill.id ? salesVoucherNoById.get(bill.id) : undefined) ??
+      formatTypedVoucherNo(safeSalesNo, "SV");
 
     return {
       kind: "sale",
-      invoiceNo: bill.salesNo,
+      invoiceNo: safeSalesNo,
       voucherNo,
       partyLabel: "Customer",
-      partyName: bill.customerName,
+      partyName: String(bill.customerName ?? "Customer"),
       partyPhone: bill.customerPhone ?? null,
-      dateISO: bill.soldAt,
-      paymentMethod: bill.paymentMethod,
+      dateISO: String(bill.soldAt ?? todayISO()),
+      paymentMethod: String(bill.paymentMethod ?? "cash"),
       subtotal,
       discount,
       total,
@@ -1162,7 +1600,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       setNewItemName("");
       setNewItemUnit("pcs");
       setNewOpeningStock("0");
-      await invalidateAll();
+      await utils.salesPurchase.listItems.invalidate();
     },
     onError: (e) => setNotice({ type: "error", message: e.message }),
   });
@@ -1172,15 +1610,15 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   async function ensureCustomerAssetLedger(
     rawName: string,
     currentLedgers: NonNullable<(typeof ledgersQuery.data)>,
-  ): Promise<boolean> {
+  ): Promise<{ created: boolean; error?: string }> {
     const trimmed = rawName.trim();
     const targetKey = normalizePartyKey(trimmed);
-    if (!trimmed || !targetKey) return false;
+    if (!trimmed || !targetKey) return { created: false };
 
     const alreadyExists = currentLedgers.some(
       (l) => l.type === "asset" && matchesCustomerAssetLedger(l.name, targetKey),
     );
-    if (alreadyExists) return false;
+    if (alreadyExists) return { created: false };
 
     try {
       await createLedgerMutation.mutateAsync({
@@ -1189,9 +1627,12 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         group: "customer_receivable",
         openingBalance: 0,
       });
-      return true;
-    } catch {
-      return false;
+      return { created: true };
+    } catch (err) {
+      return {
+        created: false,
+        error: `${trimmed}: ${err instanceof Error ? err.message : "Failed to create ledger"}`,
+      };
     }
   }
 
@@ -1200,22 +1641,22 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     currentLedgers: NonNullable<(typeof ledgersQuery.data)>,
     preferredLedgerId?: string | null,
     openingBalance = 0,
-  ): Promise<string | null> {
+  ): Promise<{ ledgerId: string | null; error?: string }> {
     if (preferredLedgerId) {
       const chosen = currentLedgers.find(
         (l) => l.id === preferredLedgerId && l.type === "liability",
       );
-      if (chosen) return chosen.id;
+      if (chosen) return { ledgerId: chosen.id };
     }
 
     const trimmed = rawName.trim();
     const targetKey = normalizePartyKey(trimmed);
-    if (!trimmed || !targetKey) return null;
+    if (!trimmed || !targetKey) return { ledgerId: null };
 
     const existing = currentLedgers.find(
       (l) => l.type === "liability" && matchesSupplierLiabilityLedger(l.name, targetKey),
     );
-    if (existing) return existing.id;
+    if (existing) return { ledgerId: existing.id };
 
     try {
       const created = await createLedgerMutation.mutateAsync({
@@ -1224,9 +1665,12 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         group: "supplier_payable",
         openingBalance: Math.max(0, Number(openingBalance) || 0),
       });
-      return created?.id ?? null;
-    } catch {
-      return null;
+      return { ledgerId: created?.id ?? null };
+    } catch (err) {
+      return {
+        ledgerId: null,
+        error: `${trimmed}: ${err instanceof Error ? err.message : "Failed to create ledger"}`,
+      };
     }
   }
 
@@ -1241,9 +1685,10 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
 
     setIsCreatingSupplier(true);
     try {
-      const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
+      const latestLedgers =
+        allLedgers.length > 0 ? allLedgers : ((await utils.accounting.ledgers.fetch()) ?? []);
       const openingDue = Math.max(0, Number(newSupplierOpeningDue) || 0);
-      const createdId = await ensureSupplierLiabilityLedger(
+      const { ledgerId: createdId, error } = await ensureSupplierLiabilityLedger(
         trimmed,
         latestLedgers,
         null,
@@ -1251,7 +1696,9 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       );
 
       if (!createdId) {
-        setSupplierFormError("Could not create supplier ledger. Check permissions or try again.");
+        setSupplierFormError(
+          error || "Could not create supplier ledger. Check permissions or try again.",
+        );
         return;
       }
 
@@ -1265,7 +1712,10 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       setNewSupplierName("");
       setNewSupplierOpeningDue("0");
       setSupplierModalOpen(false);
-      await invalidateAll();
+      await Promise.all([
+        utils.accounting.ledgers.invalidate(),
+        utils.accounting.overview.invalidate(),
+      ]);
       setNotice({
         type: "success",
         message: `Created supplier "${trimmed}" and linked to Liabilities ledger.`,
@@ -1279,15 +1729,31 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     }
   }
 
+  function resetPurchaseDraftForm(nextDate = todayISO()) {
+    setEditingPurchaseId(null);
+    setSupplierName("");
+    setSupplierInvoiceNo("");
+    setSupplierDropdownOpen(false);
+    setPurchasedAt(nextDate);
+    setPurchaseMethod("cash");
+    setPurchaseDiscount("0");
+    setPurchaseNotes("");
+    setLiabilityLedgerId("");
+    setPurchaseLines([{ itemId: "", quantity: 1, unitPrice: "" }]);
+  }
+
   const createPurchaseMutation = trpc.salesPurchase.createPurchase.useMutation({
     onSuccess: async (res, vars) => {
       const trimmedSupplier = vars.supplierName.trim();
-      const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
-      await ensureSupplierLiabilityLedger(
-        trimmedSupplier,
-        latestLedgers,
-        vars.liabilityLedgerId,
-      );
+      const targetKey = normalizePartyKey(trimmedSupplier);
+      const alreadyHasLedger =
+        Boolean(vars.liabilityLedgerId) ||
+        liabilityLedgers.some((l) => matchesSupplierLiabilityLedger(l.name, targetKey));
+
+      if (!alreadyHasLedger && trimmedSupplier) {
+        const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
+        await ensureSupplierLiabilityLedger(trimmedSupplier, latestLedgers, vars.liabilityLedgerId);
+      }
 
       const nextPvNo = formatTypedVoucherNo(
         res.purchaseNo,
@@ -1299,17 +1765,143 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         type: "success",
         message: `Purchase ${res.purchaseNo} (${nextPvNo}) saved (${fmtMoney(res.total, currency)}) & synced "${trimmedSupplier}" to Liabilities ledger.`,
       });
-      setSupplierName("");
-      setSupplierInvoiceNo("");
-      setPurchasedAt(todayISO());
-      setPurchaseDiscount("0");
-      setPurchaseNotes("");
-      setLiabilityLedgerId("");
-      setPurchaseLines([{ itemId: "", quantity: 1, unitPrice: "" }]);
-      await invalidateAll();
+      resetPurchaseDraftForm(todayISO());
+      await invalidatePurchasesAndLedger();
     },
     onError: (e) => setNotice({ type: "error", message: e.message }),
   });
+
+  const updatePurchaseMutation = spRouter.updatePurchase?.useMutation({
+    onSuccess: async (res, vars) => {
+      const trimmedSupplier = vars.supplierName.trim();
+      const targetKey = normalizePartyKey(trimmedSupplier);
+      const alreadyHasLedger =
+        Boolean(vars.liabilityLedgerId) ||
+        liabilityLedgers.some((l) => matchesSupplierLiabilityLedger(l.name, targetKey));
+
+      if (!alreadyHasLedger && trimmedSupplier) {
+        const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
+        await ensureSupplierLiabilityLedger(trimmedSupplier, latestLedgers, vars.liabilityLedgerId);
+      }
+
+      const rec = res && typeof res === "object" ? (res as Record<string, unknown>) : undefined;
+      const purchaseNo = String(rec?.purchaseNo ?? "");
+      const pvNo = formatTypedVoucherNo(
+        purchaseNo || undefined,
+        "PV",
+        (purchasesQuery.data?.length ?? 0) + 1,
+      );
+      const totalVal = Number(rec?.total ?? purchaseTotal ?? 0) || 0;
+
+      setNotice({
+        type: "success",
+        message: purchaseNo
+          ? `Updated Purchase ${purchaseNo} (${pvNo}) for "${trimmedSupplier}" (${fmtMoney(totalVal, currency)}).`
+          : `Updated Purchase (${pvNo}) for "${trimmedSupplier}" (${fmtMoney(totalVal, currency)}).`,
+      });
+      resetPurchaseDraftForm(todayISO());
+      await invalidatePurchasesAndLedger();
+    },
+    onError: (e) => setNotice({ type: "error", message: e.message }),
+  });
+
+  const deletePurchaseMutation = spRouter.deletePurchase?.useMutation({
+    onSuccess: async (res) => {
+      const deletedId = deletingPurchaseId;
+      setDeletingPurchaseId(null);
+      if (deletedId && editingPurchaseId === deletedId) {
+        resetPurchaseDraftForm(todayISO());
+      }
+      const rec = res && typeof res === "object" ? (res as Record<string, unknown>) : undefined;
+      const deletedNo = String(rec?.purchaseNo ?? "");
+      if (activeInvoice?.kind === "purchase" && deletedNo && activeInvoice.invoiceNo === deletedNo) {
+        setActiveInvoice(null);
+      }
+      setNotice({
+        type: "success",
+        message: deletedNo
+          ? `Deleted purchase bill ${deletedNo} and reversed its stock/accounting entries.`
+          : "Deleted purchase bill and reversed its stock/accounting entries.",
+      });
+      await invalidatePurchasesAndLedger();
+    },
+    onError: (e) => {
+      setDeletingPurchaseId(null);
+      setNotice({ type: "error", message: e.message });
+    },
+  });
+
+  function handleStartEditPurchase(bill: NonNullable<(typeof purchasesQuery.data)>[number]) {
+    setNotice(null);
+    setEditingPurchaseId(bill.id);
+
+    const billRec = bill as Record<string, unknown>;
+    const cleanSupplier = stripSupplierPrefix(bill.supplierName || "");
+    const matchedLedger =
+      (typeof billRec.liabilityLedgerId === "string" && billRec.liabilityLedgerId
+        ? liabilityLedgers.find((l) => l.id === billRec.liabilityLedgerId)
+        : undefined) ??
+      liabilityLedgers.find((l) =>
+        matchesSupplierLiabilityLedger(l.name, normalizePartyKey(cleanSupplier)),
+      );
+
+    setSupplierName(cleanSupplier || bill.supplierName || "");
+    setSupplierInvoiceNo(bill.supplierInvoiceNo || "");
+    setSupplierDropdownOpen(false);
+    setPurchasedAt(String(bill.purchasedAt || todayISO()));
+    setPurchaseMethod(
+      bill.paymentMethod === "bank" || bill.paymentMethod === "credit"
+        ? bill.paymentMethod
+        : "cash",
+    );
+    setLiabilityLedgerId(matchedLedger?.id ?? "");
+    setPurchaseDiscount(String(Number(bill.discount ?? 0) || 0));
+    setPurchaseNotes(bill.notes || "");
+
+    const rawLines = Array.isArray(bill.items) ? bill.items : [];
+    const mappedLines: DraftLine[] = rawLines
+      .map((entry) => {
+        const row = entry as Record<string, unknown>;
+        const itemId = String(row.itemId ?? row.id ?? "");
+        const qty = Math.max(1, Number(row.quantity ?? 1) || 1);
+        const rate = Number(row.unitCost ?? row.unitPrice ?? row.rate ?? 0);
+        return {
+          itemId,
+          quantity: qty,
+          unitPrice: Number.isFinite(rate) && rate >= 0 ? String(rate) : "",
+        };
+      })
+      .filter((l) => Boolean(l.itemId));
+
+    setPurchaseLines(
+      mappedLines.length > 0 ? mappedLines : [{ itemId: "", quantity: 1, unitPrice: "" }],
+    );
+
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function handleDeletePurchase(bill: NonNullable<(typeof purchasesQuery.data)>[number]) {
+    if (deletePurchaseMutation?.isPending) return;
+
+    if (!deletePurchaseMutation) {
+      setNotice({
+        type: "error",
+        message: "Backend procedure `salesPurchase.deletePurchase` is not available.",
+      });
+      return;
+    }
+
+    const pvNo =
+      purchaseVoucherNoById.get(bill.id) ?? formatTypedVoucherNo(bill.purchaseNo, "PV");
+    const confirmed = window.confirm(
+      `Delete purchase bill ${bill.purchaseNo} (${pvNo}) from "${bill.supplierName}" (${fmtMoney(bill.total, currency)})? This will reverse its stock and accounting entries.`,
+    );
+    if (!confirmed) return;
+
+    setNotice(null);
+    setDeletingPurchaseId(bill.id);
+    deletePurchaseMutation.mutate({ purchaseId: bill.id });
+  }
 
   async function handleBackfillPastCustomers() {
     if (unsyncedPastCustomers.length === 0 || isBackfillingCustomers) return;
@@ -1317,22 +1909,35 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     setIsBackfillingCustomers(true);
 
     try {
-      const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
-
+      const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? allLedgers;
       let syncedCount = 0;
+      const errors: string[] = [];
+
       for (const customer of unsyncedPastCustomers) {
-        const created = await ensureCustomerAssetLedger(customer, latestLedgers);
-        if (created) syncedCount += 1;
+        const result = await ensureCustomerAssetLedger(customer, latestLedgers);
+        if (result.created) syncedCount += 1;
+        if (result.error) errors.push(result.error);
       }
 
-      await invalidateAll();
-      setNotice({
-        type: "success",
-        message:
-          syncedCount > 0
-            ? `Synced ${syncedCount} past customer${syncedCount === 1 ? "" : "s"} to Assets ledgers.`
-            : "All past sales customers already have Assets ledgers.",
-      });
+      await Promise.all([
+        utils.accounting.ledgers.invalidate(),
+        utils.accounting.overview.invalidate(),
+      ]);
+
+      if (errors.length > 0) {
+        setNotice({
+          type: "error",
+          message: `Synced ${syncedCount} customer(s), but encountered errors: ${errors.join("; ")}`,
+        });
+      } else {
+        setNotice({
+          type: "success",
+          message:
+            syncedCount > 0
+              ? `Synced ${syncedCount} past customer${syncedCount === 1 ? "" : "s"} to Assets ledgers.`
+              : "All past sales customers already have Assets ledgers.",
+        });
+      }
     } catch (err) {
       setNotice({
         type: "error",
@@ -1349,22 +1954,35 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     setIsBackfillingSuppliers(true);
 
     try {
-      const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
-
+      const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? allLedgers;
       let syncedCount = 0;
+      const errors: string[] = [];
+
       for (const supplier of unsyncedPastSuppliers) {
-        const createdId = await ensureSupplierLiabilityLedger(supplier, latestLedgers);
-        if (createdId) syncedCount += 1;
+        const result = await ensureSupplierLiabilityLedger(supplier, latestLedgers);
+        if (result.ledgerId) syncedCount += 1;
+        if (result.error) errors.push(result.error);
       }
 
-      await invalidateAll();
-      setNotice({
-        type: "success",
-        message:
-          syncedCount > 0
-            ? `Synced ${syncedCount} past supplier${syncedCount === 1 ? "" : "s"} to Liabilities ledgers.`
-            : "All past purchase suppliers already have Liabilities ledgers.",
-      });
+      await Promise.all([
+        utils.accounting.ledgers.invalidate(),
+        utils.accounting.overview.invalidate(),
+      ]);
+
+      if (errors.length > 0) {
+        setNotice({
+          type: "error",
+          message: `Synced ${syncedCount} supplier(s), but encountered errors: ${errors.join("; ")}`,
+        });
+      } else {
+        setNotice({
+          type: "success",
+          message:
+            syncedCount > 0
+              ? `Synced ${syncedCount} past supplier${syncedCount === 1 ? "" : "s"} to Liabilities ledgers.`
+              : "All past purchase suppliers already have Liabilities ledgers.",
+        });
+      }
     } catch (err) {
       setNotice({
         type: "error",
@@ -1376,6 +1994,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   }
 
   function resetSaleDraftForm(nextDate: string) {
+    setEditingProvisionId(null);
     setSelectedPatientId("");
     setCustomerName("");
     setCustomerPhone("");
@@ -1391,24 +2010,32 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     onSuccess: async (res, vars) => {
       const currentDate = todayISO();
       const trimmedCustomer = vars.customerName.trim();
+      const targetKey = normalizePartyKey(trimmedCustomer);
+      const alreadyHasAssetLedger = assetLedgers.some((l) =>
+        matchesCustomerAssetLedger(l.name, targetKey),
+      );
 
-      const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
-      await ensureCustomerAssetLedger(trimmedCustomer, latestLedgers);
+      if (!alreadyHasAssetLedger && trimmedCustomer) {
+        const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
+        await ensureCustomerAssetLedger(trimmedCustomer, latestLedgers);
+      }
 
+      const saleRecord = resolveSaleBillFromResponse(res);
+      const safeSalesNo = saleRecord?.salesNo ?? "SV-0001";
       const nextSvNo = formatTypedVoucherNo(
-        res.salesNo,
+        safeSalesNo,
         "SV",
         (salesQuery.data?.length ?? 0) + 1,
       );
 
       setNotice({
         type: "success",
-        message: `Sales bill ${res.salesNo} (${nextSvNo}) issued (${fmtMoney(res.total, currency)}) & synced "${trimmedCustomer}" to Assets ledger.`,
+        message: `Sales bill ${safeSalesNo} (${nextSvNo}) issued (${fmtMoney(saleRecord?.total ?? 0, currency)}) & synced "${trimmedCustomer}" to Assets ledger.`,
       });
       resetSaleDraftForm(currentDate);
-      await invalidateAll();
-      if (res && typeof res === "object" && "salesNo" in res) {
-        setActiveInvoice(buildSaleInvoice(res as SaleBillLike));
+      await invalidateSalesAndLedger();
+      if (saleRecord) {
+        setActiveInvoice(buildSaleInvoice(saleRecord));
       }
     },
     onError: (e) => setNotice({ type: "error", message: e.message }),
@@ -1417,14 +2044,14 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const deleteSalesBillMutation = trpc.salesPurchase.deleteSalesBill.useMutation({
     onSuccess: async (deleted) => {
       setDeletingSalesId(null);
-      if (activeInvoice?.kind === "sale" && activeInvoice.invoiceNo === deleted.salesNo) {
+      if (activeInvoice?.kind === "sale" && activeInvoice.invoiceNo === deleted?.salesNo) {
         setActiveInvoice(null);
       }
       setNotice({
         type: "success",
-        message: `Deleted sales bill ${deleted.salesNo} and reversed its stock/accounting entries.`,
+        message: `Deleted sales bill ${deleted?.salesNo ?? ""} and reversed its stock/accounting entries.`,
       });
-      await invalidateAll();
+      await invalidateSalesAndLedger();
     },
     onError: (e) => {
       setDeletingSalesId(null);
@@ -1459,32 +2086,205 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         message: `Transferred items to Provision Bill ${res.provisionNo} (${prvNo}) for "${res.customerName}" (${fmtMoney(res.total, currency)}). Stock deducted immediately.`,
       });
       resetSaleDraftForm(currentDate);
-      await invalidateAll();
+      await Promise.all([
+        utils.salesPurchase.listItems.invalidate(),
+        utils.salesPurchase.listProvisions.invalidate(),
+      ]);
     },
     onError: (e) => setNotice({ type: "error", message: e.message }),
   });
 
+  const updateProvisionMutation = spRouter.updateProvision?.useMutation({
+    onSuccess: async (res) => {
+      const currentDate = todayISO();
+      const rec = res && typeof res === "object" ? (res as Record<string, unknown>) : undefined;
+      const provNo = String(rec?.provisionNo ?? "");
+      const prvNo = formatTypedVoucherNo(
+        provNo || undefined,
+        "PRV",
+        (provisionsQuery.data?.length ?? 0) + 1,
+      );
+      const party = String(rec?.customerName ?? customerName ?? "Customer");
+      const totalVal = Number(rec?.total ?? saleTotal ?? 0) || 0;
+
+      setNotice({
+        type: "success",
+        message: provNo
+          ? `Updated Provision Bill ${provNo} (${prvNo}) for "${party}" (${fmtMoney(totalVal, currency)}).`
+          : `Updated Provision Bill (${prvNo}) for "${party}" (${fmtMoney(totalVal, currency)}).`,
+      });
+      resetSaleDraftForm(currentDate);
+      await invalidateSalesAndLedger();
+    },
+    onError: (e) => setNotice({ type: "error", message: e.message }),
+  });
+
+  const deleteProvisionMutation = spRouter.deleteProvision?.useMutation({
+    onSuccess: async (res) => {
+      const deletedId = deletingProvisionId;
+      setDeletingProvisionId(null);
+      if (deletedId && editingProvisionId === deletedId) {
+        resetSaleDraftForm(todayISO());
+      }
+      const rec = res && typeof res === "object" ? (res as Record<string, unknown>) : undefined;
+      const provNo = String(rec?.provisionNo ?? "");
+      setNotice({
+        type: "success",
+        message: provNo
+          ? `Deleted Provision Bill ${provNo} and reversed stock/accounting entries.`
+          : "Deleted Provision Bill and reversed stock/accounting entries.",
+      });
+      await invalidateSalesAndLedger();
+    },
+    onError: (e) => {
+      setDeletingProvisionId(null);
+      setNotice({ type: "error", message: e.message });
+    },
+  });
+
+  function handleStartEditProvision(prov: NonNullable<(typeof provisionsQuery.data)>[number]) {
+    setNotice(null);
+    setEditingProvisionId(prov.id);
+
+    const provRec = prov as Record<string, unknown>;
+    const matchedPatientId =
+      typeof provRec.patientId === "string" && provRec.patientId
+        ? provRec.patientId
+        : patients.find(
+            (p) => normalizePartyKey(p.fullName) === normalizePartyKey(prov.customerName || ""),
+          )?.id ?? "";
+
+    setSelectedPatientId(matchedPatientId);
+    setCustomerName(prov.customerName || "");
+    setCustomerPhone(prov.customerPhone || "");
+    setCustomerDropdownOpen(false);
+    setSoldAt(String(prov.provisionedAt || todayISO()));
+    setSalePaymentMethod(
+      prov.paymentMethod === "bank" || prov.paymentMethod === "credit"
+        ? prov.paymentMethod
+        : "cash",
+    );
+    setSaleDiscount(String(Number(prov.discount ?? 0) || 0));
+    setSalePaidInput(
+      provRec.paidAmount !== undefined && provRec.paidAmount !== null
+        ? String(Number(provRec.paidAmount) || 0)
+        : "",
+    );
+    setSaleNotes(prov.notes || "");
+
+    const rawLines = Array.isArray(prov.items) ? prov.items : [];
+    const mappedLines: DraftLine[] = rawLines
+      .map((entry) => {
+        const row = entry as Record<string, unknown>;
+        const itemId = String(row.itemId ?? row.id ?? "");
+        const qty = Math.max(1, Number(row.quantity ?? 1) || 1);
+        const rate = Number(row.unitPrice ?? row.rate ?? 0);
+        return {
+          itemId,
+          quantity: qty,
+          unitPrice: Number.isFinite(rate) && rate >= 0 ? String(rate) : "",
+        };
+      })
+      .filter((l) => Boolean(l.itemId));
+
+    setSaleLines(
+      mappedLines.length > 0 ? mappedLines : [{ itemId: "", quantity: 1, unitPrice: "" }],
+    );
+
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function handleUpdateProvisionSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!editingProvisionId) return;
+
+    if (!updateProvisionMutation) {
+      setNotice({
+        type: "error",
+        message: "Backend procedure `salesPurchase.updateProvision` is not available.",
+      });
+      return;
+    }
+
+    const draft = validateSaleOrProvisionDraft(editingProvisionId);
+    if (!draft) return;
+
+    const selectedPatient = selectedPatientId ? patientById.get(selectedPatientId) : undefined;
+
+    updateProvisionMutation.mutate({
+      provisionBillId: editingProvisionId,
+      patientId: selectedPatientId || null,
+      customerCode: selectedPatient?.code ?? null,
+      customerName: customerName.trim(),
+      customerPhone: customerPhone || null,
+      provisionedAt: soldAt || draft.todayDate,
+      paymentMethod: salePaymentMethod,
+      paidAmount: salePaidInput.trim() !== "" ? Number(salePaidInput) : undefined,
+      discount: Number(saleDiscount) || 0,
+      notes: saleNotes || null,
+      items: draft.validLines,
+    });
+  }
+
+  function handleDeleteProvision(prov: NonNullable<(typeof provisionsQuery.data)>[number]) {
+    if (deleteProvisionMutation?.isPending) return;
+
+    if (!deleteProvisionMutation) {
+      setNotice({
+        type: "error",
+        message: "Backend procedure `salesPurchase.deleteProvision` is not available.",
+      });
+      return;
+    }
+
+    const prvNo =
+      provisionVoucherNoById.get(prov.id) ?? formatTypedVoucherNo(prov.provisionNo, "PRV");
+    const confirmed = window.confirm(
+      `Delete provision bill ${prov.provisionNo} (${prvNo}) for "${prov.customerName}" (${fmtMoney(prov.total, currency)})? This will reverse stock and accounting entries.`,
+    );
+    if (!confirmed) return;
+
+    setNotice(null);
+    setDeletingProvisionId(prov.id);
+    deleteProvisionMutation.mutate({ provisionBillId: prov.id });
+  }
+
   const issueSaleFromProvisionMutation = trpc.salesPurchase.issueSaleFromProvision.useMutation({
     onSuccess: async (res) => {
       setIssuingProvisionId(null);
-      const trimmedCustomer = String(res.salesBill?.customerName ?? "").trim();
-      if (trimmedCustomer) {
+      const salesBill = resolveSaleBillFromResponse(res);
+      const trimmedCustomer = String(salesBill?.customerName ?? "").trim();
+      const targetKey = normalizePartyKey(trimmedCustomer);
+      const alreadyHasAssetLedger =
+        !trimmedCustomer ||
+        assetLedgers.some((l) => matchesCustomerAssetLedger(l.name, targetKey));
+
+      if (!alreadyHasAssetLedger && trimmedCustomer) {
         const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
         await ensureCustomerAssetLedger(trimmedCustomer, latestLedgers);
       }
 
+      const safeSalesNo = salesBill?.salesNo ?? "SV-0001";
       const nextSvNo = formatTypedVoucherNo(
-        res.salesBill.salesNo,
+        safeSalesNo,
         "SV",
         (salesQuery.data?.length ?? 0) + 1,
       );
+      const provNo =
+        res && typeof res === "object" && "provisionNo" in res
+          ? String((res as { provisionNo?: unknown }).provisionNo ?? "")
+          : "";
 
       setNotice({
         type: "success",
-        message: `Issued Sales Bill ${res.salesBill.salesNo} (${nextSvNo}) from Provision ${res.provisionNo}.`,
+        message: provNo
+          ? `Issued Sales Bill ${safeSalesNo} (${nextSvNo}) from Provision ${provNo}.`
+          : `Issued Sales Bill ${safeSalesNo} (${nextSvNo}).`,
       });
-      await invalidateAll();
-      setActiveInvoice(buildSaleInvoice(res.salesBill as SaleBillLike));
+      await invalidateSalesAndLedger();
+      if (salesBill) {
+        setActiveInvoice(buildSaleInvoice(salesBill));
+      }
     },
     onError: (e) => {
       setIssuingProvisionId(null);
@@ -1492,52 +2292,43 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     },
   });
 
-  const consolidateBillMutation = (
-    trpc.salesPurchase as unknown as {
-      consolidateBill?: {
-        useMutation: (opts?: {
-          onSuccess?: (res: {
-            salesBill: SaleBillLike;
-            provisionIds: string[];
-          }) => Promise<void> | void;
-          onError?: (e: { message: string }) => void;
-        }) => {
-          mutateAsync: (input: {
-            provisionIds: string[];
-            soldAt: string;
-            paymentMethod: "cash" | "bank" | "credit";
-            paidAmount?: number;
-            discount?: number;
-            notes?: string | null;
-          }) => Promise<{
-            salesBill: SaleBillLike;
-            provisionIds: string[];
-          }>;
-        };
-      };
-    }
-  ).consolidateBill?.useMutation({
+  const consolidateBillMutation = trpc.salesPurchase.consolidateBill.useMutation({
     onSuccess: async (res) => {
-      const trimmedCustomer = String(res.salesBill?.customerName ?? "").trim();
-      if (trimmedCustomer) {
+      const salesBill = resolveSaleBillFromResponse(res);
+      const trimmedCustomer = String(salesBill?.customerName ?? "").trim();
+      const targetKey = normalizePartyKey(trimmedCustomer);
+      const alreadyHasAssetLedger =
+        !trimmedCustomer ||
+        assetLedgers.some((l) => matchesCustomerAssetLedger(l.name, targetKey));
+
+      if (!alreadyHasAssetLedger && trimmedCustomer) {
         const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
         await ensureCustomerAssetLedger(trimmedCustomer, latestLedgers);
       }
 
+      const safeSalesNo = salesBill?.salesNo ?? "SV-0001";
       const nextSvNo = formatTypedVoucherNo(
-        res.salesBill.salesNo,
+        safeSalesNo,
         "SV",
         (salesQuery.data?.length ?? 0) + 1,
       );
+      const rawResObj =
+        res && typeof res === "object" ? (res as Record<string, unknown>) : undefined;
+      const consolidatedCount = Array.isArray(rawResObj?.provisionIds)
+        ? rawResObj.provisionIds.length
+        : selectedProvisionsForConsolidate.length;
+      const partyLabel = trimmedCustomer || consolidatePreview.partyName || "Customer";
 
       setSelectedProvisionIds([]);
       setConsolidateModalOpen(false);
       setNotice({
         type: "success",
-        message: `Issued 1 Consolidated Sales Bill ${res.salesBill.salesNo} (${nextSvNo}) from ${res.provisionIds.length} provision bill${res.provisionIds.length === 1 ? "" : "s"} for "${res.salesBill.customerName}".`,
+        message: `Issued 1 Consolidated Sales Bill ${safeSalesNo} (${nextSvNo}) from ${consolidatedCount} provision bill${consolidatedCount === 1 ? "" : "s"} for "${partyLabel}".`,
       });
-      await invalidateAll();
-      setActiveInvoice(buildSaleInvoice(res.salesBill));
+      await invalidateSalesAndLedger();
+      if (salesBill) {
+        setActiveInvoice(buildSaleInvoice(salesBill));
+      }
     },
     onError: (e) => {
       setConsolidateFormError(e.message);
@@ -1560,12 +2351,6 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     }
     if (consolidatePreview.netTotal <= 0) {
       setConsolidateFormError("Consolidated bill total must be greater than zero.");
-      return;
-    }
-    if (!consolidateBillMutation) {
-      setConsolidateFormError(
-        "Backend procedure `salesPurchase.consolidateBill` is not available on the server.",
-      );
       return;
     }
 
@@ -1669,12 +2454,11 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
 
   function handleSelectSaleItem(idx: number, itemId: string) {
     const catalogItem = itemId ? itemById.get(itemId) : undefined;
+    const rawSalePrice = catalogItem
+      ? (catalogItem as Record<string, unknown>).salePrice
+      : undefined;
     const defaultSalePrice =
-      catalogItem &&
-      typeof (catalogItem as { salePrice?: number }).salePrice === "number" &&
-      (catalogItem as { salePrice?: number }).salePrice! > 0
-        ? String((catalogItem as { salePrice?: number }).salePrice)
-        : undefined;
+      typeof rawSalePrice === "number" && rawSalePrice > 0 ? String(rawSalePrice) : undefined;
 
     setSaleLines((prev) =>
       prev.map((row, i) => {
@@ -1688,12 +2472,11 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
 
   function handleSelectPurchaseItem(idx: number, itemId: string) {
     const catalogItem = itemId ? itemById.get(itemId) : undefined;
+    const rawBuyPrice = catalogItem
+      ? (catalogItem as Record<string, unknown>).purchasePrice
+      : undefined;
     const defaultBuyPrice =
-      catalogItem &&
-      typeof (catalogItem as { purchasePrice?: number }).purchasePrice === "number" &&
-      (catalogItem as { purchasePrice?: number }).purchasePrice! > 0
-        ? String((catalogItem as { purchasePrice?: number }).purchasePrice)
-        : undefined;
+      typeof rawBuyPrice === "number" && rawBuyPrice > 0 ? String(rawBuyPrice) : undefined;
 
     setPurchaseLines((prev) =>
       prev.map((row, i) => {
@@ -1705,7 +2488,9 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     );
   }
 
-  function validateSaleOrProvisionDraft():
+  function validateSaleOrProvisionDraft(
+    editingProvId?: string | null,
+  ):
     | {
         validLines: { itemId: string; quantity: number; unitPrice: number }[];
         netTotal: number;
@@ -1726,18 +2511,39 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       setNotice({ type: "error", message: "Enter the selling rate for every item." });
       return null;
     }
-    const overStockLine = validLines.find((l) => {
-      const catalog = itemById.get(l.itemId);
-      return catalog ? Number(l.quantity) > Number(catalog.stockQty || 0) : false;
-    });
-    if (overStockLine) {
-      const catalog = itemById.get(overStockLine.itemId);
-      setNotice({
-        type: "error",
-        message: `Insufficient stock for "${catalog?.name ?? "item"}" (${catalog?.stockQty ?? 0} ${catalog?.unit ?? "pcs"} available).`,
-      });
-      return null;
+
+    const existingProv = editingProvId
+      ? (provisionsQuery.data ?? []).find((p) => p.id === editingProvId)
+      : undefined;
+    const priorQtyByItem = new Map<string, number>();
+    if (existingProv && Array.isArray(existingProv.items)) {
+      for (const entry of existingProv.items as Record<string, unknown>[]) {
+        const id = String(entry.itemId ?? entry.id ?? "");
+        if (!id) continue;
+        const qty = Math.max(0, Number(entry.quantity ?? 0) || 0);
+        priorQtyByItem.set(id, (priorQtyByItem.get(id) ?? 0) + qty);
+      }
     }
+
+    const requestedQtyByItem = new Map<string, number>();
+    for (const l of validLines) {
+      requestedQtyByItem.set(l.itemId, (requestedQtyByItem.get(l.itemId) ?? 0) + Number(l.quantity));
+    }
+
+    for (const [itemId, requestedQty] of requestedQtyByItem.entries()) {
+      const catalog = itemById.get(itemId);
+      if (!catalog) continue;
+      const availableEffective =
+        Number(catalog.stockQty || 0) + (priorQtyByItem.get(itemId) ?? 0);
+      if (requestedQty > availableEffective) {
+        setNotice({
+          type: "error",
+          message: `Insufficient stock for "${catalog.name}" (${availableEffective} ${catalog.unit} available).`,
+        });
+        return null;
+      }
+    }
+
     const lineSum = validLines.reduce(
       (sum, l) => sum + Number(l.quantity) * Number(l.unitPrice),
       0,
@@ -1751,7 +2557,9 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       return null;
     }
     const todayDate = todayISO();
-    setSoldAt(todayDate);
+    if (!editingProvId) {
+      setSoldAt(todayDate);
+    }
     return {
       validLines: validLines.map((l) => ({
         itemId: l.itemId,
@@ -1765,6 +2573,10 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
 
   function submitSale(e: FormEvent) {
     e.preventDefault();
+    if (editingProvisionId) {
+      handleUpdateProvisionSubmit(e);
+      return;
+    }
     const draft = validateSaleOrProvisionDraft();
     if (!draft) return;
 
@@ -1781,6 +2593,33 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   }
 
   function handleTransferToProvision() {
+    if (editingProvisionId) {
+      if (!updateProvisionMutation) {
+        setNotice({
+          type: "error",
+          message: "Backend procedure `salesPurchase.updateProvision` is not available.",
+        });
+        return;
+      }
+      const draft = validateSaleOrProvisionDraft(editingProvisionId);
+      if (!draft) return;
+      const selectedPatient = selectedPatientId ? patientById.get(selectedPatientId) : undefined;
+      updateProvisionMutation.mutate({
+        provisionBillId: editingProvisionId,
+        patientId: selectedPatientId || null,
+        customerCode: selectedPatient?.code ?? null,
+        customerName: customerName.trim(),
+        customerPhone: customerPhone || null,
+        provisionedAt: soldAt || draft.todayDate,
+        paymentMethod: salePaymentMethod,
+        paidAmount: salePaidInput.trim() !== "" ? Number(salePaidInput) : undefined,
+        discount: Number(saleDiscount) || 0,
+        notes: saleNotes || null,
+        items: draft.validLines,
+      });
+      return;
+    }
+
     const draft = validateSaleOrProvisionDraft();
     if (!draft) return;
 
@@ -1821,21 +2660,25 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     });
   }
 
-  async function submitPurchase(e: FormEvent) {
-    e.preventDefault();
+  async function validatePurchaseDraft(
+    editingPurId?: string | null,
+  ): Promise<{
+    validLines: { itemId: string; quantity: number; unitCost: number }[];
+    resolvedLiabilityId: string | null;
+  } | null> {
     setNotice(null);
     if (!supplierName.trim()) {
       setNotice({ type: "error", message: "Enter a supplier name." });
-      return;
+      return null;
     }
     const validLines = purchaseLines.filter((l) => l.itemId && Number(l.quantity) > 0);
     if (validLines.length === 0) {
       setNotice({ type: "error", message: "Select at least one item for the purchase bill." });
-      return;
+      return null;
     }
     if (validLines.some((l) => l.unitPrice.trim() === "" || Number(l.unitPrice) < 0)) {
       setNotice({ type: "error", message: "Enter the purchase rate for every item." });
-      return;
+      return null;
     }
     const lineSum = validLines.reduce(
       (sum, l) => sum + Number(l.quantity) * Number(l.unitPrice),
@@ -1847,31 +2690,104 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         type: "error",
         message: "Cannot issue a purchase bill with zero or negative total value.",
       });
-      return;
+      return null;
+    }
+
+    const existingPur = editingPurId
+      ? (purchasesQuery.data ?? []).find((p) => p.id === editingPurId)
+      : undefined;
+    const priorQtyByItem = new Map<string, number>();
+    if (existingPur && Array.isArray(existingPur.items)) {
+      for (const entry of existingPur.items as Record<string, unknown>[]) {
+        const id = String(entry.itemId ?? entry.id ?? "");
+        if (!id) continue;
+        const qty = Math.max(0, Number(entry.quantity ?? 0) || 0);
+        priorQtyByItem.set(id, (priorQtyByItem.get(id) ?? 0) + qty);
+      }
+    }
+
+    const nextQtyByItem = new Map<string, number>();
+    for (const l of validLines) {
+      nextQtyByItem.set(l.itemId, (nextQtyByItem.get(l.itemId) ?? 0) + Number(l.quantity));
+    }
+
+    for (const [itemId, priorQty] of priorQtyByItem.entries()) {
+      const catalog = itemById.get(itemId);
+      if (!catalog) continue;
+      const nextQty = nextQtyByItem.get(itemId) ?? 0;
+      const netDelta = nextQty - priorQty;
+      if (netDelta < 0 && Number(catalog.stockQty || 0) + netDelta < 0) {
+        setNotice({
+          type: "error",
+          message: `Cannot reduce "${catalog.name}" by ${Math.abs(netDelta)} ${catalog.unit} because only ${catalog.stockQty} ${catalog.unit} is currently in stock.`,
+        });
+        return null;
+      }
     }
 
     const trimmedSupplier = supplierName.trim();
-    const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
-    const resolvedLiabilityId = await ensureSupplierLiabilityLedger(
-      trimmedSupplier,
-      latestLedgers,
-      liabilityLedgerId || null,
-    );
+    const targetKey = normalizePartyKey(trimmedSupplier);
+    const existingLedgerId =
+      liabilityLedgerId ||
+      liabilityLedgers.find((l) => matchesSupplierLiabilityLedger(l.name, targetKey))?.id ||
+      null;
+
+    let resolvedLiabilityId = existingLedgerId;
+    if (!resolvedLiabilityId && trimmedSupplier) {
+      const latestLedgers = (await utils.accounting.ledgers.fetch()) ?? [];
+      const synced = await ensureSupplierLiabilityLedger(trimmedSupplier, latestLedgers, null);
+      resolvedLiabilityId = synced.ledgerId;
+    }
+
+    return {
+      validLines: validLines.map((l) => ({
+        itemId: l.itemId,
+        quantity: Number(l.quantity),
+        unitCost: Number(l.unitPrice),
+      })),
+      resolvedLiabilityId,
+    };
+  }
+
+  async function submitPurchase(e: FormEvent) {
+    e.preventDefault();
+    const draft = await validatePurchaseDraft(editingPurchaseId);
+    if (!draft) return;
+
+    const trimmedSupplier = supplierName.trim();
+
+    if (editingPurchaseId) {
+      if (!updatePurchaseMutation) {
+        setNotice({
+          type: "error",
+          message: "Backend procedure `salesPurchase.updatePurchase` is not available.",
+        });
+        return;
+      }
+
+      updatePurchaseMutation.mutate({
+        purchaseId: editingPurchaseId,
+        supplierName: trimmedSupplier,
+        supplierInvoiceNo: supplierInvoiceNo || null,
+        purchasedAt,
+        paymentMethod: purchaseMethod,
+        liabilityLedgerId: purchaseMethod === "credit" ? draft.resolvedLiabilityId : null,
+        discount: Number(purchaseDiscount) || 0,
+        notes: purchaseNotes || null,
+        items: draft.validLines,
+      });
+      return;
+    }
 
     createPurchaseMutation.mutate({
       supplierName: trimmedSupplier,
       supplierInvoiceNo: supplierInvoiceNo || null,
       purchasedAt,
       paymentMethod: purchaseMethod,
-      liabilityLedgerId:
-        purchaseMethod === "credit" ? resolvedLiabilityId || liabilityLedgerId || null : null,
+      liabilityLedgerId: purchaseMethod === "credit" ? draft.resolvedLiabilityId : null,
       discount: Number(purchaseDiscount) || 0,
       notes: purchaseNotes || null,
-      items: validLines.map((l) => ({
-        itemId: l.itemId,
-        quantity: Number(l.quantity),
-        unitCost: Number(l.unitPrice),
-      })),
+      items: draft.validLines,
     });
   }
 
@@ -1906,10 +2822,34 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const isSubmittingSaleOrProvision =
     createSaleMutation.isPending ||
     createProvisionMutation.isPending ||
+    Boolean(updateProvisionMutation?.isPending) ||
     createLedgerMutation.isPending;
 
+  const isSubmittingPurchase =
+    createPurchaseMutation.isPending ||
+    Boolean(updatePurchaseMutation?.isPending) ||
+    createLedgerMutation.isPending;
+
+  const editingProvisionVoucherNo = useMemo(() => {
+    if (!editingProvisionId) return null;
+    const found = (provisionsQuery.data ?? []).find((p) => p.id === editingProvisionId);
+    if (!found) return null;
+    return `${found.provisionNo} (${
+      provisionVoucherNoById.get(found.id) ?? formatTypedVoucherNo(found.provisionNo, "PRV")
+    })`;
+  }, [editingProvisionId, provisionsQuery.data, provisionVoucherNoById]);
+
+  const editingPurchaseVoucherNo = useMemo(() => {
+    if (!editingPurchaseId) return null;
+    const found = (purchasesQuery.data ?? []).find((p) => p.id === editingPurchaseId);
+    if (!found) return null;
+    return `${found.purchaseNo} (${
+      purchaseVoucherNoById.get(found.id) ?? formatTypedVoucherNo(found.purchaseNo, "PV")
+    })`;
+  }, [editingPurchaseId, purchasesQuery.data, purchaseVoucherNoById]);
+
   const stockReportCard = (
-    <Card>
+    <Card id="printable-stock-report">
       <CardHeader className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle className="flex items-center gap-1.5 text-xs font-semibold">
@@ -1939,9 +2879,9 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
             <button
               key={filterMode}
               type="button"
-              onClick={() => setStockFilter(filterMode)}
+              onClick={() => startTransition(() => setStockFilter(filterMode))}
               className={cn(
-                "rounded border px-2 py-0.5 text-[10px] font-semibold capitalize transition",
+                "rounded border px-2 py-0.5 text-[10px] font-semibold capitalize transition-none",
                 stockFilter === filterMode
                   ? "border-primary bg-primary text-primary-foreground"
                   : "border-border bg-card text-muted-foreground hover:text-foreground",
@@ -1959,7 +2899,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
             variant="outline"
             size="sm"
             className="h-6 px-2 text-[10px]"
-            onClick={() => window.print()}
+            onClick={() => triggerPrint("report")}
           >
             <Printer className="mr-1 size-3" /> Print Report
           </Button>
@@ -1979,13 +2919,17 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
               <th className="py-1.5 pr-2 text-right">Buy Rate</th>
               <th className="py-1.5 pr-2 text-right">Stock Value</th>
               <th className="py-1.5 pr-2 text-right">Sales Value</th>
-              <th className="py-1.5 text-right">Status</th>
+              <th className="py-1.5 pr-2 text-right">Status</th>
+              {canManageItems && <th className="no-print py-1.5 text-right">Actions</th>}
             </tr>
           </thead>
           <tbody>
             {filteredStockReport.length === 0 ? (
               <tr>
-                <td colSpan={10} className="py-4 text-center text-muted-foreground">
+                <td
+                  colSpan={canManageItems ? 11 : 10}
+                  className="py-4 text-center text-muted-foreground"
+                >
                   No matching stock records found.
                 </td>
               </tr>
@@ -2015,7 +2959,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                   <td className="py-1.5 pr-2 text-right">
                     {fmtMoney(row.salesValue, currency)}
                   </td>
-                  <td className="py-1.5 text-right">
+                  <td className="py-1.5 pr-2 text-right">
                     <span
                       className={cn(
                         "inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold",
@@ -2033,6 +2977,39 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                           : "In Stock"}
                     </span>
                   </td>
+                  {canManageItems && (
+                    <td className="no-print py-1.5 text-right">
+                      <div className="inline-flex items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-6 px-1.5 text-[10px]"
+                          onClick={() => openEditStockModal(row.id)}
+                        >
+                          <Pencil className="mr-1 size-3" /> Edit
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          aria-label={`Delete ${row.name}`}
+                          title={`Delete ${row.name}`}
+                          className="h-6 w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                          disabled={deletingStockId === row.id}
+                          onClick={() =>
+                            handleDeleteStockItem({
+                              id: row.id,
+                              sku: row.sku,
+                              name: row.name,
+                            })
+                          }
+                        >
+                          <Trash2 className="size-3" />
+                        </Button>
+                      </div>
+                    </td>
+                  )}
                 </tr>
               ))
             )}
@@ -2043,23 +3020,42 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   );
 
   return (
-    <div className="space-y-2.5 text-[13px]">
+    <div
+      data-print-target={printTarget ?? undefined}
+      className="space-y-2.5 text-[13px]"
+    >
       <style>{`
         @media print {
           body * {
             visibility: hidden !important;
           }
-          #printable-invoice-sheet,
-          #printable-invoice-sheet * {
+          [data-print-target="invoice"] #printable-invoice-sheet,
+          [data-print-target="invoice"] #printable-invoice-sheet * {
             visibility: visible !important;
           }
-          #printable-invoice-sheet {
+          [data-print-target="invoice"] #printable-invoice-sheet {
             position: fixed !important;
             inset: 0 !important;
             width: 100% !important;
             max-width: 100% !important;
             margin: 0 !important;
             padding: 24px !important;
+            border: none !important;
+            box-shadow: none !important;
+            background: #ffffff !important;
+            color: #000000 !important;
+          }
+          [data-print-target="report"] #printable-stock-report,
+          [data-print-target="report"] #printable-stock-report * {
+            visibility: visible !important;
+          }
+          [data-print-target="report"] #printable-stock-report {
+            position: fixed !important;
+            inset: 0 !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            margin: 0 !important;
+            padding: 20px !important;
             border: none !important;
             box-shadow: none !important;
             background: #ffffff !important;
@@ -2153,10 +3149,8 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         </div>
       )}
 
-      {/* ── Stock mode puts Stock Reports & Movement Summary right at top ──── */}
       {isStockMode && stockReportCard}
 
-      {/* ── Top KPI Strip ─────────────────────────────────────────────── */}
       {!isStockMode && (
         <div className="no-print grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
           {showSalesSection && (
@@ -2243,7 +3237,6 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         </div>
       )}
 
-      {/* ── New Customer Sales Bill / New Supplier Purchase Bill ──────────── */}
       {!isStockMode && (
         <div
           className={cn(
@@ -2252,12 +3245,25 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
           )}
         >
           {showSalesSection && (
-            <Card>
-              <CardHeader className="px-3.5 py-2">
+            <Card className={cn(editingProvisionId && "ring-1 ring-amber-500/60")}>
+              <CardHeader className="flex flex-row items-center justify-between gap-2 px-3.5 py-2">
                 <CardTitle className="flex items-center gap-1.5 text-xs font-semibold">
                   <ShoppingBag className="size-3.5 text-primary" />
-                  New Customer Sales Bill
+                  {editingProvisionId
+                    ? `Editing Provision Bill ${editingProvisionVoucherNo ?? ""}`
+                    : "New Customer Sales Bill"}
                 </CardTitle>
+                {editingProvisionId && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-[10px] text-muted-foreground hover:text-foreground"
+                    onClick={() => resetSaleDraftForm(todayISO())}
+                  >
+                    <X className="mr-1 size-3" /> Cancel Edit
+                  </Button>
+                )}
               </CardHeader>
               <CardContent className="px-3.5 pt-0 pb-3">
                 <form onSubmit={submitSale} className="space-y-2">
@@ -2554,28 +3560,56 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="h-7 px-2.5 text-xs"
-                        disabled={isSubmittingSaleOrProvision}
-                        onClick={handleTransferToProvision}
-                      >
-                        <ClipboardList className="mr-1 size-3.5" />
-                        {createProvisionMutation.isPending
-                          ? "Transferring…"
-                          : "Transfer to Provision Bill"}
-                      </Button>
-                      <Button
-                        type="submit"
-                        size="sm"
-                        className="h-7 px-2.5 text-xs"
-                        disabled={isSubmittingSaleOrProvision}
-                      >
-                        <FilePlus2 className="mr-1 size-3.5" />
-                        {createSaleMutation.isPending ? "Saving…" : "Issue Sales Bill"}
-                      </Button>
+                      {editingProvisionId ? (
+                        <>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 px-2.5 text-xs"
+                            disabled={isSubmittingSaleOrProvision}
+                            onClick={() => resetSaleDraftForm(todayISO())}
+                          >
+                            Cancel
+                          </Button>
+                          <Button
+                            type="submit"
+                            size="sm"
+                            className="h-7 px-2.5 text-xs"
+                            disabled={isSubmittingSaleOrProvision}
+                          >
+                            <ClipboardList className="mr-1 size-3.5" />
+                            {updateProvisionMutation?.isPending
+                              ? "Updating…"
+                              : "Update Provision Bill"}
+                          </Button>
+                        </>
+                      ) : (
+                        <>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 px-2.5 text-xs"
+                            disabled={isSubmittingSaleOrProvision}
+                            onClick={handleTransferToProvision}
+                          >
+                            <ClipboardList className="mr-1 size-3.5" />
+                            {createProvisionMutation.isPending
+                              ? "Transferring…"
+                              : "Transfer to Provision Bill"}
+                          </Button>
+                          <Button
+                            type="submit"
+                            size="sm"
+                            className="h-7 px-2.5 text-xs"
+                            disabled={isSubmittingSaleOrProvision}
+                          >
+                            <FilePlus2 className="mr-1 size-3.5" />
+                            {createSaleMutation.isPending ? "Saving…" : "Issue Sales Bill"}
+                          </Button>
+                        </>
+                      )}
                     </div>
                   </div>
                 </form>
@@ -2584,24 +3618,39 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
           )}
 
           {showPurchaseSection && (
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between px-3.5 py-2">
+            <Card className={cn(editingPurchaseId && "ring-1 ring-amber-500/60")}>
+              <CardHeader className="flex flex-row items-center justify-between gap-2 px-3.5 py-2">
                 <CardTitle className="flex items-center gap-1.5 text-xs font-semibold">
                   <PackagePlus className="size-3.5 text-primary" />
-                  New Supplier Purchase Bill
+                  {editingPurchaseId
+                    ? `Editing Purchase Bill ${editingPurchaseVoucherNo ?? ""}`
+                    : "New Supplier Purchase Bill"}
                 </CardTitle>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSupplierFormError(null);
-                    setNewSupplierName("");
-                    setNewSupplierOpeningDue("0");
-                    setSupplierModalOpen(true);
-                  }}
-                  className="inline-flex items-center gap-1 rounded bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary hover:bg-primary/15"
-                >
-                  <Plus className="size-3" /> New Supplier
-                </button>
+                <div className="flex items-center gap-2">
+                  {editingPurchaseId && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 text-[10px] text-muted-foreground hover:text-foreground"
+                      onClick={() => resetPurchaseDraftForm(todayISO())}
+                    >
+                      <X className="mr-1 size-3" /> Cancel Edit
+                    </Button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSupplierFormError(null);
+                      setNewSupplierName("");
+                      setNewSupplierOpeningDue("0");
+                      setSupplierModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1 rounded bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary hover:bg-primary/15"
+                  >
+                    <Plus className="size-3" /> New Supplier
+                  </button>
+                </div>
               </CardHeader>
               <CardContent className="px-3.5 pt-0 pb-3">
                 <form onSubmit={submitPurchase} className="space-y-2">
@@ -2893,15 +3942,35 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                         {fmtMoney(purchaseTotal, currency)}
                       </strong>
                     </div>
-                    <Button
-                      type="submit"
-                      size="sm"
-                      className="h-7 px-2.5 text-xs"
-                      disabled={createPurchaseMutation.isPending || createLedgerMutation.isPending}
-                    >
-                      <PackagePlus className="mr-1 size-3.5" />
-                      {createPurchaseMutation.isPending ? "Saving…" : "Record Purchase Bill"}
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {editingPurchaseId && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-2.5 text-xs"
+                          disabled={isSubmittingPurchase}
+                          onClick={() => resetPurchaseDraftForm(todayISO())}
+                        >
+                          Cancel
+                        </Button>
+                      )}
+                      <Button
+                        type="submit"
+                        size="sm"
+                        className="h-7 px-2.5 text-xs"
+                        disabled={isSubmittingPurchase}
+                      >
+                        <PackagePlus className="mr-1 size-3.5" />
+                        {isSubmittingPurchase
+                          ? editingPurchaseId
+                            ? "Updating…"
+                            : "Saving…"
+                          : editingPurchaseId
+                            ? "Update Purchase Bill"
+                            : "Record Purchase Bill"}
+                      </Button>
+                    </div>
                   </div>
                 </form>
               </CardContent>
@@ -2910,7 +3979,6 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         </div>
       )}
 
-      {/* ── Provision Bills Section (Sales view) ────────────────────────── */}
       {showSalesSection && (
         <Card className="no-print">
           <CardHeader className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
@@ -2926,20 +3994,22 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                 value={provisionPatientFilter}
                 onChange={(e) => {
                   const nextKey = e.target.value;
-                  setProvisionPatientFilter(nextKey);
-                  if (nextKey !== "all") {
-                    const partyOpenIds = openProvisionBills
-                      .filter((p) => {
-                        const key =
-                          (p as { patientId?: string | null }).patientId ||
-                          normalizePartyKey(p.customerName || "unknown");
-                        return key === nextKey;
-                      })
-                      .map((p) => p.id);
-                    setSelectedProvisionIds(partyOpenIds);
-                  } else {
-                    setSelectedProvisionIds([]);
-                  }
+                  startTransition(() => {
+                    setProvisionPatientFilter(nextKey);
+                    if (nextKey !== "all") {
+                      const partyOpenIds = openProvisionBills
+                        .filter((p) => {
+                          const key =
+                            (p as { patientId?: string | null }).patientId ||
+                            normalizePartyKey(p.customerName || "unknown");
+                          return key === nextKey;
+                        })
+                        .map((p) => p.id);
+                      setSelectedProvisionIds(partyOpenIds);
+                    } else {
+                      setSelectedProvisionIds([]);
+                    }
+                  });
                 }}
                 className="h-6 rounded-md border border-input bg-background px-2 text-[11px]"
               >
@@ -2986,7 +4056,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b text-[11px] text-muted-foreground">
-                  <th className="py-1 pr-2 w-7">Sel</th>
+                  <th className="w-7 py-1 pr-2">Sel</th>
                   <th className="py-1 pr-2">Provision / PRV #</th>
                   <th className="py-1 pr-2">Customer / Patient</th>
                   <th className="py-1 pr-2">Items</th>
@@ -3010,9 +4080,13 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                       provisionVoucherNoById.get(prov.id) ??
                       formatTypedVoucherNo(prov.provisionNo, "PRV");
                     const isOpen = !isProvisionTransferredToBill(prov as Record<string, unknown>);
-                    const isSelected = selectedProvisionIds.includes(prov.id);
+                    const isSelected = selectedProvisionIdSet.has(prov.id);
+                    const isEditingThis = editingProvisionId === prov.id;
                     const isIssuingThis =
                       issuingProvisionId === prov.id && issueSaleFromProvisionMutation.isPending;
+                    const isDeletingThis =
+                      deletingProvisionId === prov.id &&
+                      Boolean(deleteProvisionMutation?.isPending);
                     const itemSummary = Array.isArray(prov.items)
                       ? prov.items
                           .map((it) => {
@@ -3030,6 +4104,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                         className={cn(
                           "border-b border-border/50",
                           isSelected && "bg-primary/5",
+                          isEditingThis && "bg-amber-500/10",
                         )}
                       >
                         <td className="py-1 pr-2">
@@ -3079,18 +4154,50 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                         <td className="py-1 text-right">
                           <div className="inline-flex items-center gap-1">
                             {isOpen && (
-                              <Button
-                                type="button"
-                                size="sm"
-                                className="h-6 px-2 text-[11px]"
-                                disabled={isIssuingThis}
-                                onClick={() =>
-                                  handleIssueSalesBillFromProvision(prov.id, prov.paymentMethod)
-                                }
-                              >
-                                <FilePlus2 className="mr-1 size-3" />
-                                {isIssuingThis ? "Issuing…" : "Issue Sales Bill"}
-                              </Button>
+                              <>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  className="h-6 px-2 text-[11px]"
+                                  disabled={isIssuingThis || isDeletingThis}
+                                  onClick={() =>
+                                    handleIssueSalesBillFromProvision(prov.id, prov.paymentMethod)
+                                  }
+                                >
+                                  <FilePlus2 className="mr-1 size-3" />
+                                  {isIssuingThis ? "Issuing…" : "Issue Sales Bill"}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant={isEditingThis ? "secondary" : "outline"}
+                                  size="sm"
+                                  className="h-6 px-1.5 text-[11px]"
+                                  aria-label={`Edit provision bill ${prov.provisionNo}`}
+                                  title={`Edit ${prov.provisionNo}`}
+                                  disabled={isIssuingThis || isDeletingThis}
+                                  onClick={() => handleStartEditProvision(prov)}
+                                >
+                                  <Pencil className="mr-1 size-3" /> Edit
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon"
+                                  aria-label={`Delete provision bill ${prov.provisionNo}`}
+                                  title={`Delete ${prov.provisionNo}`}
+                                  className="h-6 w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                  disabled={
+                                    isDeletingThis ||
+                                    isIssuingThis ||
+                                    Boolean(deleteProvisionMutation?.isPending)
+                                  }
+                                  onClick={() => handleDeleteProvision(prov)}
+                                >
+                                  <Trash2
+                                    className={cn("size-3", isDeletingThis && "animate-pulse")}
+                                  />
+                                </Button>
+                              </>
                             )}
                             <Button
                               type="button"
@@ -3113,7 +4220,6 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         </Card>
       )}
 
-      {/* ── Stock Catalog (Stock mode only) & Recent Bills ─────────────── */}
       <div className="no-print grid gap-3 lg:grid-cols-12">
         {isStockMode && (
           <Card className="lg:col-span-6">
@@ -3194,13 +4300,17 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                       <th className="py-1 pr-2">SKU</th>
                       <th className="py-1 pr-2">Item Name</th>
                       <th className="py-1 pr-2 text-right">Opening</th>
-                      <th className="py-1 text-right">Live Stock</th>
+                      <th className="py-1 pr-2 text-right">Live Stock</th>
+                      {canManageItems && <th className="py-1 text-right">Actions</th>}
                     </tr>
                   </thead>
                   <tbody>
                     {items.length === 0 ? (
                       <tr>
-                        <td colSpan={4} className="py-3 text-center text-muted-foreground">
+                        <td
+                          colSpan={canManageItems ? 5 : 4}
+                          className="py-3 text-center text-muted-foreground"
+                        >
                           No items in catalog yet.
                         </td>
                       </tr>
@@ -3214,7 +4324,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                             <td className="py-1 pr-2 text-right text-muted-foreground">
                               {openingQty} {it.unit}
                             </td>
-                            <td className="py-1 text-right">
+                            <td className="py-1 pr-2 text-right">
                               <span
                                 className={cn(
                                   "inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold",
@@ -3226,6 +4336,39 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                                 {it.stockQty} {it.unit}
                               </span>
                             </td>
+                            {canManageItems && (
+                              <td className="py-1 text-right">
+                                <div className="inline-flex items-center gap-1">
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-6 px-1.5 text-[10px]"
+                                    onClick={() => openEditStockModal(it.id)}
+                                  >
+                                    <Pencil className="mr-1 size-3" /> Edit
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon"
+                                    aria-label={`Delete ${it.name}`}
+                                    title={`Delete ${it.name}`}
+                                    className="h-6 w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                    disabled={deletingStockId === it.id}
+                                    onClick={() =>
+                                      handleDeleteStockItem({
+                                        id: it.id,
+                                        sku: it.sku,
+                                        name: it.name,
+                                      })
+                                    }
+                                  >
+                                    <Trash2 className="size-3" />
+                                  </Button>
+                                </div>
+                              </td>
+                            )}
                           </tr>
                         );
                       })
@@ -3349,7 +4492,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                       <th className="py-1 pr-2">Bill / PV #</th>
                       <th className="py-1 pr-2">Supplier</th>
                       <th className="py-1 pr-2 text-right">Total</th>
-                      <th className="py-1 text-right">Print</th>
+                      <th className="py-1 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -3363,8 +4506,19 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                       (purchasesQuery.data ?? []).map((b) => {
                         const pvNo =
                           purchaseVoucherNoById.get(b.id) ?? formatTypedVoucherNo(b.purchaseNo, "PV");
+                        const isEditingThis = editingPurchaseId === b.id;
+                        const isDeletingThis =
+                          deletingPurchaseId === b.id &&
+                          Boolean(deletePurchaseMutation?.isPending);
+
                         return (
-                          <tr key={b.id} className="border-b border-border/50">
+                          <tr
+                            key={b.id}
+                            className={cn(
+                              "border-b border-border/50",
+                              isEditingThis && "bg-amber-500/10",
+                            )}
+                          >
                             <td className="py-1 pr-2 font-mono text-[11px]">
                               <div>{b.purchaseNo}</div>
                               <div className="text-[10px] text-muted-foreground">{pvNo}</div>
@@ -3380,15 +4534,45 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                               {fmtMoney(b.total, currency)}
                             </td>
                             <td className="py-1 text-right">
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                className="h-6 px-1.5 text-[11px]"
-                                onClick={() => setActiveInvoice(buildPurchaseInvoice(b))}
-                              >
-                                <Eye className="mr-1 size-3" /> Bill
-                              </Button>
+                              <div className="inline-flex items-center gap-1">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-6 px-1.5 text-[11px]"
+                                  onClick={() => setActiveInvoice(buildPurchaseInvoice(b))}
+                                >
+                                  <Eye className="mr-1 size-3" /> Bill
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant={isEditingThis ? "secondary" : "outline"}
+                                  size="sm"
+                                  className="h-6 px-1.5 text-[11px]"
+                                  aria-label={`Edit purchase bill ${b.purchaseNo}`}
+                                  title={`Edit ${b.purchaseNo}`}
+                                  disabled={isDeletingThis}
+                                  onClick={() => handleStartEditPurchase(b)}
+                                >
+                                  <Pencil className="mr-1 size-3" /> Edit
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon"
+                                  aria-label={`Delete purchase bill ${b.purchaseNo}`}
+                                  title={`Delete ${b.purchaseNo}`}
+                                  className="h-6 w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                  disabled={
+                                    isDeletingThis || Boolean(deletePurchaseMutation?.isPending)
+                                  }
+                                  onClick={() => handleDeletePurchase(b)}
+                                >
+                                  <Trash2
+                                    className={cn("size-3", isDeletingThis && "animate-pulse")}
+                                  />
+                                </Button>
+                              </div>
                             </td>
                           </tr>
                         );
@@ -3402,7 +4586,205 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         </div>
       </div>
 
-      {/* ── Consolidate Provision Bills Modal ───────────────────────────── */}
+      {editingStockItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit stock item"
+          onClick={() => setEditingStockItem(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-border bg-background p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-bold">
+                  Edit Stock Item ({editingStockItem.sku})
+                </h2>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Update item name, unit, opening stock, live stock, rates, or delete the item.
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="Close edit stock modal"
+                className="h-7 w-7"
+                onClick={() => setEditingStockItem(null)}
+              >
+                <X className="size-4" />
+              </Button>
+            </div>
+
+            <form onSubmit={handleSaveEditedItem} className="mt-4 space-y-3">
+              <div className="grid gap-2.5 sm:grid-cols-3">
+                <div className="space-y-1 sm:col-span-2">
+                  <Label htmlFor="edit-item-name" className="text-xs">
+                    Item Name *
+                  </Label>
+                  <Input
+                    id="edit-item-name"
+                    value={editItemName}
+                    onChange={(e) => setEditItemName(e.target.value)}
+                    className="h-8 text-xs"
+                    required
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="edit-item-unit" className="text-xs">
+                    Unit *
+                  </Label>
+                  <Input
+                    id="edit-item-unit"
+                    value={editItemUnit}
+                    onChange={(e) => setEditItemUnit(e.target.value)}
+                    className="h-8 text-xs"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-3">
+                <div className="space-y-1">
+                  <Label htmlFor="edit-opening-stock" className="text-xs">
+                    Opening Stock
+                  </Label>
+                  <Input
+                    id="edit-opening-stock"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={editOpeningStock}
+                    onChange={(e) => setEditOpeningStock(e.target.value)}
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="edit-live-stock" className="text-xs">
+                    Live Stock *
+                  </Label>
+                  <Input
+                    id="edit-live-stock"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={editLiveStock}
+                    onChange={(e) => setEditLiveStock(e.target.value)}
+                    className="h-8 text-xs"
+                    required
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="edit-low-threshold" className="text-xs">
+                    Low Alert ≤
+                  </Label>
+                  <Input
+                    id="edit-low-threshold"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={editLowThreshold}
+                    onChange={(e) => setEditLowThreshold(e.target.value)}
+                    className="h-8 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="edit-purchase-price" className="text-xs">
+                    Opening / Buy Rate ({currency})
+                  </Label>
+                  <Input
+                    id="edit-purchase-price"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={editPurchasePrice}
+                    onChange={(e) => setEditPurchasePrice(e.target.value)}
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="edit-sale-price" className="text-xs">
+                    Sell Rate ({currency})
+                  </Label>
+                  <Input
+                    id="edit-sale-price"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={editSalePrice}
+                    onChange={(e) => setEditSalePrice(e.target.value)}
+                    className="h-8 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-border/70 bg-secondary/20 px-3 py-2 text-xs flex items-center justify-between">
+                <span className="text-muted-foreground">Opening Stock Value</span>
+                <strong className="font-display">
+                  {fmtMoney(
+                    Math.max(0, Number(editOpeningStock) || 0) *
+                      Math.max(0, Number(editPurchasePrice) || 0),
+                    currency,
+                  )}
+                </strong>
+              </div>
+
+              {editItemError && (
+                <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">
+                  {editItemError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-2">
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  className="h-8 text-xs"
+                  disabled={deletingStockId === editingStockItem.id || isSavingStockEdit}
+                  onClick={() =>
+                    handleDeleteStockItem({
+                      id: editingStockItem.id,
+                      sku: editingStockItem.sku,
+                      name: editingStockItem.name,
+                    })
+                  }
+                >
+                  <Trash2 className="mr-1 size-3.5" />
+                  {deletingStockId === editingStockItem.id ? "Deleting…" : "Delete Item"}
+                </Button>
+
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-8 text-xs"
+                    onClick={() => setEditingStockItem(null)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    className="h-8 text-xs"
+                    disabled={isSavingStockEdit}
+                  >
+                    {isSavingStockEdit ? "Saving…" : "Save Changes"}
+                  </Button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {consolidateModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
@@ -3640,7 +5022,6 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         </div>
       )}
 
-      {/* ── Create Supplier Modal ───────────────────────────────────────── */}
       {supplierModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
@@ -3733,7 +5114,6 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         </div>
       )}
 
-      {/* ── Printable Invoice Preview Modal ─────────────────────────────────── */}
       {activeInvoice && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
@@ -3752,7 +5132,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                 Printable Invoice Preview
               </span>
               <div className="flex items-center gap-2">
-                <Button type="button" size="sm" onClick={() => window.print()}>
+                <Button type="button" size="sm" onClick={() => triggerPrint("invoice")}>
                   <Printer className="mr-1.5 size-4" /> Print Invoice
                 </Button>
                 <Button

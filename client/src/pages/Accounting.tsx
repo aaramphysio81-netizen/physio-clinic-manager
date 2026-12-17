@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useCallback, useDeferredValue, useMemo, useState } from "react";
 import { Link } from "wouter";
 import {
+  AlertTriangle,
   ArrowDownRight,
   ArrowLeftRight,
   ArrowUpRight,
@@ -47,14 +48,16 @@ import {
   formatLedgerTypeLabel,
   LEDGER_TYPE_LABEL,
   LIABILITY_KINDS,
+  PURCHASE_CODE,
   STANDARD_LEDGER_TYPES,
+  type ActualClosingStockSummary,
   type LedgerType,
   type StandardLedgerType,
 } from "@shared/accounting";
 import { canEditPostedEntries, canPerformActivity } from "@shared/constants";
 
 type FigureKey = "sales" | "receivable" | "expenses" | "payable" | "cashbank";
-type Tab = "dashboard" | "pnl" | "ledgers" | "vouchers" | "trial";
+type Tab = "dashboard" | "pnl" | "balancesheet" | "ledgers" | "vouchers" | "trial";
 type VoucherKind = "sales" | "purchase" | "payment" | "receipt" | "contra" | "journal";
 type VoucherFilter = "all" | VoucherKind;
 type FiscalYearOption = "ALL" | `${number}/${string}`;
@@ -136,14 +139,6 @@ type Balance = {
   balance: number;
 };
 
-type SalePaymentInput = {
-  salesId: string;
-  amount: number;
-  method: "cash" | "bank";
-  paidAt?: string;
-  notes?: string | null;
-};
-
 type PurchaseRecord = {
   id: string;
   purchaseNo?: string | null;
@@ -180,31 +175,70 @@ type PurchaseRecord = {
   createdAt?: string | Date | null;
 };
 
+type StockCatalogItem = {
+  id?: string | null;
+  itemId?: string | null;
+  name?: string | null;
+  itemName?: string | null;
+  openingQty?: number | string | null;
+  openingStock?: number | string | null;
+  openingUnitCost?: number | string | null;
+  unitCost?: number | string | null;
+  costPrice?: number | string | null;
+  purchasePrice?: number | string | null;
+  rate?: number | string | null;
+  price?: number | string | null;
+  unit?: string | null;
+};
+
+type AccountingQueryOpts = {
+  staleTime?: number;
+  refetchOnWindowFocus?: boolean;
+  enabled?: boolean;
+};
+
 type SalesPurchaseRouterShape = {
-  overview?: { invalidate?: () => void };
+  overview?: { invalidate?: () => Promise<unknown> | void };
   listPurchases?: {
-    invalidate?: () => void;
+    invalidate?: () => Promise<unknown> | void;
     useQuery?: (
       input?: undefined,
-      opts?: typeof LIVE_QUERY_OPTIONS,
+      opts?: AccountingQueryOpts,
     ) => {
-      data?: PurchaseRecord[];
+      data?: unknown;
       isLoading?: boolean;
       error?: { message: string } | null;
       refetch?: () => void;
     };
   };
-  listItems?: { invalidate?: () => void };
-  recordSalePayment?: {
-    useMutation: () => {
-      mutateAsync: (input: SalePaymentInput) => Promise<unknown>;
+  listItems?: {
+    invalidate?: () => Promise<unknown> | void;
+    useQuery?: (
+      input?: undefined,
+      opts?: AccountingQueryOpts,
+    ) => {
+      data?: unknown;
+      isLoading?: boolean;
+      error?: { message: string } | null;
+      refetch?: () => void;
     };
   };
 };
 
+type RemoveAllExpensesInput = {
+  allFiscalYears?: boolean;
+  fiscalYear?: string;
+  idempotencyKey?: string;
+};
+
+type RemoveAllExpensesResult = {
+  deletedCount?: number;
+};
+
 const TABS: { key: Tab; label: string; icon: typeof Wallet }[] = [
   { key: "dashboard", label: "Dashboard", icon: Calculator },
-  { key: "pnl", label: "Profit & Loss", icon: PieChart },
+  { key: "pnl", label: "Trading & P&L", icon: PieChart },
+  { key: "balancesheet", label: "Balance Sheet", icon: Landmark },
   { key: "ledgers", label: "Ledgers", icon: BookOpen },
   { key: "vouchers", label: "Vouchers", icon: ScrollText },
   { key: "trial", label: "Trial balance", icon: Scale },
@@ -262,8 +296,116 @@ const VOUCHER_FILTERS: { key: VoucherFilter; label: string }[] = [
   { key: "journal", label: "Journal" },
 ];
 
+const STANDARD_QUERY_OPTIONS: AccountingQueryOpts = {
+  staleTime: 20_000,
+  refetchOnWindowFocus: false,
+};
+
 function roundMoney(n: number): number {
   return Math.round((Number(n) || 0) * 100) / 100;
+}
+
+function hasNonZeroBalance(val: unknown): boolean {
+  return Math.abs(Number(val ?? 0)) >= 0.005;
+}
+
+function isClosingOrStockLedger(b: Balance): boolean {
+  const code = String(b.code ?? "").trim();
+  const name = String(b.name ?? "").trim().toLowerCase();
+  const group = String(b.group ?? "").trim().toLowerCase();
+  return (
+    code === "1200" ||
+    /\b(closing stock|opening stock|stock[- ]in[- ]hand|inventory|stock)\b/.test(name) ||
+    /\b(closing_stock|closing stock|stock|inventory)\b/.test(group)
+  );
+}
+
+function isReceivableLedger(b: Balance): boolean {
+  const code = String(b.code ?? "").trim();
+  const name = String(b.name ?? "").trim().toLowerCase();
+  const group = String(b.group ?? "").trim().toLowerCase();
+  return (
+    code === "1011" ||
+    /\b(receivable|accounts receivable|customer|debtor)\b/.test(name) ||
+    /\b(receivable|accounts_receivable|customer|debtor)\b/.test(group)
+  );
+}
+
+function isPurchaseLedgerEntry(b: Balance): boolean {
+  const code = String(b.code ?? "").trim().toUpperCase();
+  const name = String(b.name ?? "").trim().toLowerCase();
+  const group = String(b.group ?? "").trim().toLowerCase();
+  return (
+    code === PURCHASE_CODE.toUpperCase() ||
+    code.startsWith("PUR-") ||
+    code.startsWith("PV-") ||
+    /\b(purchase|purchases|cost of goods|cogs|trading_purchase)\b/.test(name) ||
+    /\b(purchase|purchases|cost_of_goods|cogs|trading_purchase)\b/.test(group)
+  );
+}
+
+function isPurchaseExpenseRecord(expense: {
+  category?: string | null;
+  description?: string | null;
+}): boolean {
+  const cat = String(expense.category ?? "").trim().toLowerCase();
+  const desc = String(expense.description ?? "").trim().toLowerCase();
+  return (
+    /\b(purchase|purchases|purchase bill|stock purchase|cogs|cost of goods)\b/.test(cat) ||
+    /\b(purchase bill|supplier purchase|stock purchase|pv-|pur-)\b/.test(desc)
+  );
+}
+
+function resolveExpenseVoucherAccount(
+  category: string | null | undefined,
+  balances: Balance[],
+): { code?: string; account: string } {
+  const cleanCategory = String(category ?? "").trim();
+  const lowerCategory = cleanCategory.toLowerCase();
+
+  const isPurchase = /\b(purchase|purchases|stock|inventory|cogs|cost of goods)\b/.test(
+    lowerCategory,
+  );
+
+  if (isPurchase) {
+    const purchaseLedger = balances.find((b) => isPurchaseLedgerEntry(b));
+    if (purchaseLedger) {
+      return { code: purchaseLedger.code, account: purchaseLedger.name };
+    }
+    return { code: PURCHASE_CODE, account: cleanCategory || "Purchases" };
+  }
+
+  if (cleanCategory) {
+    const matchedLedger = balances.find(
+      (b) => b.name.trim().toLowerCase() === lowerCategory,
+    );
+    if (matchedLedger) {
+      return { code: matchedLedger.code, account: matchedLedger.name };
+    }
+    return { code: "5000", account: cleanCategory };
+  }
+
+  return { code: "5000", account: "Clinic Expenses" };
+}
+
+function normalizeVoucherLineForDisplay(
+  line: JournalEntryLine,
+  kind: VoucherKind,
+  purchaseLedger?: Balance,
+): JournalEntryLine {
+  const isClinicExpensesPlaceholder =
+    String(line.code ?? "").trim() === "5000" &&
+    String(line.name ?? "").trim().toLowerCase() === "clinic expenses";
+
+  if (kind === "purchase" && line.debit > 0 && isClinicExpensesPlaceholder) {
+    return {
+      ...line,
+      code: purchaseLedger?.code ?? PURCHASE_CODE,
+      name: purchaseLedger?.name ?? "Purchases",
+    };
+  }
+
+  return line;
 }
 
 function formatVoucherNumber(entryNo: string | undefined, kind: VoucherKind): string {
@@ -306,6 +448,7 @@ function isPurchaseOrStockLine(line: JournalEntryLine): boolean {
   const code = String(line.code ?? "").trim();
   const name = String(line.name ?? "").trim().toLowerCase();
   return (
+    code === PURCHASE_CODE ||
     /\b(purchase|purchases|stock|inventory|supplies|supplier)\b/.test(name) ||
     (code.startsWith("12") && name.includes("stock"))
   );
@@ -336,10 +479,13 @@ function classifyJournalVoucher(entry: JournalEntryRecord): VoucherKind {
     return "purchase";
   }
 
-  const cashDebitLines = lines.filter((l) => isCashOrBankLine(l) && l.debit > 0);
-  const cashCreditLines = lines.filter((l) => isCashOrBankLine(l) && l.credit > 0);
-  const hasCashDebit = cashDebitLines.length > 0;
-  const hasCashCredit = cashCreditLines.length > 0;
+  let hasCashDebit = false;
+  let hasCashCredit = false;
+  for (const l of lines) {
+    if (!isCashOrBankLine(l)) continue;
+    if (l.debit > 0) hasCashDebit = true;
+    if (l.credit > 0) hasCashCredit = true;
+  }
 
   if (
     ref.startsWith("CV-") ||
@@ -419,12 +565,6 @@ function buildPerTypeVoucherNumbers(
   return map;
 }
 
-const LIVE_QUERY_OPTIONS = {
-  staleTime: 0,
-  refetchOnMount: "always" as const,
-  refetchOnWindowFocus: true,
-};
-
 function formatFyLabel(startBsYear: number): `${number}/${string}` {
   const nextShort = String((startBsYear + 1) % 100).padStart(2, "0");
   return `${startBsYear}/${nextShort}`;
@@ -451,7 +591,28 @@ function getBsFiscalYearForDate(dateVal: unknown): `${number}/${string}` | null 
   return formatFyLabel(startYear);
 }
 
+function matchesDateFiscalYear(
+  dateVal: unknown,
+  fiscalYear: FiscalYearOption,
+  hasManualFySelection: boolean,
+): boolean {
+  if (fiscalYear === "ALL" || !hasManualFySelection) return true;
+  const rowFy = getBsFiscalYearForDate(dateVal);
+  if (!rowFy) return true;
+  return rowFy === fiscalYear;
+}
+
 const DEFAULT_FY: `${number}/${string}` = getBsFiscalYearForDate(todayISO()) ?? "2083/84";
+
+const AVAILABLE_FYS: `${number}/${string}`[] = Array.from(
+  new Set([
+    formatFyLabel(2081),
+    formatFyLabel(2082),
+    formatFyLabel(2083),
+    formatFyLabel(2084),
+    DEFAULT_FY,
+  ]),
+).sort() as `${number}/${string}`[];
 
 function parseNumeric(val: unknown): number {
   if (typeof val === "number") return Number.isFinite(val) ? val : 0;
@@ -509,10 +670,42 @@ function getClinicBillDue(bill: unknown): number {
   return due;
 }
 
-/**
- * Returns only the unpaid / credit due balance owed to a supplier.
- * Cash purchases and fully paid bills always return 0 so they never show under Suppliers Due.
- */
+function extractPurchaseArray(payload: unknown): PurchaseRecord[] {
+  if (Array.isArray(payload)) {
+    return payload.filter(
+      (item): item is PurchaseRecord => Boolean(item) && typeof item === "object",
+    );
+  }
+  if (payload && typeof payload === "object") {
+    const rec = payload as Record<string, unknown>;
+    const candidate = rec.purchases ?? rec.items ?? rec.rows ?? rec.data;
+    if (Array.isArray(candidate)) {
+      return candidate.filter(
+        (item): item is PurchaseRecord => Boolean(item) && typeof item === "object",
+      );
+    }
+  }
+  return [];
+}
+
+function extractStockItemsArray(payload: unknown): StockCatalogItem[] {
+  if (Array.isArray(payload)) {
+    return payload.filter(
+      (item): item is StockCatalogItem => Boolean(item) && typeof item === "object",
+    );
+  }
+  if (payload && typeof payload === "object") {
+    const rec = payload as Record<string, unknown>;
+    const candidate = rec.items ?? rec.stockItems ?? rec.rows ?? rec.data;
+    if (Array.isArray(candidate)) {
+      return candidate.filter(
+        (item): item is StockCatalogItem => Boolean(item) && typeof item === "object",
+      );
+    }
+  }
+  return [];
+}
+
 function getPurchaseDue(purchase: PurchaseRecord): number {
   const statusNorm = String(purchase.status ?? "").trim().toLowerCase();
   const modeNorm = String(
@@ -525,6 +718,10 @@ function getPurchaseDue(purchase: PurchaseRecord): number {
     .trim()
     .toLowerCase();
 
+  if (["paid", "settled", "completed", "cleared"].includes(statusNorm)) {
+    return 0;
+  }
+
   const totalVal =
     purchase.totalAmount ??
     purchase.grandTotal ??
@@ -533,15 +730,11 @@ function getPurchaseDue(purchase: PurchaseRecord): number {
     purchase.subtotal;
   const paidVal = purchase.paidAmount ?? purchase.amountPaid ?? purchase.paid;
 
-  const hasTotal = totalVal !== undefined && totalVal !== null && String(totalVal).trim() !== "";
-  const hasPaid = paidVal !== undefined && paidVal !== null && String(paidVal).trim() !== "";
+  const hasTotal =
+    totalVal !== undefined && totalVal !== null && String(totalVal).trim() !== "";
+  const hasPaid =
+    paidVal !== undefined && paidVal !== null && String(paidVal).trim() !== "";
 
-  if (statusNorm === "paid" || statusNorm === "settled" || statusNorm === "completed") {
-    return 0;
-  }
-
-  // If cash purchase and no explicit positive remaining balance is recorded, treat as settled (0 due).
-  const isCashMode = modeNorm === "cash" || modeNorm === "cash_in_hand" || statusNorm === "cash";
   const explicitDue =
     purchase.dueAmount ??
     purchase.balanceDue ??
@@ -553,22 +746,51 @@ function getPurchaseDue(purchase: PurchaseRecord): number {
 
   const hasExplicitDue =
     explicitDue !== undefined && explicitDue !== null && String(explicitDue).trim() !== "";
-  const explicitDueNum = hasExplicitDue ? roundMoney(Math.max(0, parseNumeric(explicitDue))) : 0;
+  const explicitDueNum = hasExplicitDue
+    ? roundMoney(Math.max(0, parseNumeric(explicitDue)))
+    : 0;
+
+  const isCashMode =
+    modeNorm === "cash" ||
+    modeNorm === "cash_in_hand" ||
+    modeNorm === "cash in hand" ||
+    statusNorm === "cash";
 
   if (isCashMode) {
-    // Only count if an explicit partial credit due was left open; otherwise 0.
     return hasExplicitDue && explicitDueNum > 0.005 ? explicitDueNum : 0;
   }
 
   if (hasTotal && hasPaid) {
-    return roundMoney(Math.max(0, parseNumeric(totalVal) - parseNumeric(paidVal)));
+    return roundMoney(
+      Math.max(0, parseNumeric(totalVal) - parseNumeric(paidVal)),
+    );
   }
 
   if (hasExplicitDue) {
     return explicitDueNum;
   }
 
-  if (hasTotal && ["unpaid", "due", "pending", "credit", "partial", "partially_paid"].includes(statusNorm)) {
+  const isCreditOrUnpaid =
+    [
+      "credit",
+      "on_credit",
+      "on credit",
+      "unpaid",
+      "due",
+      "pending",
+      "partial",
+      "partially_paid",
+    ].includes(modeNorm) ||
+    [
+      "credit",
+      "unpaid",
+      "due",
+      "pending",
+      "partial",
+      "partially_paid",
+    ].includes(statusNorm);
+
+  if (hasTotal && isCreditOrUnpaid) {
     return roundMoney(Math.max(0, parseNumeric(totalVal)));
   }
 
@@ -641,6 +863,156 @@ function NepaliDateInput({
   );
 }
 
+function ClearAllExpensesModal({
+  expenseCount,
+  totalAmount,
+  currency,
+  fiscalYear,
+  fiscalYearLabel,
+  onClose,
+  onCleared,
+}: {
+  expenseCount: number;
+  totalAmount: number;
+  currency: string;
+  fiscalYear: FiscalYearOption;
+  fiscalYearLabel: string;
+  onClose: () => void;
+  onCleared: (deletedCount: number) => void;
+}) {
+  const [allFiscalYears, setAllFiscalYears] = useState(fiscalYear === "ALL");
+  const [confirmText, setConfirmText] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const expensesRouter = trpc.expenses as unknown as {
+    removeAll?: {
+      useMutation: (opts: {
+        onSuccess: (res: RemoveAllExpensesResult | undefined) => void;
+        onError: (e: { message: string }) => void;
+      }) => {
+        isPending: boolean;
+        mutate: (input: RemoveAllExpensesInput) => void;
+      };
+    };
+  };
+
+  const removeAllMutation = expensesRouter.removeAll?.useMutation?.({
+    onSuccess: (res) => {
+      const count =
+        typeof res?.deletedCount === "number" ? res.deletedCount : expenseCount;
+      onClose();
+      onCleared(count);
+    },
+    onError: (e) => setError(e.message),
+  });
+
+  const canConfirm =
+    confirmText.trim().toUpperCase() === "CLEAR" &&
+    Boolean(removeAllMutation) &&
+    !removeAllMutation?.isPending;
+
+  function handleConfirm() {
+    setError(null);
+    if (confirmText.trim().toUpperCase() !== "CLEAR") {
+      setError('Type "CLEAR" to confirm deleting expenses.');
+      return;
+    }
+    if (!removeAllMutation) {
+      setError("trpc.expenses.removeAll is not available on the server router.");
+      return;
+    }
+
+    removeAllMutation.mutate({
+      allFiscalYears,
+      fiscalYear: allFiscalYears || fiscalYear === "ALL" ? undefined : fiscalYear,
+      idempotencyKey: `clear-expenses-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    });
+  }
+
+  return (
+    <Modal
+      open
+      onClose={() => {
+        if (!removeAllMutation?.isPending) onClose();
+      }}
+      title="Clear all expenses?"
+      description={
+        allFiscalYears
+          ? "Permanently deletes expense entries across all fiscal years and reverses their ledger postings."
+          : `Permanently deletes ${expenseCount} expense ${expenseCount === 1 ? "entry" : "entries"} (${money(totalAmount, currency)}) in ${fiscalYearLabel} and reverses their ledger postings.`
+      }
+      footer={
+        <div className="flex gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            className="flex-1"
+            onClick={onClose}
+            disabled={removeAllMutation?.isPending}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            className="flex-[1.5]"
+            disabled={!canConfirm}
+            onClick={handleConfirm}
+          >
+            {removeAllMutation?.isPending ? (
+              <Loader2 className="size-4 animate-spin" />
+            ) : (
+              <Trash2 className="size-4" />
+            )}
+            Clear All Expenses
+          </Button>
+        </div>
+      }
+    >
+      <div className="space-y-4">
+        <div className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50/80 p-3 text-xs text-rose-900">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-rose-700" />
+          <div className="space-y-1">
+            <p className="font-semibold">This action cannot be undone</p>
+            <p className="text-[0.7rem] text-rose-700">
+              Expense vouchers, cash/bank outflows, and liability payables posted by these expenses will be removed/reversed.
+            </p>
+          </div>
+        </div>
+
+        <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-border/85 bg-muted/25 px-3 py-2.5 text-xs font-medium">
+          <input
+            type="checkbox"
+            checked={allFiscalYears}
+            onChange={(e) => setAllFiscalYears(e.target.checked)}
+            disabled={removeAllMutation?.isPending}
+            className="size-4 rounded border-border accent-rose-600"
+          />
+          <span>Clear across all fiscal years</span>
+        </label>
+
+        <Field label='Type "CLEAR" to confirm' htmlFor="clear-expenses-confirm">
+          <Input
+            id="clear-expenses-confirm"
+            value={confirmText}
+            onChange={(e) => setConfirmText(e.target.value)}
+            placeholder="CLEAR"
+            autoComplete="off"
+            disabled={removeAllMutation?.isPending}
+            className="h-9 text-xs"
+          />
+        </Field>
+
+        {error && (
+          <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">
+            {error}
+          </p>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
 export default function Accounting() {
   const { user } = useAuth();
   const normalizedRole = user?.role?.trim().toLowerCase();
@@ -652,23 +1024,29 @@ export default function Accounting() {
   const utils = trpc.useUtils();
   const spRouter = trpc.salesPurchase as unknown as SalesPurchaseRouterShape;
 
-  const overview = trpc.accounting.overview.useQuery(undefined, LIVE_QUERY_OPTIONS);
+  const overview = trpc.accounting.overview.useQuery(undefined, STANDARD_QUERY_OPTIONS);
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
-  const patientsQuery = trpc.patients.list.useQuery(undefined, { staleTime: 2 * 60_000 });
-  const billsQuery = trpc.bills.list.useQuery(undefined, LIVE_QUERY_OPTIONS);
-  const salesQuery = trpc.salesPurchase.listSales.useQuery(undefined, LIVE_QUERY_OPTIONS);
-  const purchasesQuery = spRouter.listPurchases?.useQuery?.(undefined, LIVE_QUERY_OPTIONS);
+  const patientsQuery = trpc.patients.list.useQuery(undefined, {
+    staleTime: 2 * 60_000,
+    refetchOnWindowFocus: false,
+  });
+  const billsQuery = trpc.bills.list.useQuery(undefined, STANDARD_QUERY_OPTIONS);
+  const salesQuery = trpc.salesPurchase.listSales.useQuery(undefined, STANDARD_QUERY_OPTIONS);
+  const purchasesQuery = spRouter.listPurchases?.useQuery?.(undefined, STANDARD_QUERY_OPTIONS);
+  const stockItemsQuery = spRouter.listItems?.useQuery?.(undefined, STANDARD_QUERY_OPTIONS);
 
   const currency = settings.data?.currency ?? "NPR";
   const clinicName = settings.data?.clinicName || "Clinic Accounts";
 
-  const [fiscalYear] = useState<FiscalYearOption>(DEFAULT_FY);
-  const [hasManualFySelection] = useState(false);
+  const [fiscalYear, setFiscalYear] = useState<FiscalYearOption>(DEFAULT_FY);
+  const [hasManualFySelection, setHasManualFySelection] = useState(false);
 
   const [tab, setTab] = useState<Tab>("dashboard");
   const [figure, setFigure] = useState<FigureKey | null>(null);
   const [receiptTarget, setReceiptTarget] = useState<CombinedCustomerReceivable | null>(null);
   const [addExpense, setAddExpense] = useState(false);
+  const [clearExpensesOpen, setClearExpensesOpen] = useState(false);
+  const [expenseBanner, setExpenseBanner] = useState<string | null>(null);
   const [addLiability, setAddLiability] = useState(false);
   const [payLiabilityId, setPayLiabilityId] = useState<string | null | undefined>(undefined);
   const [addLedgerModal, setAddLedgerModal] = useState<StandardLedgerType | "other" | null>(null);
@@ -684,6 +1062,10 @@ export default function Accounting() {
         suppliersDue?: number;
         unpaidSupplierCount?: number;
         totalPayableWithSuppliers?: number;
+        closingStock?: number;
+        closingStockValue?: number;
+        closingStockQty?: number;
+        actualClosingStock?: ActualClosingStockSummary;
         suppliersSummary?: {
           dueAmount?: number;
           unpaidCount?: number;
@@ -692,10 +1074,89 @@ export default function Accounting() {
         figures?: typeof o extends { figures: infer F }
           ? F & {
               suppliersDue?: number;
+              closingStock?: number;
+              closingStockValue?: number;
+              closingStockQty?: number;
             }
           : never;
       })
     | undefined;
+
+  const actualStockSummary = overviewExt?.actualClosingStock ?? null;
+
+  const closingStockAmount = useMemo(() => {
+    if (actualStockSummary?.items?.length) {
+      const fromItems = roundMoney(
+        actualStockSummary.items.reduce((sum, item) => {
+          const qty = Math.max(0, Number(item.closingQty ?? 0));
+          const avgCost = Math.max(0, Number(item.avgUnitCost ?? 0));
+          return sum + qty * avgCost;
+        }, 0),
+      );
+      if (fromItems > 0) return fromItems;
+    }
+
+    if (actualStockSummary && Number.isFinite(Number(actualStockSummary.totalClosingValue))) {
+      return roundMoney(Number(actualStockSummary.totalClosingValue));
+    }
+
+    const fromOverview = roundMoney(
+      Number(
+        overviewExt?.closingStockValue ??
+          overviewExt?.closingStock ??
+          overviewExt?.figures?.closingStockValue ??
+          overviewExt?.figures?.closingStock ??
+          0,
+      ) || 0,
+    );
+    if (fromOverview > 0) {
+      return fromOverview;
+    }
+
+    const balances = (o?.balances ?? []) as Balance[];
+    const stockLedgerSum = roundMoney(
+      balances
+        .filter((b) => isClosingOrStockLedger(b))
+        .reduce((sum, b) => sum + Number(b.balance ?? 0), 0),
+    );
+    return Math.abs(stockLedgerSum) >= 0.005 ? stockLedgerSum : 0;
+  }, [actualStockSummary, overviewExt, o?.balances]);
+
+  const closingStockQty = useMemo(() => {
+    if (actualStockSummary?.items?.length) {
+      return actualStockSummary.items.reduce(
+        (sum, item) => sum + Math.max(0, Number(item.closingQty ?? 0)),
+        0,
+      );
+    }
+    if (actualStockSummary && Number.isFinite(Number(actualStockSummary.totalClosingQty))) {
+      return Number(actualStockSummary.totalClosingQty);
+    }
+    return Number(
+      overviewExt?.closingStockQty ?? overviewExt?.figures?.closingStockQty ?? 0,
+    ) || 0;
+  }, [actualStockSummary, overviewExt]);
+
+  const balanceMaps = useMemo(() => {
+    const balances = (o?.balances ?? []) as Balance[];
+    const byId = new Map<string, Balance>();
+    const byCode = new Map<string, Balance>();
+    const byLowerName = new Map<string, Balance>();
+    const liabilityByLowerName = new Map<string, Balance>();
+
+    for (const b of balances) {
+      byId.set(b.id, b);
+      const codeKey = String(b.code ?? "").trim();
+      if (codeKey && !byCode.has(codeKey)) byCode.set(codeKey, b);
+      const nameKey = b.name.trim().toLowerCase();
+      if (nameKey && !byLowerName.has(nameKey)) byLowerName.set(nameKey, b);
+      if (b.type === "liability" && nameKey && !liabilityByLowerName.has(nameKey)) {
+        liabilityByLowerName.set(nameKey, b);
+      }
+    }
+
+    return { byId, byCode, byLowerName, liabilityByLowerName };
+  }, [o?.balances]);
 
   const nonSupplierLiabilityRows = useMemo(() => {
     return (o?.payableRows ?? []).filter((r) => {
@@ -734,22 +1195,33 @@ export default function Accounting() {
     return liabilitiesFromRows;
   }, [o, overviewExt?.liabilitiesPayableTotal, liabilitiesFromRows]);
 
+  const purchasesList = useMemo(
+    () => extractPurchaseArray(purchasesQuery?.data),
+    [purchasesQuery?.data],
+  );
+
+  const stockItemsList = useMemo(
+    () => extractStockItemsArray(stockItemsQuery?.data),
+    [stockItemsQuery?.data],
+  );
+
   const supplierDueItems = useMemo<SupplierDueItem[]>(() => {
-    const purchases = purchasesQuery?.data ?? [];
-    const balances = (o?.balances ?? []) as Balance[];
     const payableRows = o?.payableRows ?? [];
+    const payableById = new Map(payableRows.map((r) => [r.ledgerId, r]));
+    const payableByLowerName = new Map(
+      payableRows.map((r) => [r.name.trim().toLowerCase(), r]),
+    );
 
     const apLedger =
-      balances.find((b) => String(b.code).trim() === "2000") ??
-      balances.find((b) => b.name.trim().toLowerCase() === "accounts payable") ??
+      balanceMaps.byCode.get("2000") ??
+      balanceMaps.byLowerName.get("accounts payable") ??
       payableRows.find((r) => String(r.code).trim() === "2000") ??
-      payableRows.find((r) => r.name.trim().toLowerCase() === "accounts payable") ??
+      payableByLowerName.get("accounts payable") ??
       null;
 
     const byKey = new Map<string, SupplierDueItem>();
 
-    for (const p of purchases) {
-      // Only credit / unpaid supplier balances count; cash purchases evaluate to 0
+    for (const p of purchasesList) {
       const due = getPurchaseDue(p);
       if (due <= 0.005) continue;
 
@@ -761,13 +1233,10 @@ export default function Accounting() {
 
       const matchedLedger =
         (explicitLedgerId
-          ? balances.find((b) => b.id === explicitLedgerId) ??
-            payableRows.find((r) => r.ledgerId === explicitLedgerId)
+          ? balanceMaps.byId.get(explicitLedgerId) ?? payableById.get(explicitLedgerId)
           : undefined) ??
-        balances.find(
-          (b) => b.type === "liability" && b.name.trim().toLowerCase() === normName,
-        ) ??
-        payableRows.find((r) => r.name.trim().toLowerCase() === normName) ??
+        balanceMaps.liabilityByLowerName.get(normName) ??
+        payableByLowerName.get(normName) ??
         apLedger;
 
       const resolvedLedgerId = matchedLedger
@@ -802,14 +1271,15 @@ export default function Accounting() {
     }
 
     return [...byKey.values()].sort((a, b) => b.due - a.due);
-  }, [purchasesQuery?.data, o?.balances, o?.payableRows]);
+  }, [purchasesList, o?.payableRows, balanceMaps]);
 
-  // Only unpaid / credit balance owed to suppliers is included
+  const hasPurchasesResponse = purchasesQuery?.data !== undefined;
+
   const suppliersDue = useMemo(() => {
     const fromCreditPurchases = roundMoney(
       supplierDueItems.reduce((sum, item) => sum + item.due, 0),
     );
-    if (purchasesQuery?.data !== undefined) {
+    if (hasPurchasesResponse) {
       return fromCreditPurchases;
     }
     return roundMoney(
@@ -824,10 +1294,10 @@ export default function Accounting() {
         ) || 0,
       ),
     );
-  }, [purchasesQuery?.data, supplierDueItems, overviewExt]);
+  }, [hasPurchasesResponse, supplierDueItems, overviewExt]);
 
   const unpaidSupplierCount = useMemo(() => {
-    if (purchasesQuery?.data !== undefined) {
+    if (hasPurchasesResponse) {
       return supplierDueItems.reduce((sum, item) => sum + item.billCount, 0);
     }
     return Math.max(
@@ -838,25 +1308,18 @@ export default function Accounting() {
           0,
       ) || 0,
     );
-  }, [purchasesQuery?.data, supplierDueItems, overviewExt]);
+  }, [hasPurchasesResponse, supplierDueItems, overviewExt]);
 
   const combinedPayable = useMemo(() => {
     if (
       overviewExt?.totalPayableWithSuppliers !== undefined &&
       Number(overviewExt.totalPayableWithSuppliers) >= 0 &&
-      purchasesQuery?.data === undefined
+      !hasPurchasesResponse
     ) {
       return roundMoney(Number(overviewExt.totalPayableWithSuppliers) || 0);
     }
     return roundMoney(liabilitiesPayable + suppliersDue);
-  }, [overviewExt?.totalPayableWithSuppliers, purchasesQuery?.data, liabilitiesPayable, suppliersDue]);
-
-  const matchesFy = (dateVal: unknown) => {
-    if (fiscalYear === "ALL" || !hasManualFySelection) return true;
-    const rowFy = getBsFiscalYearForDate(dateVal);
-    if (!rowFy) return true;
-    return rowFy === fiscalYear;
-  };
+  }, [overviewExt?.totalPayableWithSuppliers, hasPurchasesResponse, liabilitiesPayable, suppliersDue]);
 
   const {
     combinedSalesRows,
@@ -865,8 +1328,63 @@ export default function Accounting() {
     totalCombinedSales,
     totalSalesCount,
   } = useMemo(() => {
+    const spRows: CombinedSalesRow[] = (salesQuery.data ?? [])
+      .map((s): CombinedSalesRow | null => {
+        const raw = s as typeof s & {
+          totalAmount?: number | string | null;
+          grandTotal?: number | string | null;
+          netAmount?: number | string | null;
+          billNo?: string | null;
+          invoiceNo?: string | null;
+          billDate?: string | Date | null;
+          date?: string | Date | null;
+          createdAt?: string | Date | null;
+        };
+        const rawDate = raw.billDate ?? raw.date ?? raw.createdAt ?? null;
+        if (!matchesDateFiscalYear(rawDate, fiscalYear, hasManualFySelection)) return null;
+
+        const total = Number(
+          raw.total ?? raw.totalAmount ?? raw.grandTotal ?? raw.netAmount ?? raw.subtotal ?? 0,
+        );
+        const due = Math.max(0, Number(s.dueAmount ?? 0));
+        const formattedSpDate = safeFormatDate(rawDate);
+        const refNo =
+          s.salesNo ??
+          raw.billNo ??
+          raw.invoiceNo ??
+          `SALE-${String(s.id).slice(0, 6).toUpperCase()}`;
+
+        return {
+          id: `sp:${s.id}`,
+          source: "sales_purchase",
+          refNo,
+          customerName: s.customerName,
+          subLabel: [s.customerPhone, formattedSpDate].filter(Boolean).join(" · "),
+          issuedAt: rawDate ? String(rawDate) : "",
+          fiscalYear: getBsFiscalYearForDate(rawDate),
+          total,
+          due,
+        };
+      })
+      .filter((r): r is CombinedSalesRow => r !== null);
+
+    const spIdAndRefSet = new Set<string>();
+    for (const r of spRows) {
+      spIdAndRefSet.add(r.id.replace(/^sp:/, "").trim().toLowerCase());
+      spIdAndRefSet.add(String(r.refNo).trim().toUpperCase());
+    }
+
     const clinicRows: CombinedSalesRow[] = (o?.salesRows ?? [])
-      .filter((r) => matchesFy(r.issuedAt))
+      .filter((r) => {
+        const rowId = String(r.id ?? "").trim().toLowerCase();
+        const refUpper = String(r.billNo ?? "").trim().toUpperCase();
+        const isStockSaleRow =
+          spIdAndRefSet.has(rowId) ||
+          spIdAndRefSet.has(refUpper) ||
+          /^SAL(?:E|-|_|$)/i.test(refUpper);
+        if (isStockSaleRow) return false;
+        return matchesDateFiscalYear(r.issuedAt, fiscalYear, hasManualFySelection);
+      })
       .map((r) => {
         const formattedClinicDate = safeFormatDate(r.issuedAt);
         return {
@@ -882,50 +1400,8 @@ export default function Accounting() {
         };
       });
 
-    const spRows: CombinedSalesRow[] = (salesQuery.data ?? [])
-      .map((s): CombinedSalesRow | null => {
-        const raw = s as typeof s & {
-          totalAmount?: number | string | null;
-          grandTotal?: number | string | null;
-          netAmount?: number | string | null;
-          billNo?: string | null;
-          invoiceNo?: string | null;
-          billDate?: string | Date | null;
-          date?: string | Date | null;
-          createdAt?: string | Date | null;
-        };
-        const rawDate = raw.billDate ?? raw.date ?? raw.createdAt ?? null;
-        if (!matchesFy(rawDate)) return null;
-
-        const total = Number(
-          raw.total ?? raw.totalAmount ?? raw.grandTotal ?? raw.netAmount ?? raw.subtotal ?? 0,
-        );
-        const due = Math.max(0, Number(s.dueAmount ?? 0));
-        const formattedSpDate = safeFormatDate(rawDate);
-
-        return {
-          id: `sp:${s.id}`,
-          source: "sales_purchase",
-          refNo:
-            s.salesNo ??
-            raw.billNo ??
-            raw.invoiceNo ??
-            `SALE-${String(s.id).slice(0, 6).toUpperCase()}`,
-          customerName: s.customerName,
-          subLabel: [s.customerPhone, formattedSpDate].filter(Boolean).join(" · "),
-          issuedAt: rawDate ? String(rawDate) : "",
-          fiscalYear: getBsFiscalYearForDate(rawDate),
-          total,
-          due,
-        };
-      })
-      .filter((r): r is CombinedSalesRow => r !== null);
-
-    const clinicSum =
-      (fiscalYear === "ALL" || !hasManualFySelection) && o
-        ? Number(o.figures.sales ?? 0)
-        : clinicRows.reduce((sum, r) => sum + r.total, 0);
-    const salesSum = spRows.reduce((sum, r) => sum + r.total, 0);
+    const clinicSum = roundMoney(clinicRows.reduce((sum, r) => sum + r.total, 0));
+    const salesSum = roundMoney(spRows.reduce((sum, r) => sum + r.total, 0));
     const merged = [...clinicRows, ...spRows].sort((a, b) =>
       String(b.issuedAt).localeCompare(String(a.issuedAt)),
     );
@@ -934,39 +1410,118 @@ export default function Accounting() {
       combinedSalesRows: merged,
       totalClinicSales: clinicSum,
       totalSalesAmount: salesSum,
-      totalCombinedSales: clinicSum + salesSum,
+      totalCombinedSales: roundMoney(clinicSum + salesSum),
       totalSalesCount: merged.length,
     };
-  }, [o, salesQuery.data, fiscalYear, hasManualFySelection]);
+  }, [o?.salesRows, salesQuery.data, fiscalYear, hasManualFySelection]);
 
   const filteredExpenses = useMemo(() => {
-    const list = o?.expenseList ?? [];
+    const list = (o?.expenseList ?? []).filter((e) => !isPurchaseExpenseRecord(e));
     if (fiscalYear === "ALL" || !hasManualFySelection) return list;
-    return list.filter((e) => matchesFy(e.spentAt));
+    return list.filter((e) => matchesDateFiscalYear(e.spentAt, fiscalYear, hasManualFySelection));
   }, [o?.expenseList, fiscalYear, hasManualFySelection]);
 
   const totalFilteredExpenses = useMemo(() => {
-    if ((fiscalYear === "ALL" || !hasManualFySelection) && o) {
-      return Number(o.figures.totalExpenses ?? 0);
+    return roundMoney(
+      filteredExpenses.reduce((sum, e) => sum + Math.max(0, Number(e.amount ?? 0)), 0),
+    );
+  }, [filteredExpenses]);
+
+  const computedNetProfitLoss = useMemo(() => {
+    const balances = (o?.balances ?? []) as Balance[];
+    let incomeLedgerTotal = 0;
+    let operatingExpenseTotal = 0;
+    let openingStockFromLedger = 0;
+    let purchaseFromLedger = 0;
+
+    for (const b of balances) {
+      const t = String(b.type).toLowerCase();
+      const nameLower = String(b.name ?? "").trim().toLowerCase();
+      const groupLower = String(b.group ?? "").trim().toLowerCase();
+
+      const isOpeningStockLedger =
+        nameLower.includes("opening stock") || groupLower.includes("opening_stock");
+      const isPurchaseLedger = isPurchaseLedgerEntry(b);
+      const isStockLedger = isClosingOrStockLedger(b);
+
+      if (isOpeningStockLedger) {
+        openingStockFromLedger += Math.max(0, Number(b.balance ?? 0));
+      } else if (isPurchaseLedger) {
+        purchaseFromLedger += Math.max(0, Number(b.balance ?? 0));
+      }
+
+      if (t === "income") {
+        incomeLedgerTotal += Number(b.balance ?? 0);
+      } else if (t === "expense" && !isPurchaseLedger && !isStockLedger) {
+        operatingExpenseTotal += Math.max(0, Number(b.balance ?? 0));
+      }
     }
-    return filteredExpenses.reduce((sum, e) => sum + Number(e.amount ?? 0), 0);
-  }, [fiscalYear, hasManualFySelection, o, filteredExpenses]);
+
+    const salesAmount = roundMoney(
+      totalCombinedSales > 0 ? totalCombinedSales : incomeLedgerTotal,
+    );
+
+    let openingStockFromItems = 0;
+    for (const sItem of stockItemsList) {
+      const openQty = Math.max(
+        0,
+        parseNumeric(sItem.openingQty ?? sItem.openingStock ?? 0),
+      );
+      const openRate = Math.max(
+        0,
+        parseNumeric(
+          sItem.openingUnitCost ??
+            sItem.costPrice ??
+            sItem.purchasePrice ??
+            sItem.unitCost ??
+            sItem.rate ??
+            sItem.price ??
+            0,
+        ),
+      );
+      openingStockFromItems += openQty * openRate;
+    }
+    const openingStockValue = roundMoney(
+      openingStockFromItems > 0 ? openingStockFromItems : openingStockFromLedger,
+    );
+
+    const purchasesFromBills = roundMoney(
+      purchasesList.reduce((sum, p) => {
+        const val =
+          p.totalAmount ??
+          p.grandTotal ??
+          p.total ??
+          p.amount ??
+          p.subtotal ??
+          0;
+        return sum + Math.max(0, parseNumeric(val));
+      }, 0),
+    );
+    const purchasesValue = roundMoney(
+      purchasesFromBills > 0 ? purchasesFromBills : purchaseFromLedger,
+    );
+
+    const grossProfitLoss = roundMoney(
+      salesAmount + closingStockAmount - openingStockValue - purchasesValue,
+    );
+    return roundMoney(grossProfitLoss - operatingExpenseTotal);
+  }, [o?.balances, totalCombinedSales, closingStockAmount, stockItemsList, purchasesList]);
 
   const filteredCashMovements = useMemo(() => {
     const list = o?.cashBankMovements ?? [];
     if (fiscalYear === "ALL" || !hasManualFySelection) return list;
-    return list.filter((m) => matchesFy(m.entryDate));
+    return list.filter((m) => matchesDateFiscalYear(m.entryDate, fiscalYear, hasManualFySelection));
   }, [o?.cashBankMovements, fiscalYear, hasManualFySelection]);
 
   const combinedReceivables = useMemo<CombinedCustomerReceivable[]>(() => {
     const patients = patientsQuery.data ?? [];
     const bills = (billsQuery.data ?? []).filter((b) => {
       const bRec = b as Record<string, unknown>;
-      return matchesFy(bRec.issuedAt ?? bRec.createdAt);
+      return matchesDateFiscalYear(bRec.issuedAt ?? bRec.createdAt, fiscalYear, hasManualFySelection);
     });
     const sales = (salesQuery.data ?? []).filter((s) => {
       const sRec = s as Record<string, unknown>;
-      return matchesFy(sRec.billDate ?? sRec.date ?? sRec.createdAt);
+      return matchesDateFiscalYear(sRec.billDate ?? sRec.date ?? sRec.createdAt, fiscalYear, hasManualFySelection);
     });
 
     const patientById = new Map(patients.map((p) => [p.id, p]));
@@ -1090,17 +1645,26 @@ export default function Accounting() {
     return [...map.values()]
       .map((r) => ({
         ...r,
-        totalDue: r.clinicDue + r.salesDue,
+        totalDue: roundMoney(r.clinicDue + r.salesDue),
       }))
       .sort((a, b) => b.totalDue - a.totalDue);
   }, [patientsQuery.data, billsQuery.data, salesQuery.data, fiscalYear, hasManualFySelection]);
 
+  const receivableByLowerName = useMemo(() => {
+    const map = new Map<string, CombinedCustomerReceivable>();
+    for (const c of combinedReceivables) {
+      const key = c.customerName.trim().toLowerCase();
+      if (key && !map.has(key)) map.set(key, c);
+    }
+    return map;
+  }, [combinedReceivables]);
+
   const totalSalesDue = useMemo(
-    () => combinedReceivables.reduce((sum, r) => sum + r.salesDue, 0),
+    () => roundMoney(combinedReceivables.reduce((sum, r) => sum + r.salesDue, 0)),
     [combinedReceivables],
   );
   const totalClinicDue = useMemo(() => {
-    const fromBills = combinedReceivables.reduce((sum, r) => sum + r.clinicDue, 0);
+    const fromBills = roundMoney(combinedReceivables.reduce((sum, r) => sum + r.clinicDue, 0));
     if (fromBills > 0) return fromBills;
     if (fiscalYear !== "ALL" && hasManualFySelection) return 0;
     const overviewRec = Number(o?.figures.receivable ?? 0);
@@ -1111,7 +1675,7 @@ export default function Accounting() {
 
   const totalCombinedReceivable = useMemo(() => {
     if (combinedReceivables.length > 0 || billsQuery.data !== undefined) {
-      return totalClinicDue + totalSalesDue;
+      return roundMoney(totalClinicDue + totalSalesDue);
     }
     return fiscalYear === "ALL" || !hasManualFySelection ? (o?.figures.receivable ?? 0) : 0;
   }, [
@@ -1124,18 +1688,18 @@ export default function Accounting() {
     hasManualFySelection,
   ]);
 
-  function openCustomerDueForParty(partyName: string) {
-    const norm = partyName.trim().toLowerCase();
-    const matched = combinedReceivables.find(
-      (c) => c.customerName.trim().toLowerCase() === norm,
-    );
-    setFigure(null);
-    if (matched) {
-      setReceiptTarget(matched);
-    } else {
-      setFigure("receivable");
-    }
-  }
+  const openCustomerDueForParty = useCallback(
+    (partyName: string) => {
+      const matched = receivableByLowerName.get(partyName.trim().toLowerCase());
+      setFigure(null);
+      if (matched) {
+        setReceiptTarget(matched);
+      } else {
+        setFigure("receivable");
+      }
+    },
+    [receivableByLowerName],
+  );
 
   const liabilityOptions = useMemo(() => {
     if (!o) return [];
@@ -1160,26 +1724,33 @@ export default function Accounting() {
     return [...byId.values()];
   }, [o]);
 
-  const refresh = () => {
-    void utils.accounting.overview.invalidate();
-    void utils.accounting.trial.invalidate();
-    void utils.accounting.journal.invalidate();
-    void utils.accounting.ledgers.invalidate();
-    void utils.accounting.balances.invalidate();
-    void utils.accounting.statement.invalidate();
-    void utils.expenses.list.invalidate();
-    void utils.expenses.summary.invalidate();
-    void utils.bills.list.invalidate();
-    void utils.patients.list.invalidate();
-    void utils.salesPurchase.listSales.invalidate();
-    const spUtils = utils.salesPurchase as unknown as SalesPurchaseRouterShape;
-    spUtils.overview?.invalidate?.();
-    spUtils.listPurchases?.invalidate?.();
-    spUtils.listItems?.invalidate?.();
-  };
+  const liabilityLedgers = useMemo(
+    () => ((o?.balances ?? []) as Balance[]).filter((b) => b.type === "liability"),
+    [o?.balances],
+  );
 
+  const refresh = useCallback(() => {
+    const spUtils = utils.salesPurchase as unknown as SalesPurchaseRouterShape;
+    void Promise.all([
+      utils.accounting.overview.invalidate(),
+      utils.accounting.trial.invalidate(),
+      utils.accounting.journal.invalidate(),
+      utils.accounting.ledgers.invalidate(),
+      utils.accounting.balances.invalidate(),
+      utils.expenses.list.invalidate(),
+      utils.expenses.summary.invalidate(),
+      utils.bills.list.invalidate(),
+      utils.salesPurchase.listSales.invalidate(),
+      spUtils.overview?.invalidate?.(),
+      spUtils.listPurchases?.invalidate?.(),
+      spUtils.listItems?.invalidate?.(),
+    ]);
+  }, [utils]);
+
+  const activeFiscalYear: FiscalYearOption =
+    fiscalYear === "ALL" || !hasManualFySelection ? "ALL" : fiscalYear;
   const fyBadgeText =
-    fiscalYear === "ALL" || !hasManualFySelection ? "All Fiscal Years" : `FY ${fiscalYear} BS`;
+    activeFiscalYear === "ALL" ? "All Fiscal Years" : `FY ${activeFiscalYear} BS`;
 
   return (
     <div className="space-y-4">
@@ -1189,13 +1760,28 @@ export default function Accounting() {
         subtitle={`Double-entry books (${fyBadgeText}): every invoice, receipt, expense, liability and cash movement posts a balanced voucher entry.`}
         action={
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Fiscal Year"
+              value={hasManualFySelection ? fiscalYear : "ALL"}
+              onChange={(e) => {
+                const val = e.target.value as FiscalYearOption;
+                setFiscalYear(val);
+                setHasManualFySelection(val !== "ALL");
+              }}
+              className="h-8 rounded-xl border border-border/85 bg-background px-2.5 text-xs font-semibold text-foreground shadow-2xs"
+            >
+              <option value="ALL">All Fiscal Years</option>
+              {AVAILABLE_FYS.map((fy) => (
+                <option key={fy} value={fy}>
+                  FY {fy} BS
+                </option>
+              ))}
+            </select>
+
             {canAct && (
               <>
                 <Button size="sm" variant="outline" className="rounded-xl" onClick={() => setTransfer(true)}>
                   <ArrowLeftRight className="size-4" /> Transfer
-                </Button>
-                <Button size="sm" variant="outline" className="rounded-xl" onClick={() => setAddLiability(true)}>
-                  <Landmark className="size-4" /> Liability
                 </Button>
                 <Button size="sm" className="rounded-xl" onClick={() => setAddExpense(true)}>
                   <Plus className="size-4" /> Expense
@@ -1206,7 +1792,20 @@ export default function Accounting() {
         }
       />
 
-      <div className="no-scrollbar -mx-1 flex gap-1.5 overflow-x-auto px-1">
+      {expenseBanner && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-medium text-emerald-800">
+          <span>{expenseBanner}</span>
+          <button
+            type="button"
+            onClick={() => setExpenseBanner(null)}
+            className="text-[0.68rem] font-semibold underline hover:text-emerald-950"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <div className="no-scrollbar -mx-1 flex gap-1.5 overflow-x-auto border-b border-border/75 px-1 pb-2.5">
         {TABS.map((t) => {
           const Icon = t.icon;
           const active = tab === t.key;
@@ -1217,10 +1816,10 @@ export default function Accounting() {
               onClick={() => setTab(t.key)}
               aria-pressed={active}
               className={cn(
-                "flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition",
+                "flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors",
                 active
-                  ? "border-primary bg-primary text-primary-foreground shadow-sm"
-                  : "border-border bg-card text-muted-foreground hover:text-foreground",
+                  ? "border-primary bg-primary text-primary-foreground shadow-2xs"
+                  : "border-border/85 bg-card text-muted-foreground hover:border-border hover:text-foreground",
               )}
             >
               <Icon className="size-3.5" />
@@ -1240,7 +1839,7 @@ export default function Accounting() {
               label="Sales"
               value={money(totalCombinedSales, currency)}
               hint={
-                totalSalesAmount > 0
+                totalSalesAmount > 0 || totalClinicSales > 0
                   ? `${totalSalesCount} bill${totalSalesCount === 1 ? "" : "s"} · Clinic ${money(totalClinicSales, currency)} + Sales ${money(totalSalesAmount, currency)}`
                   : `${totalSalesCount} invoice${totalSalesCount === 1 ? "" : "s"} · ${fyBadgeText}`
               }
@@ -1294,7 +1893,7 @@ export default function Accounting() {
                       const firstDue = liabilityOptions.find((l) => l.balance > 0) ?? liabilityOptions[0];
                       setPayLiabilityId(firstDue?.ledgerId ?? null);
                     }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-violet-300/80 bg-background/90 px-2 py-0.5 text-[0.68rem] font-semibold text-violet-800 shadow-2xs transition hover:bg-violet-100"
+                    className="inline-flex items-center gap-1 rounded-lg border border-violet-300/80 bg-background/90 px-2 py-0.5 text-[0.68rem] font-semibold text-violet-800 shadow-2xs transition-colors hover:bg-violet-100"
                   >
                     <Banknote className="size-3" />
                     Payment
@@ -1336,9 +1935,12 @@ export default function Accounting() {
                 <MiniStat label="Received today" value={money(o.todayIncome, currency)} />
                 <MiniStat label="Spent today" value={money(o.todayExpenses, currency)} />
               </div>
-              <div className="mt-3 flex flex-wrap gap-2">
+              <div className="mt-3 flex flex-wrap gap-2 border-t border-border/70 pt-3">
                 <Button size="sm" variant="outline" className="rounded-lg text-xs" onClick={() => setTab("pnl")}>
-                  <PieChart className="size-3.5" /> Profit & Loss
+                  <PieChart className="size-3.5" /> Trading & P&L
+                </Button>
+                <Button size="sm" variant="outline" className="rounded-lg text-xs" onClick={() => setTab("balancesheet")}>
+                  <Landmark className="size-3.5" /> Balance Sheet
                 </Button>
                 <Button size="sm" variant="outline" className="rounded-lg text-xs" onClick={() => setTab("trial")}>
                   <Scale className="size-3.5" /> Trial balance
@@ -1360,11 +1962,34 @@ export default function Accounting() {
       {o && tab === "pnl" && (
         <ProfitAndLossTab
           balances={o.balances as Balance[]}
+          salesTotal={totalCombinedSales}
+          purchasesList={purchasesList}
+          stockItems={stockItemsList}
+          actualClosingStock={actualStockSummary}
+          closingStockBalance={closingStockAmount}
           currency={currency}
           fiscalYearLabel={fyBadgeText}
           canAct={canAct}
+          canClearExpenses={canEditPosted && filteredExpenses.length > 0}
           onOpenLedger={(id) => setStatementId(id)}
           onAddExpense={() => setAddExpense(true)}
+          onClearExpenses={() => setClearExpensesOpen(true)}
+        />
+      )}
+
+      {o && tab === "balancesheet" && (
+        <BalanceSheetTab
+          balances={o.balances as Balance[]}
+          cashBankBalance={Number(o.figures.cashBankBalance ?? 0)}
+          receivableBalance={totalCombinedReceivable}
+          closingStockBalance={closingStockAmount}
+          closingStockQty={closingStockQty}
+          liabilitiesPayable={liabilitiesPayable}
+          suppliersDue={suppliersDue}
+          netProfitLoss={computedNetProfitLoss}
+          currency={currency}
+          fiscalYearLabel={fyBadgeText}
+          onOpenLedger={(id) => setStatementId(id)}
         />
       )}
 
@@ -1380,29 +2005,25 @@ export default function Accounting() {
 
       {o && tab === "vouchers" && (
         <VouchersTab
+          active={tab === "vouchers"}
+          balances={o.balances as Balance[]}
           currency={currency}
-          fiscalYear={hasManualFySelection ? fiscalYear : "ALL"}
+          fiscalYear={activeFiscalYear}
           canEditPosted={canEditPosted}
           onMutated={refresh}
-          onPrintEntry={(entry, kind, voucherNo) =>
-            setVoucherToPrint({
-              voucherType: VOUCHER_META[kind].label,
-              entryNo: voucherNo ?? formatVoucherNumber(entry.entryNo, kind),
-              date: entry.entryDate,
-              description: entry.description,
-              lines: entry.lines.map((l) => ({
-                code: l.code,
-                account: l.name,
-                debit: l.debit,
-                credit: l.credit,
-              })),
-            })
-          }
+          onPrintEntry={(voucher) => setVoucherToPrint(voucher)}
         />
       )}
 
-      {o && tab === "trial" && <TrialTab currency={currency} fiscalYearLabel={fyBadgeText} />}
+      {o && tab === "trial" && (
+        <TrialTab
+          active={tab === "trial"}
+          currency={currency}
+          fiscalYearLabel={fyBadgeText}
+        />
+      )}
 
+      {/* Detail modals & dialogs */}
       {o && figure === "sales" && (
         <DetailSheet
           title={`Sales (${fyBadgeText})`}
@@ -1418,7 +2039,7 @@ export default function Accounting() {
             />
           ) : (
             <div className="space-y-3">
-              <div className="grid grid-cols-3 gap-2 rounded-xl border border-border bg-muted/30 p-2.5 text-center">
+              <div className="grid grid-cols-3 gap-2 rounded-xl border border-border/85 bg-muted/30 p-2.5 text-center">
                 <div>
                   <p className="text-[0.65rem] font-medium text-muted-foreground">Clinic Sales</p>
                   <p className="text-xs font-bold tabular-nums text-foreground">
@@ -1439,7 +2060,7 @@ export default function Accounting() {
                 </div>
               </div>
 
-              <ul className="divide-y divide-border/60">
+              <ul className="divide-y divide-border/75">
                 {combinedSalesRows.map((r) => (
                   <li key={r.id} className="flex items-center gap-3 py-2.5 first:pt-0 last:pb-0">
                     <div className="min-w-0 flex-1">
@@ -1495,7 +2116,7 @@ export default function Accounting() {
             />
           ) : (
             <div className="space-y-3">
-              <div className="grid grid-cols-3 gap-2 rounded-xl border border-border bg-muted/30 p-2.5 text-center">
+              <div className="grid grid-cols-3 gap-2 rounded-xl border border-border/85 bg-muted/30 p-2.5 text-center">
                 <div>
                   <p className="text-[0.65rem] font-medium text-muted-foreground">Clinic Due</p>
                   <p className="text-xs font-bold tabular-nums text-foreground">
@@ -1516,21 +2137,21 @@ export default function Accounting() {
                 </div>
               </div>
 
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto rounded-xl border border-border/85">
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-border text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
-                      <th className="py-2 pr-2">Customer</th>
+                    <tr className="border-b border-border/85 bg-muted/30 text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
+                      <th className="py-2 pr-2 pl-3">Customer</th>
                       <th className="py-2 px-2 text-right">Clinic Due</th>
                       <th className="py-2 px-2 text-right">Sales Due</th>
                       <th className="py-2 px-2 text-right">Total Due</th>
-                      {canAct && <th className="py-2 pl-2 text-right">Action</th>}
+                      {canAct && <th className="py-2 pr-3 pl-2 text-right">Action</th>}
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-border/60">
+                  <tbody className="divide-y divide-border/75">
                     {combinedReceivables.map((r) => (
                       <tr key={r.key}>
-                        <td className="py-2.5 pr-2">
+                        <td className="py-2.5 pr-2 pl-3">
                           <p className="font-semibold text-foreground">{r.customerName}</p>
                           <p className="text-[0.65rem] text-muted-foreground">
                             {[
@@ -1557,7 +2178,7 @@ export default function Accounting() {
                           {money(r.totalDue, currency)}
                         </td>
                         {canAct && (
-                          <td className="py-2.5 pl-2 text-right">
+                          <td className="py-2.5 pr-3 pl-2 text-right">
                             <Button
                               size="sm"
                               variant="outline"
@@ -1588,11 +2209,35 @@ export default function Accounting() {
           subtitle={`${filteredExpenses.length} entr${filteredExpenses.length === 1 ? "y" : "ies"} · ${money(totalFilteredExpenses, currency)}`}
           onClose={() => setFigure(null)}
           action={
-            canAct ? (
-              <Button size="sm" className="rounded-lg text-xs" onClick={() => { setFigure(null); setAddExpense(true); }}>
-                <Plus className="size-3.5" /> Add
-              </Button>
-            ) : undefined
+            <div className="flex flex-wrap items-center gap-2">
+              {canEditPosted && filteredExpenses.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="rounded-lg border-rose-200 text-xs text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                  onClick={() => {
+                    setFigure(null);
+                    setClearExpensesOpen(true);
+                  }}
+                >
+                  <Trash2 className="size-3.5" /> Clear All Expenses
+                </Button>
+              )}
+              {canAct && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="rounded-lg text-xs"
+                  onClick={() => {
+                    setFigure(null);
+                    setAddExpense(true);
+                  }}
+                >
+                  <Plus className="size-3.5" /> Add
+                </Button>
+              )}
+            </div>
           }
         >
           {filteredExpenses.length === 0 ? (
@@ -1600,10 +2245,10 @@ export default function Accounting() {
               compact
               icon={<Calculator className="size-5" />}
               title={`No expenses recorded in ${fyBadgeText}`}
-              body="Add rent, salaries, supplies and other clinic costs."
+              body="Purchases are excluded from expenses. Add rent, salaries, supplies and other clinic costs."
             />
           ) : (
-            <ul className="divide-y divide-border/60">
+            <ul className="divide-y divide-border/75">
               {filteredExpenses.map((e) => {
                 const ext = e as typeof e & { payeeName?: string | null };
                 const modeLabel =
@@ -1683,7 +2328,7 @@ export default function Accounting() {
             ) : undefined
           }
         >
-          <div className="mb-3 grid grid-cols-3 gap-2 rounded-xl border border-border bg-muted/30 p-2.5 text-center">
+          <div className="mb-3 grid grid-cols-3 gap-2 rounded-xl border border-border/85 bg-muted/30 p-2.5 text-center">
             <div>
               <p className="text-[0.65rem] font-medium text-muted-foreground">Liabilities</p>
               <p className="text-xs font-bold tabular-nums text-foreground">
@@ -1723,16 +2368,16 @@ export default function Accounting() {
                   <p className="mb-1.5 text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
                     Liability Ledgers ({nonSupplierLiabilityRows.length})
                   </p>
-                  <ul className="divide-y divide-border/60">
+                  <ul className="divide-y divide-border/75 rounded-xl border border-border/80 px-3">
                     {nonSupplierLiabilityRows.map((b) => (
-                      <li key={b.ledgerId} className="flex items-center gap-2 py-2.5 first:pt-0 last:pb-0">
+                      <li key={b.ledgerId} className="flex items-center gap-2 py-2.5 first:pt-2 last:pb-2">
                         <button
                           type="button"
                           onClick={() => {
                             setFigure(null);
                             setStatementId(b.ledgerId);
                           }}
-                          className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left transition hover:bg-secondary/40"
+                          className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left transition-colors hover:bg-secondary/40"
                           title={`Open ${b.name} ledger statement`}
                         >
                           <div className="min-w-0 flex-1">
@@ -1773,13 +2418,13 @@ export default function Accounting() {
                   <p className="mb-1.5 text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
                     Suppliers Due — Credit Balance Only ({supplierDueItems.length})
                   </p>
-                  <ul className="divide-y divide-border/60">
+                  <ul className="divide-y divide-border/75 rounded-xl border border-border/80 px-3">
                     {supplierDueItems.map((sup) => {
-                      const matchedCustomer = combinedReceivables.find(
-                        (c) => c.customerName.trim().toLowerCase() === sup.supplierName.trim().toLowerCase(),
+                      const matchedCustomer = receivableByLowerName.get(
+                        sup.supplierName.trim().toLowerCase(),
                       );
                       return (
-                        <li key={sup.key} className="flex items-center gap-2 py-2.5 first:pt-0 last:pb-0">
+                        <li key={sup.key} className="flex items-center gap-2 py-2.5 first:pt-2 last:pb-2">
                           {sup.ledgerId ? (
                             <button
                               type="button"
@@ -1787,7 +2432,7 @@ export default function Accounting() {
                                 setFigure(null);
                                 setStatementId(sup.ledgerId);
                               }}
-                              className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left transition hover:bg-secondary/40"
+                              className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left transition-colors hover:bg-secondary/40"
                               title={`Open ${sup.ledgerName ?? sup.supplierName} ledger statement`}
                             >
                               <div className="min-w-0 flex-1">
@@ -1868,7 +2513,7 @@ export default function Accounting() {
         >
           <div className="mb-3 grid grid-cols-2 gap-2">
             {o.cashBankLedgers.map((l) => (
-              <div key={l.id} className="rounded-xl border border-border bg-muted/30 px-3 py-2">
+              <div key={l.id} className="rounded-xl border border-border/85 bg-muted/30 px-3 py-2">
                 <p className="text-[0.68rem] font-semibold text-muted-foreground">{l.name}</p>
                 <p className="text-sm font-bold tabular-nums">{money(l.balance, currency)}</p>
               </div>
@@ -1882,7 +2527,7 @@ export default function Accounting() {
               body="Receipts, expenses, liabilities and transfers all move cash or bank."
             />
           ) : (
-            <ul className="divide-y divide-border/60">
+            <ul className="divide-y divide-border/75">
               {filteredCashMovements.map((m) => {
                 const inflow = m.debit > 0;
                 const formattedEntryDate = safeFormatDate(m.entryDate);
@@ -1890,8 +2535,10 @@ export default function Accounting() {
                   <li key={m.id} className="flex items-center gap-3 py-2.5 first:pt-0 last:pb-0">
                     <span
                       className={cn(
-                        "grid size-8 shrink-0 place-items-center rounded-lg",
-                        inflow ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-600",
+                        "grid size-8 shrink-0 place-items-center rounded-lg border",
+                        inflow
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                          : "border-rose-200 bg-rose-50 text-rose-600",
                       )}
                     >
                       {inflow ? <ArrowDownRight className="size-4" /> : <ArrowUpRight className="size-4" />}
@@ -1949,14 +2596,33 @@ export default function Accounting() {
         />
       )}
 
-      {addExpense && canAct && (
+      {o && addExpense && canAct && (
         <AddExpenseDialog
           currency={currency}
-          liabilityLedgers={(o?.balances ?? []).filter((b) => b.type === "liability") as Balance[]}
+          balances={o.balances as Balance[]}
+          liabilityLedgers={liabilityLedgers}
           onClose={() => setAddExpense(false)}
           onDone={(voucher) => {
+            setExpenseBanner(null);
             refresh();
             if (voucher) setVoucherToPrint(voucher);
+          }}
+        />
+      )}
+
+      {clearExpensesOpen && canEditPosted && (
+        <ClearAllExpensesModal
+          expenseCount={filteredExpenses.length}
+          totalAmount={totalFilteredExpenses}
+          currency={currency}
+          fiscalYear={activeFiscalYear}
+          fiscalYearLabel={fyBadgeText}
+          onClose={() => setClearExpensesOpen(false)}
+          onCleared={(deletedCount) => {
+            refresh();
+            setExpenseBanner(
+              `Cleared ${deletedCount} expense ${deletedCount === 1 ? "entry" : "entries"} and updated books.`,
+            );
           }}
         />
       )}
@@ -2018,244 +2684,110 @@ function RecordReceivableReceiptDialog({
   onClose: () => void;
   onDone: (voucher?: PrintableVoucher) => void;
 }) {
-  const defaultBucket: "combined" | "clinic" | "sales" =
-    customer.clinicDue > 0 && customer.salesDue > 0
-      ? "combined"
-      : customer.clinicDue > 0
-        ? "clinic"
-        : "sales";
-
-  const [bucket, setBucket] = useState<"combined" | "clinic" | "sales">(defaultBucket);
-  const maxForBucket =
-    bucket === "clinic"
-      ? roundMoney(customer.clinicDue)
-      : bucket === "sales"
-        ? roundMoney(customer.salesDue)
-        : roundMoney(customer.totalDue);
-
   const [amount, setAmount] = useState<string>(() =>
-    maxForBucket > 0 ? String(maxForBucket) : "",
+    customer.totalDue > 0 ? String(roundMoney(customer.totalDue)) : "",
   );
   const [account, setAccount] = useState<"cash" | "bank">("cash");
-  const [receivedAt, setReceivedAt] = useState(todayISO());
+  const [paidAt, setPaidAt] = useState(todayISO());
   const [notes, setNotes] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
 
-  const utils = trpc.useUtils();
-  const addReceipt = trpc.bills.addReceipt.useMutation();
-  const salesPurchaseRouter = trpc.salesPurchase as unknown as SalesPurchaseRouterShape;
-  const recordSalePaymentMutation = salesPurchaseRouter.recordSalePayment?.useMutation();
+  const accountingRouter = trpc.accounting as unknown as {
+    recordReceipt?: {
+      useMutation: (opts: {
+        onSuccess: (
+          _res: unknown,
+          vars: { amount: number; account: "cash" | "bank"; paidAt: string; notes: string | null },
+        ) => void;
+        onError: (e: { message: string }) => void;
+      }) => {
+        isPending: boolean;
+        mutate: (input: {
+          customerName: string;
+          patientId?: string | null;
+          amount: number;
+          account: "cash" | "bank";
+          paidAt: string;
+          notes: string | null;
+        }) => void;
+      };
+    };
+  };
 
-  function handleBucketChange(nextBucket: "combined" | "clinic" | "sales") {
-    setBucket(nextBucket);
-    const nextMax =
-      nextBucket === "clinic"
-        ? roundMoney(customer.clinicDue)
-        : nextBucket === "sales"
-          ? roundMoney(customer.salesDue)
-          : roundMoney(customer.totalDue);
-    setAmount(nextMax > 0 ? String(nextMax) : "");
-  }
-
-  async function handleSubmit() {
-    setError(null);
-    const payAmt = roundMoney(Number(amount));
-    if (!Number.isFinite(payAmt) || payAmt <= 0) {
-      setError("Enter a receipt amount greater than zero.");
-      return;
-    }
-    if (payAmt > maxForBucket + 0.005) {
-      setError(`Amount cannot exceed ${money(maxForBucket, currency)} for this selection.`);
-      return;
-    }
-
-    setSaving(true);
-    try {
-      let clinicApplied = 0;
-      let salesApplied = 0;
-
-      if (bucket === "clinic") {
-        clinicApplied = payAmt;
-      } else if (bucket === "sales") {
-        salesApplied = payAmt;
-      } else {
-        clinicApplied = roundMoney(Math.min(payAmt, customer.clinicDue));
-        salesApplied = roundMoney(Math.max(0, payAmt - clinicApplied));
-      }
-
-      if (clinicApplied > 0.005) {
-        const freshBills = await utils.bills.list.fetch();
-        const normName = customer.customerName.trim().toLowerCase();
-        const normPhone = customer.customerPhone ? customer.customerPhone.trim() : "";
-
-        const openClinicBills = (freshBills ?? [])
-          .filter((b) => {
-            const rawBill = b as typeof b & {
-              patientName?: string | null;
-              customerName?: string | null;
-              phone?: string | null;
-              patientPhone?: string | null;
-            };
-            const bName = String(rawBill.patientName ?? rawBill.customerName ?? "")
-              .trim()
-              .toLowerCase();
-            const bPhone = String(rawBill.phone ?? rawBill.patientPhone ?? "").trim();
-            const due = roundMoney(getClinicBillDue(b));
-            const matchesCustomer =
-              (customer.patientId && b.patientId === customer.patientId) ||
-              (normPhone && bPhone === normPhone) ||
-              (normName && bName === normName);
-            return matchesCustomer && due > 0.005;
-          })
-          .sort((a, b) => String(a.issuedAt).localeCompare(String(b.issuedAt)));
-
-        let remainingClinic = clinicApplied;
-        for (const b of openClinicBills) {
-          if (remainingClinic <= 0.005) break;
-          const due = roundMoney(getClinicBillDue(b));
-          const chunk = roundMoney(Math.min(remainingClinic, due));
-          if (chunk <= 0) continue;
-          await addReceipt.mutateAsync({
-            billId: b.id,
-            amount: chunk,
-            method: account,
-            receivedAt,
-            notes: notes.trim() || `Receivable receipt from ${customer.customerName}`,
-          });
-          remainingClinic = roundMoney(remainingClinic - chunk);
-        }
-      }
-
-      if (salesApplied > 0.005) {
-        if (!recordSalePaymentMutation) {
-          throw new Error("Sales payment mutation is unavailable.");
-        }
-        const freshSales = await utils.salesPurchase.listSales.fetch();
-        const normName = customer.customerName.trim().toLowerCase();
-        const normPhone = customer.customerPhone ? customer.customerPhone.trim() : "";
-
-        const openSalesBills = (freshSales ?? [])
-          .filter((s) => {
-            const sPhone = s.customerPhone ? s.customerPhone.trim() : "";
-            const sName = s.customerName.trim().toLowerCase();
-            const matchesCustomer =
-              (normPhone && sPhone === normPhone) || sName === normName;
-            return matchesCustomer && roundMoney(Number(s.dueAmount ?? 0)) > 0.005;
-          })
-          .sort((a, b) => {
-            const aRec = a as typeof a & { billDate?: string | Date | null };
-            const bRec = b as typeof b & { billDate?: string | Date | null };
-            return String(aRec.billDate ?? "").localeCompare(String(bRec.billDate ?? ""));
-          });
-
-        let remainingSales = salesApplied;
-        for (const s of openSalesBills) {
-          if (remainingSales <= 0.005) break;
-          const due = roundMoney(Number(s.dueAmount ?? 0));
-          const chunk = roundMoney(Math.min(remainingSales, due));
-          if (chunk <= 0) continue;
-          await recordSalePaymentMutation.mutateAsync({
-            salesId: s.id,
-            amount: chunk,
-            method: account,
-            paidAt: receivedAt,
-            notes: notes.trim() || `Sales receivable receipt from ${customer.customerName}`,
-          });
-          remainingSales = roundMoney(remainingSales - chunk);
-        }
-      }
-
+  const recordReceipt = accountingRouter.recordReceipt?.useMutation?.({
+    onSuccess: (_res, variables) => {
       const voucher: PrintableVoucher = {
         voucherType: "Receipt Voucher (Customer Receivable)",
-        date: receivedAt,
-        description: `Receipt from ${customer.customerName}${
-          bucket === "clinic"
-            ? " (Clinic Due)"
-            : bucket === "sales"
-              ? " (Sales Due)"
-              : " (Clinic + Sales Due)"
-        }`,
-        notes: notes.trim() || null,
+        date: variables.paidAt,
+        description: `Receipt received from ${customer.customerName}`,
+        notes: variables.notes,
         lines: [
           {
-            code: account === "bank" ? "1010" : "1000",
-            account: account === "bank" ? "Bank Account" : "Cash in Hand",
-            debit: payAmt,
+            code: variables.account === "bank" ? "1010" : "1000",
+            account: variables.account === "bank" ? "Bank Account" : "Cash in Hand",
+            debit: variables.amount,
             credit: 0,
           },
           {
-            account: `Customer - ${customer.customerName}`,
+            account: `Customer — ${customer.customerName}`,
             debit: 0,
-            credit: payAmt,
+            credit: variables.amount,
           },
         ],
       };
-
       onClose();
       onDone(voucher);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to record receipt.");
-    } finally {
-      setSaving(false);
+    },
+    onError: (e) => setError(e.message),
+  });
+
+  function handleSubmit() {
+    setError(null);
+    const n = Number(amount);
+    if (!Number.isFinite(n) || n <= 0) {
+      setError("Enter a receipt amount greater than zero.");
+      return;
     }
+    if (!recordReceipt) {
+      setError("Receipt mutation is not configured on trpc.accounting.recordReceipt.");
+      return;
+    }
+    recordReceipt.mutate({
+      customerName: customer.customerName,
+      patientId: customer.patientId,
+      amount: n,
+      account,
+      paidAt: paidAt || todayISO(),
+      notes: notes.trim() || null,
+    });
   }
 
   return (
     <Modal
       open
       onClose={onClose}
-      title={`Record Receipt — ${customer.customerName}`}
-      description={`Clinic Due: ${money(customer.clinicDue, currency)} · Sales Due: ${money(customer.salesDue, currency)} · Total Due: ${money(customer.totalDue, currency)}`}
+      title={`Record receipt — ${customer.customerName}`}
+      description={`Outstanding due: ${money(customer.totalDue, currency)} (Clinic ${money(customer.clinicDue, currency)} + Sales ${money(customer.salesDue, currency)})`}
       footer={
         <div className="flex gap-2">
-          <Button variant="ghost" className="flex-1" onClick={onClose} disabled={saving}>
+          <Button variant="ghost" className="flex-1" onClick={onClose} disabled={recordReceipt?.isPending}>
             Cancel
           </Button>
-          <Button className="flex-[1.5]" disabled={saving} onClick={handleSubmit}>
-            {saving ? <Loader2 className="size-4 animate-spin" /> : <Printer className="size-4" />}
+          <Button className="flex-[1.5]" disabled={recordReceipt?.isPending} onClick={handleSubmit}>
+            {recordReceipt?.isPending ? <Loader2 className="size-4 animate-spin" /> : <Printer className="size-4" />}
             Save & Print
           </Button>
         </div>
       }
     >
       <div className="space-y-4">
-        <Field label="Settle against" htmlFor="rcpt-bucket">
-          <Select
-            id="rcpt-bucket"
-            value={bucket}
-            onChange={(e) => handleBucketChange(e.target.value as "combined" | "clinic" | "sales")}
-          >
-            {customer.clinicDue > 0 && customer.salesDue > 0 && (
-              <option value="combined">
-                Combined Due ({money(customer.totalDue, currency)})
-              </option>
-            )}
-            {customer.clinicDue > 0 && (
-              <option value="clinic">
-                Clinic Due only ({money(customer.clinicDue, currency)})
-              </option>
-            )}
-            {customer.salesDue > 0 && (
-              <option value="sales">
-                Sales Due only ({money(customer.salesDue, currency)})
-              </option>
-            )}
-          </Select>
-        </Field>
-
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field
-            label="Receipt amount"
-            htmlFor="rcpt-amt"
-            hint={`Max: ${money(maxForBucket, currency)}`}
-          >
+          <Field label="Received amount" htmlFor="rcpt-amt" hint={currency}>
             <Input
               id="rcpt-amt"
               type="number"
               inputMode="decimal"
               min={0}
-              max={maxForBucket}
               step="0.01"
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
@@ -2275,8 +2807,8 @@ function RecordReceivableReceiptDialog({
           </Field>
         </div>
 
-        <Field label="Receipt date (BS)" htmlFor="rcpt-date" hint={`AD: ${receivedAt}`}>
-          <NepaliDateInput value={receivedAt} max={todayISO()} onChange={setReceivedAt} />
+        <Field label="Receipt date (BS)" htmlFor="rcpt-date" hint={`AD: ${paidAt}`}>
+          <NepaliDateInput value={paidAt} max={todayISO()} onChange={setPaidAt} />
         </Field>
 
         <Field label="Notes" htmlFor="rcpt-notes" hint="Optional">
@@ -2285,7 +2817,7 @@ function RecordReceivableReceiptDialog({
             rows={2}
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
-            placeholder="e.g. Cash / connectIPS / bank transfer reference"
+            placeholder="e.g. Settlement against pending bill or reference no."
           />
         </Field>
 
@@ -2297,12 +2829,363 @@ function RecordReceivableReceiptDialog({
   );
 }
 
+function BalanceSheetTab({
+  balances,
+  cashBankBalance,
+  receivableBalance,
+  closingStockBalance,
+  closingStockQty,
+  liabilitiesPayable,
+  suppliersDue,
+  netProfitLoss = 0,
+  currency,
+  fiscalYearLabel,
+  onOpenLedger,
+}: {
+  balances: Balance[];
+  cashBankBalance: number;
+  receivableBalance: number;
+  closingStockBalance: number;
+  closingStockQty: number;
+  liabilitiesPayable: number;
+  suppliersDue: number;
+  netProfitLoss?: number;
+  currency: string;
+  fiscalYearLabel: string;
+  onOpenLedger: (id: string) => void;
+}) {
+  const sheet = useMemo(() => {
+    const assetLedgers: Balance[] = [];
+    const liabilityLedgers: Balance[] = [];
+    const equityLedgers: Balance[] = [];
+
+    for (const b of balances) {
+      const t = String(b.type).toLowerCase();
+      if (t === "asset") assetLedgers.push(b);
+      else if (t === "liability") liabilityLedgers.push(b);
+      else if (t === "equity") equityLedgers.push(b);
+    }
+
+    const stockLedgers = balances.filter((b) => isClosingOrStockLedger(b));
+    const resolvedClosingStock = roundMoney(Number(closingStockBalance ?? 0));
+    const primaryStockLedger = stockLedgers[0] ?? null;
+
+    const otherAssetLedgers = assetLedgers.filter(
+      (b) =>
+        !b.isCashBank &&
+        !isClosingOrStockLedger(b) &&
+        !isReceivableLedger(b) &&
+        hasNonZeroBalance(b.balance),
+    );
+    const otherAssetsSum = roundMoney(
+      otherAssetLedgers.reduce((sum, b) => sum + Number(b.balance ?? 0), 0),
+    );
+
+    const totalAssets = roundMoney(
+      Number(cashBankBalance ?? 0) +
+        Number(receivableBalance ?? 0) +
+        resolvedClosingStock +
+        otherAssetsSum,
+    );
+
+    const visibleLiabilityLedgers = liabilityLedgers.filter((b) => hasNonZeroBalance(b.balance));
+    const visibleEquityLedgers = equityLedgers.filter((b) => hasNonZeroBalance(b.balance));
+
+    const ledgerEquitySum = roundMoney(
+      equityLedgers.reduce((sum, b) => sum + Number(b.balance ?? 0), 0),
+    );
+    const appliedProfitLoss = roundMoney(Number(netProfitLoss ?? 0));
+    const totalEquity = roundMoney(ledgerEquitySum + appliedProfitLoss);
+
+    const totalLiabilities = roundMoney(
+      Number(liabilitiesPayable ?? 0) + Number(suppliersDue ?? 0),
+    );
+    const totalLiabilitiesAndEquity = roundMoney(totalLiabilities + totalEquity);
+    const difference = roundMoney(totalAssets - totalLiabilitiesAndEquity);
+    const isBalanced = Math.abs(difference) < 0.01;
+
+    return {
+      cashBankBalance: roundMoney(cashBankBalance),
+      receivableBalance: roundMoney(receivableBalance),
+      closingStock: resolvedClosingStock,
+      closingStockQty: Number(closingStockQty ?? 0),
+      primaryStockLedger,
+      otherAssetLedgers,
+      totalAssets,
+      visibleLiabilityLedgers,
+      liabilitiesPayable: roundMoney(liabilitiesPayable),
+      suppliersDue: roundMoney(suppliersDue),
+      totalLiabilities,
+      visibleEquityLedgers,
+      appliedProfitLoss,
+      totalEquity,
+      totalLiabilitiesAndEquity,
+      difference,
+      isBalanced,
+    };
+  }, [
+    balances,
+    cashBankBalance,
+    receivableBalance,
+    closingStockBalance,
+    closingStockQty,
+    liabilitiesPayable,
+    suppliersDue,
+    netProfitLoss,
+  ]);
+
+  const stockSubtitle =
+    sheet.closingStockQty > 0
+      ? `Closing stock (${sheet.closingStockQty} units) × weighted avg cost`
+      : "Closing stock × weighted avg cost";
+
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+        <div className="card-soft relative overflow-hidden border border-border/85 p-3.5">
+          <p className="text-caption">Total Assets</p>
+          <p className="font-display mt-2 text-xl leading-none font-bold tabular-nums text-sky-700">
+            {money(sheet.totalAssets, currency)}
+          </p>
+          <p className="mt-1.5 text-[0.68rem] text-muted-foreground">
+            Cash–bank, receivables, closing stock &amp; assets · {fiscalYearLabel}
+          </p>
+        </div>
+
+        <div className="card-soft relative overflow-hidden border border-border/85 p-3.5">
+          <p className="text-caption">Total Liabilities</p>
+          <p className="font-display mt-2 text-xl leading-none font-bold tabular-nums text-rose-700">
+            {money(sheet.totalLiabilities, currency)}
+          </p>
+          <p className="mt-1.5 text-[0.68rem] text-muted-foreground">
+            Payables &amp; supplier credit dues · {fiscalYearLabel}
+          </p>
+        </div>
+
+        <div className="card-soft relative overflow-hidden border border-border/85 p-3.5">
+          <div className="flex items-start justify-between gap-2">
+            <p className="text-caption">Total Equity</p>
+            <Pill
+              tone={
+                sheet.isBalanced
+                  ? "bg-emerald-100 text-emerald-700 ring-emerald-200"
+                  : "bg-amber-100 text-amber-800 ring-amber-200"
+              }
+            >
+              {sheet.isBalanced ? "Balanced" : `Diff ${money(Math.abs(sheet.difference), currency)}`}
+            </Pill>
+          </div>
+          <p className="font-display mt-2 text-xl leading-none font-bold tabular-nums text-emerald-700">
+            {money(sheet.totalEquity, currency)}
+          </p>
+          <p className="mt-1.5 text-[0.68rem] text-muted-foreground">
+            Owner capital &amp; equity ledgers · {fiscalYearLabel}
+          </p>
+        </div>
+      </div>
+
+      <div className="grid gap-3 lg:grid-cols-2">
+        <Panel
+          title="Assets"
+          hint={`Financial position assets including closing stock (${fiscalYearLabel})`}
+          action={
+            <span className="text-xs font-bold tabular-nums text-sky-700">
+              {money(sheet.totalAssets, currency)}
+            </span>
+          }
+        >
+          <ul className="divide-y divide-border/75">
+            {hasNonZeroBalance(sheet.cashBankBalance) && (
+              <li className="flex items-center justify-between gap-3 py-2 first:pt-0">
+                <div>
+                  <p className="text-sm font-semibold">Cash &amp; Bank</p>
+                  <p className="text-[0.68rem] text-muted-foreground">Cash in hand &amp; bank accounts</p>
+                </div>
+                <span className="text-sm font-bold tabular-nums">{money(sheet.cashBankBalance, currency)}</span>
+              </li>
+            )}
+
+            {hasNonZeroBalance(sheet.receivableBalance) && (
+              <li className="flex items-center justify-between gap-3 py-2">
+                <div>
+                  <p className="text-sm font-semibold">Accounts Receivable</p>
+                  <p className="text-[0.68rem] text-muted-foreground">Clinic &amp; sales customer dues</p>
+                </div>
+                <span className="text-sm font-bold tabular-nums text-amber-700">
+                  {money(sheet.receivableBalance, currency)}
+                </span>
+              </li>
+            )}
+
+            {sheet.primaryStockLedger ? (
+              <li>
+                <button
+                  type="button"
+                  onClick={() => onOpenLedger(sheet.primaryStockLedger!.id)}
+                  className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
+                >
+                  <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">
+                    {sheet.primaryStockLedger.code}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-semibold">Closing Stock</p>
+                    <p className="truncate text-[0.68rem] text-muted-foreground">
+                      {stockSubtitle}
+                    </p>
+                  </div>
+                  <span className="shrink-0 text-sm font-bold tabular-nums text-sky-700">
+                    {money(sheet.closingStock, currency)}
+                  </span>
+                  <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                </button>
+              </li>
+            ) : (
+              <li className="flex items-center justify-between gap-3 py-2">
+                <div>
+                  <p className="text-sm font-semibold">Closing Stock</p>
+                  <p className="text-[0.68rem] text-muted-foreground">{stockSubtitle}</p>
+                </div>
+                <span className="text-sm font-bold tabular-nums text-sky-700">
+                  {money(sheet.closingStock, currency)}
+                </span>
+              </li>
+            )}
+
+            {sheet.otherAssetLedgers.map((b) => (
+              <li key={b.id}>
+                <button
+                  type="button"
+                  onClick={() => onOpenLedger(b.id)}
+                  className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
+                >
+                  <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
+                  <span className="shrink-0 text-sm font-bold tabular-nums">
+                    {money(b.balance, currency)}
+                  </span>
+                  <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                </button>
+              </li>
+            ))}
+
+            <li className="flex items-center justify-between pt-2.5 text-xs font-bold">
+              <span>Total Assets</span>
+              <span className="tabular-nums text-sky-700">{money(sheet.totalAssets, currency)}</span>
+            </li>
+          </ul>
+        </Panel>
+
+        <Panel
+          title="Liabilities & Equity"
+          hint={`Obligations and owner equity (${fiscalYearLabel})`}
+          action={
+            <span className="text-xs font-bold tabular-nums text-foreground">
+              {money(sheet.totalLiabilitiesAndEquity, currency)}
+            </span>
+          }
+        >
+          <div className="space-y-3">
+            <div>
+              <p className="mb-1.5 text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
+                Liabilities
+              </p>
+              <ul className="divide-y divide-border/75 rounded-xl border border-border/80 px-3">
+                {sheet.visibleLiabilityLedgers.map((b) => (
+                  <li key={b.id}>
+                    <button
+                      type="button"
+                      onClick={() => onOpenLedger(b.id)}
+                      className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
+                    >
+                      <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
+                      <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
+                      <span className="shrink-0 text-sm font-bold tabular-nums text-rose-700">
+                        {money(b.balance, currency)}
+                      </span>
+                      <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                    </button>
+                  </li>
+                ))}
+                {hasNonZeroBalance(sheet.suppliersDue) && (
+                  <li className="flex items-center justify-between gap-3 py-2 text-xs">
+                    <span className="font-medium text-foreground">Supplier Credit Due</span>
+                    <span className="font-bold tabular-nums text-amber-700">
+                      {money(sheet.suppliersDue, currency)}
+                    </span>
+                  </li>
+                )}
+                <li className="flex items-center justify-between py-2 text-xs font-bold">
+                  <span>Total Liabilities</span>
+                  <span className="tabular-nums text-rose-700">
+                    {money(sheet.totalLiabilities, currency)}
+                  </span>
+                </li>
+              </ul>
+            </div>
+
+            <div>
+              <p className="mb-1.5 text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
+                Equity
+              </p>
+              <ul className="divide-y divide-border/75 rounded-xl border border-border/80 px-3">
+                {sheet.visibleEquityLedgers.map((b) => (
+                  <li key={b.id}>
+                    <button
+                      type="button"
+                      onClick={() => onOpenLedger(b.id)}
+                      className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
+                    >
+                      <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
+                      <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
+                      <span className="shrink-0 text-sm font-bold tabular-nums">
+                        {money(b.balance, currency)}
+                      </span>
+                      <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                    </button>
+                  </li>
+                ))}
+                {hasNonZeroBalance(sheet.appliedProfitLoss) && (
+                  <li className="flex items-center justify-between gap-3 py-2 text-xs">
+                    <span className="font-medium text-foreground">
+                      {sheet.appliedProfitLoss >= 0 ? "Current Net Profit" : "Current Net Loss"}
+                    </span>
+                    <span
+                      className={cn(
+                        "font-bold tabular-nums",
+                        sheet.appliedProfitLoss >= 0 ? "text-emerald-700" : "text-rose-700",
+                      )}
+                    >
+                      {sheet.appliedProfitLoss >= 0 ? "+" : "−"}
+                      {money(Math.abs(sheet.appliedProfitLoss), currency)}
+                    </span>
+                  </li>
+                )}
+                <li className="flex items-center justify-between py-2 text-xs font-bold">
+                  <span>Total Equity</span>
+                  <span className="tabular-nums text-emerald-700">
+                    {money(sheet.totalEquity, currency)}
+                  </span>
+                </li>
+              </ul>
+            </div>
+
+            <div className="flex items-center justify-between border-t border-border/85 pt-2.5 text-sm font-bold">
+              <span>Total Liabilities &amp; Equity</span>
+              <span className="tabular-nums">{money(sheet.totalLiabilitiesAndEquity, currency)}</span>
+            </div>
+          </div>
+        </Panel>
+      </div>
+    </div>
+  );
+}
+
 export function ChartOfAccountsSection() {
   const { user } = useAuth();
   const canEditSettings = canEditPostedEntries(user?.role);
 
   const utils = trpc.useUtils();
-  const overview = trpc.accounting.overview.useQuery(undefined, LIVE_QUERY_OPTIONS);
+  const overview = trpc.accounting.overview.useQuery(undefined, STANDARD_QUERY_OPTIONS);
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
   const currency = settings.data?.currency ?? "NPR";
   const clinicName = settings.data?.clinicName || "Clinic Accounts";
@@ -2315,11 +3198,23 @@ export function ChartOfAccountsSection() {
 
   const groups = useMemo(() => {
     const standardSet = new Set<string>(STANDARD_LEDGER_TYPES);
+    const byType = new Map<string, Balance[]>();
+
+    for (const b of balances) {
+      const key = String(b.type).trim().toLowerCase() || "other";
+      const list = byType.get(key);
+      if (list) {
+        list.push(b);
+      } else {
+        byType.set(key, [b]);
+      }
+    }
+
     const result: { key: string; label: string; rows: Balance[] }[] = [];
 
     for (const type of STANDARD_LEDGER_TYPES) {
-      const rows = balances.filter((b) => String(b.type).toLowerCase() === type);
-      if (rows.length > 0) {
+      const rows = byType.get(type);
+      if (rows && rows.length > 0) {
         result.push({
           key: type,
           label: LEDGER_TYPE_LABEL[type],
@@ -2328,16 +3223,8 @@ export function ChartOfAccountsSection() {
       }
     }
 
-    const customRows = balances.filter((b) => !standardSet.has(String(b.type).toLowerCase()));
-    if (customRows.length > 0) {
-      const byCustomType = new Map<string, Balance[]>();
-      for (const row of customRows) {
-        const key = String(row.type).trim().toLowerCase() || "other";
-        const list = byCustomType.get(key) ?? [];
-        list.push(row);
-        byCustomType.set(key, list);
-      }
-      for (const [key, rows] of byCustomType.entries()) {
+    for (const [key, rows] of byType.entries()) {
+      if (!standardSet.has(key) && rows.length > 0) {
         result.push({
           key,
           label: formatLedgerTypeLabel(key),
@@ -2349,14 +3236,15 @@ export function ChartOfAccountsSection() {
     return result;
   }, [balances]);
 
-  const refresh = () => {
-    void utils.accounting.overview.invalidate();
-    void utils.accounting.trial.invalidate();
-    void utils.accounting.journal.invalidate();
-    void utils.accounting.ledgers.invalidate();
-    void utils.accounting.balances.invalidate();
-    void utils.accounting.statement.invalidate();
-  };
+  const refresh = useCallback(() => {
+    void Promise.all([
+      utils.accounting.overview.invalidate(),
+      utils.accounting.trial.invalidate(),
+      utils.accounting.journal.invalidate(),
+      utils.accounting.ledgers.invalidate(),
+      utils.accounting.balances.invalidate(),
+    ]);
+  }, [utils]);
 
   return (
     <>
@@ -2377,8 +3265,8 @@ export function ChartOfAccountsSection() {
         {!overview.isLoading && !overview.isError && (
           <div className="space-y-3">
             {groups.map((g) => (
-              <div key={g.key} className="rounded-xl border border-border/70 bg-card/60 p-3">
-                <div className="mb-2 flex items-center justify-between gap-2">
+              <div key={g.key} className="rounded-xl border border-border/85 bg-card/60 p-3">
+                <div className="mb-2 flex items-center justify-between gap-2 border-b border-border/65 pb-2">
                   <div className="flex items-center gap-2">
                     <p className="text-[0.7rem] font-bold tracking-wide text-muted-foreground uppercase">
                       {g.label}
@@ -2404,13 +3292,13 @@ export function ChartOfAccountsSection() {
                   )}
                 </div>
 
-                <ul className="divide-y divide-border/60">
+                <ul className="divide-y divide-border/75">
                   {g.rows.map((b) => (
                     <li key={b.id}>
                       <button
                         type="button"
                         onClick={() => setStatementId(b.id)}
-                        className="flex w-full items-center gap-3 py-2 text-left transition hover:bg-secondary/40"
+                        className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
                       >
                         <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
                         <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
@@ -2482,8 +3370,15 @@ function VoucherPrintModal({
   clinicName: string;
   onClose: () => void;
 }) {
-  const totalDebit = voucher.lines.reduce((sum, l) => sum + l.debit, 0);
-  const totalCredit = voucher.lines.reduce((sum, l) => sum + l.credit, 0);
+  const { totalDebit, totalCredit } = useMemo(() => {
+    let dr = 0;
+    let cr = 0;
+    for (const l of voucher.lines) {
+      dr += l.debit;
+      cr += l.credit;
+    }
+    return { totalDebit: dr, totalCredit: cr };
+  }, [voucher.lines]);
 
   return (
     <Modal
@@ -2530,7 +3425,7 @@ function VoucherPrintModal({
 
       <div
         id="printable-accounting-voucher"
-        className="rounded-xl border border-border bg-white p-4 text-slate-900 shadow-2xs"
+        className="rounded-xl border border-border/85 bg-white p-4 text-slate-900 shadow-2xs"
       >
         <div className="flex items-start justify-between border-b border-slate-300 pb-3">
           <div>
@@ -2604,139 +3499,320 @@ function VoucherPrintModal({
 
 function ProfitAndLossTab({
   balances,
+  salesTotal = 0,
+  purchasesList = [],
+  stockItems = [],
+  actualClosingStock = null,
+  closingStockBalance = 0,
   currency,
   fiscalYearLabel,
   canAct,
+  canClearExpenses,
   onOpenLedger,
   onAddExpense,
+  onClearExpenses,
 }: {
   balances: Balance[];
+  salesTotal?: number;
+  purchasesList?: PurchaseRecord[];
+  stockItems?: StockCatalogItem[];
+  actualClosingStock?: ActualClosingStockSummary | null;
+  closingStockBalance?: number;
   currency: string;
   fiscalYearLabel: string;
   canAct: boolean;
+  canClearExpenses: boolean;
   onOpenLedger: (id: string) => void;
   onAddExpense: () => void;
+  onClearExpenses: () => void;
 }) {
-  const { incomeRows, expenseRows, totalIncome, totalExpenses, netProfit, marginPct } = useMemo(() => {
-    const income = balances.filter((b) => String(b.type).toLowerCase() === "income");
-    const expenses = balances.filter((b) => String(b.type).toLowerCase() === "expense");
-    const incTotal = income.reduce((sum, b) => sum + b.balance, 0);
-    const expTotal = expenses.reduce((sum, b) => sum + b.balance, 0);
-    const net = incTotal - expTotal;
-    const margin = incTotal > 0 ? (net / incTotal) * 100 : 0;
-    return {
-      incomeRows: income,
-      expenseRows: expenses,
-      totalIncome: incTotal,
-      totalExpenses: expTotal,
-      netProfit: net,
-      marginPct: margin,
-    };
-  }, [balances]);
+  const pnl = useMemo(() => {
+    const incomeRows: Balance[] = [];
+    const operatingExpenseRows: Balance[] = [];
+    let incomeLedgerTotal = 0;
+    let operatingExpenseTotal = 0;
+    let openingStockFromLedger = 0;
+    let purchaseFromLedger = 0;
 
-  const isProfit = netProfit >= 0;
+    for (const b of balances) {
+      const t = String(b.type).toLowerCase();
+      const nameLower = String(b.name ?? "").trim().toLowerCase();
+      const groupLower = String(b.group ?? "").trim().toLowerCase();
+
+      const isOpeningStockLedger =
+        nameLower.includes("opening stock") || groupLower.includes("opening_stock");
+      const isPurchaseLedger = isPurchaseLedgerEntry(b);
+      const isStockLedger = isClosingOrStockLedger(b);
+
+      if (isOpeningStockLedger) {
+        openingStockFromLedger += Math.max(0, Number(b.balance ?? 0));
+      } else if (isPurchaseLedger) {
+        purchaseFromLedger += Math.max(0, Number(b.balance ?? 0));
+      }
+
+      if (t === "income") {
+        incomeRows.push(b);
+        incomeLedgerTotal += Number(b.balance ?? 0);
+      } else if (t === "expense" && !isPurchaseLedger && !isStockLedger) {
+        operatingExpenseRows.push(b);
+        operatingExpenseTotal += Math.max(0, Number(b.balance ?? 0));
+      }
+    }
+
+    const salesAmount = roundMoney(
+      Number(salesTotal ?? 0) > 0 ? Number(salesTotal) : incomeLedgerTotal,
+    );
+
+    let closingStockQty = 0;
+    let closingStockValue = 0;
+    if (actualClosingStock?.items?.length) {
+      for (const item of actualClosingStock.items) {
+        const qty = Math.max(0, Number(item.closingQty ?? 0));
+        const avgCost = Math.max(0, Number(item.avgUnitCost ?? 0));
+        closingStockQty += qty;
+        closingStockValue += qty * avgCost;
+      }
+      closingStockValue = roundMoney(closingStockValue);
+    } else {
+      closingStockQty = Number(actualClosingStock?.totalClosingQty ?? 0);
+      closingStockValue = roundMoney(
+        Number.isFinite(Number(actualClosingStock?.totalClosingValue))
+          ? Number(actualClosingStock?.totalClosingValue)
+          : Number(closingStockBalance ?? 0),
+      );
+    }
+
+    let openingStockFromItems = 0;
+    for (const sItem of stockItems) {
+      const openQty = Math.max(
+        0,
+        parseNumeric(sItem.openingQty ?? sItem.openingStock ?? 0),
+      );
+      const openRate = Math.max(
+        0,
+        parseNumeric(
+          sItem.openingUnitCost ??
+            sItem.costPrice ??
+            sItem.purchasePrice ??
+            sItem.unitCost ??
+            sItem.rate ??
+            sItem.price ??
+            0,
+        ),
+      );
+      openingStockFromItems += openQty * openRate;
+    }
+    const openingStockValue = roundMoney(
+      openingStockFromItems > 0 ? openingStockFromItems : openingStockFromLedger,
+    );
+
+    const purchasesFromBills = roundMoney(
+      purchasesList.reduce((sum, p) => {
+        const val =
+          p.totalAmount ??
+          p.grandTotal ??
+          p.total ??
+          p.amount ??
+          p.subtotal ??
+          0;
+        return sum + Math.max(0, parseNumeric(val));
+      }, 0),
+    );
+
+    const purchasesValue = roundMoney(
+      purchasesFromBills > 0 ? purchasesFromBills : purchaseFromLedger,
+    );
+    const grossProfitLoss = roundMoney(
+      salesAmount + closingStockValue - openingStockValue - purchasesValue,
+    );
+
+    const totalExpenses = roundMoney(operatingExpenseTotal);
+    const netProfitLoss = roundMoney(grossProfitLoss - totalExpenses);
+    const marginPct = salesAmount > 0 ? (netProfitLoss / salesAmount) * 100 : 0;
+
+    return {
+      incomeRows,
+      operatingExpenseRows,
+      salesAmount,
+      closingStockQty,
+      closingStockValue,
+      openingStockValue,
+      purchasesValue,
+      grossProfitLoss,
+      totalExpenses,
+      netProfitLoss,
+      marginPct,
+    };
+  }, [balances, salesTotal, purchasesList, stockItems, actualClosingStock, closingStockBalance]);
+
+  const isGrossProfit = pnl.grossProfitLoss >= 0;
+  const isNetProfit = pnl.netProfitLoss >= 0;
 
   return (
     <div className="space-y-3">
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-        <div className="card-soft relative overflow-hidden p-3.5">
+        <div className="card-soft relative overflow-hidden border border-border/85 p-3.5">
           <span
-            className="pointer-events-none absolute inset-0 bg-gradient-to-br from-emerald-500/12 to-transparent"
+            className="pointer-events-none absolute inset-0 bg-gradient-to-br from-sky-500/12 to-transparent"
             aria-hidden
           />
           <div className="relative flex items-start justify-between gap-2">
-            <p className="text-caption">Total Revenue (Income)</p>
-            <span className="grid size-7 place-items-center rounded-lg bg-emerald-100 text-emerald-700">
+            <p className="text-caption">
+              {isGrossProfit ? "Gross Profit (Trading)" : "Gross Loss (Trading)"}
+            </p>
+            <span className="grid size-7 place-items-center rounded-lg bg-sky-100 text-sky-700">
               <TrendingUp className="size-4" />
             </span>
           </div>
-          <p className="font-display relative mt-2 text-xl leading-none font-bold tabular-nums text-emerald-700">
-            {money(totalIncome, currency)}
+          <p
+            className={cn(
+              "font-display relative mt-2 text-xl leading-none font-bold tabular-nums",
+              isGrossProfit ? "text-sky-700" : "text-rose-700",
+            )}
+          >
+            {isGrossProfit ? "+" : "−"}
+            {money(Math.abs(pnl.grossProfitLoss), currency)}
           </p>
           <p className="relative mt-1.5 text-[0.68rem] text-muted-foreground">
-            {incomeRows.length} income ledger{incomeRows.length === 1 ? "" : "s"} · {fiscalYearLabel}
+            Sales + Closing Stock − Opening Stock − Purchases · {fiscalYearLabel}
           </p>
         </div>
 
-        <div className="card-soft relative overflow-hidden p-3.5">
+        <div className="card-soft relative overflow-hidden border border-border/85 p-3.5">
           <span
             className="pointer-events-none absolute inset-0 bg-gradient-to-br from-rose-500/12 to-transparent"
             aria-hidden
           />
           <div className="relative flex items-start justify-between gap-2">
-            <p className="text-caption">Total Operating Expenses</p>
+            <p className="text-caption">Total Expenses</p>
             <span className="grid size-7 place-items-center rounded-lg bg-rose-100 text-rose-700">
               <TrendingDown className="size-4" />
             </span>
           </div>
           <p className="font-display relative mt-2 text-xl leading-none font-bold tabular-nums text-rose-700">
-            {money(totalExpenses, currency)}
+            {money(pnl.totalExpenses, currency)}
           </p>
           <p className="relative mt-1.5 text-[0.68rem] text-muted-foreground">
-            {expenseRows.length} expense ledger{expenseRows.length === 1 ? "" : "s"} · {fiscalYearLabel}
+            {pnl.operatingExpenseRows.length} expense ledger{pnl.operatingExpenseRows.length === 1 ? "" : "s"} (purchases shown once in Trading) · {fiscalYearLabel}
           </p>
         </div>
 
-        <div className="card-soft relative overflow-hidden p-3.5">
+        <div className="card-soft relative overflow-hidden border border-border/85 p-3.5">
           <span
             className={cn(
               "pointer-events-none absolute inset-0 bg-gradient-to-br to-transparent",
-              isProfit ? "from-sky-500/12" : "from-amber-500/15",
+              isNetProfit ? "from-emerald-500/12" : "from-rose-500/15",
             )}
             aria-hidden
           />
           <div className="relative flex items-start justify-between gap-2">
-            <p className="text-caption">{isProfit ? "Net Profit" : "Net Loss"}</p>
+            <p className="text-caption">{isNetProfit ? "Net Profit" : "Net Loss"}</p>
             <Pill
               tone={
-                isProfit
+                isNetProfit
                   ? "bg-emerald-100 text-emerald-700 ring-emerald-200"
                   : "bg-rose-100 text-rose-700 ring-rose-200"
               }
             >
-              {totalIncome > 0 ? `${marginPct.toFixed(1)}% margin` : isProfit ? "Surplus" : "Deficit"}
+              {pnl.salesAmount > 0
+                ? `${pnl.marginPct.toFixed(1)}% margin`
+                : isNetProfit
+                  ? "Surplus"
+                  : "Net Loss"}
             </Pill>
           </div>
           <p
             className={cn(
               "font-display relative mt-2 text-xl leading-none font-bold tabular-nums",
-              isProfit ? "text-emerald-700" : "text-rose-700",
+              isNetProfit ? "text-emerald-700" : "text-rose-700",
             )}
           >
-            {isProfit ? "+" : "−"}
-            {money(Math.abs(netProfit), currency)}
+            {isNetProfit ? "+" : "−"}
+            {money(Math.abs(pnl.netProfitLoss), currency)}
           </p>
           <p className="relative mt-1.5 text-[0.68rem] text-muted-foreground">
-            Income minus expenses ({fiscalYearLabel})
+            Gross Profit/Loss minus Expenses · {fiscalYearLabel}
           </p>
         </div>
       </div>
 
+      <Panel
+        title="Trading Account"
+        hint={`Gross Profit / Loss = Sales + Closing Stock − Opening Stock − Purchases · ${fiscalYearLabel}`}
+        action={
+          <span
+            className={cn(
+              "text-xs font-bold tabular-nums",
+              isGrossProfit ? "text-sky-700" : "text-rose-700",
+            )}
+          >
+            {isGrossProfit ? "+" : "−"}
+            {money(Math.abs(pnl.grossProfitLoss), currency)}
+          </span>
+        }
+      >
+        <div className="divide-y divide-border/75 text-xs">
+          <div className="flex items-center justify-between py-1.5">
+            <span className="text-muted-foreground">(+) Sales</span>
+            <span className="font-semibold tabular-nums text-sky-700">
+              +{money(pnl.salesAmount, currency)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between py-1.5">
+            <span className="text-muted-foreground">
+              (+) Closing Stock ({pnl.closingStockQty} units × weighted avg cost)
+            </span>
+            <span className="font-semibold tabular-nums text-sky-700">
+              +{money(pnl.closingStockValue, currency)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between py-1.5">
+            <span className="text-muted-foreground">(−) Opening Stock</span>
+            <span className="font-semibold tabular-nums text-rose-700">
+              −{money(pnl.openingStockValue, currency)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between py-1.5">
+            <span className="text-muted-foreground">(−) Purchases (Trading Cost Only)</span>
+            <span className="font-semibold tabular-nums text-rose-700">
+              −{money(pnl.purchasesValue, currency)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between pt-2 text-sm font-bold">
+            <span>{isGrossProfit ? "Gross Profit" : "Gross Loss"}</span>
+            <span className={cn("tabular-nums", isGrossProfit ? "text-sky-700" : "text-rose-700")}>
+              {isGrossProfit ? "+" : "−"}
+              {money(Math.abs(pnl.grossProfitLoss), currency)}
+            </span>
+          </div>
+        </div>
+      </Panel>
+
       <div className="grid gap-3 lg:grid-cols-2">
         <Panel
-          title="Income"
+          title="Income Ledgers"
           hint={`Revenue ledgers (${fiscalYearLabel})`}
           action={
             <span className="text-xs font-bold tabular-nums text-emerald-700">
-              {money(totalIncome, currency)}
+              {money(pnl.salesAmount, currency)}
             </span>
           }
         >
-          {incomeRows.length === 0 ? (
+          {pnl.incomeRows.length === 0 ? (
             <EmptyState
               compact
               icon={<TrendingUp className="size-5" />}
               title="No income ledgers"
-              body="Income appears here when OPD visits or discharge bills are posted."
+              body="Income appears here when OPD visits, discharge bills, or sales are posted."
             />
           ) : (
-            <ul className="divide-y divide-border/60">
-              {incomeRows.map((b) => (
+            <ul className="divide-y divide-border/75">
+              {pnl.incomeRows.map((b) => (
                 <li key={b.id}>
                   <button
                     type="button"
                     onClick={() => onOpenLedger(b.id)}
-                    className="flex w-full items-center gap-3 py-2 text-left transition hover:bg-secondary/40"
+                    className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
                   >
                     <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
                     <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
@@ -2748,8 +3824,8 @@ function ProfitAndLossTab({
                 </li>
               ))}
               <li className="flex items-center justify-between pt-2.5 text-xs font-bold">
-                <span>Total Income</span>
-                <span className="tabular-nums text-emerald-700">{money(totalIncome, currency)}</span>
+                <span>Total Sales / Income</span>
+                <span className="tabular-nums text-emerald-700">{money(pnl.salesAmount, currency)}</span>
               </li>
             </ul>
           )}
@@ -2757,35 +3833,46 @@ function ProfitAndLossTab({
 
         <Panel
           title="Expenses"
-          hint={`Operating cost ledgers (${fiscalYearLabel})`}
+          hint={`Clinic / operating expenses after Gross Profit · ${fiscalYearLabel}`}
           action={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-xs font-bold tabular-nums text-rose-700">
-                {money(totalExpenses, currency)}
+                {money(pnl.totalExpenses, currency)}
               </span>
+              {canClearExpenses && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 rounded-lg border-rose-200 px-2 text-xs text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                  onClick={onClearExpenses}
+                >
+                  <Trash2 className="size-3" /> Clear All
+                </Button>
+              )}
               {canAct && (
-                <Button size="sm" variant="outline" className="h-7 rounded-lg px-2 text-xs" onClick={onAddExpense}>
+                <Button type="button" size="sm" variant="outline" className="h-7 rounded-lg px-2 text-xs" onClick={onAddExpense}>
                   <Plus className="size-3" /> Expense
                 </Button>
               )}
             </div>
           }
         >
-          {expenseRows.length === 0 ? (
+          {pnl.operatingExpenseRows.length === 0 ? (
             <EmptyState
               compact
               icon={<TrendingDown className="size-5" />}
               title="No expense ledgers"
-              body="Record rent, salaries, or supplies to see operating expenses here."
+              body="Purchases are counted only once in the Trading Account. Record rent, salaries, utilities, or other clinic costs here."
             />
           ) : (
-            <ul className="divide-y divide-border/60">
-              {expenseRows.map((b) => (
+            <ul className="divide-y divide-border/75">
+              {pnl.operatingExpenseRows.map((b) => (
                 <li key={b.id}>
                   <button
                     type="button"
                     onClick={() => onOpenLedger(b.id)}
-                    className="flex w-full items-center gap-3 py-2 text-left transition hover:bg-secondary/40"
+                    className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
                   >
                     <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
                     <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
@@ -2798,7 +3885,9 @@ function ProfitAndLossTab({
               ))}
               <li className="flex items-center justify-between pt-2.5 text-xs font-bold">
                 <span>Total Expenses</span>
-                <span className="tabular-nums text-rose-700">{money(totalExpenses, currency)}</span>
+                <span className="tabular-nums text-rose-700">
+                  {money(pnl.totalExpenses, currency)}
+                </span>
               </li>
             </ul>
           )}
@@ -2806,25 +3895,30 @@ function ProfitAndLossTab({
       </div>
 
       <Panel
-        title="Statement of Profit & Loss"
-        hint={`Derived from Income and Expense ledgers · ${fiscalYearLabel}`}
+        title="Profit & Loss Summary"
+        hint={`Gross Profit/Loss minus clinic expenses · ${fiscalYearLabel}`}
       >
-        <div className="divide-y divide-border/60 text-xs">
+        <div className="divide-y divide-border/75 text-xs">
           <div className="flex items-center justify-between py-2">
-            <span className="font-medium text-muted-foreground">Total Income</span>
-            <span className="font-semibold tabular-nums">{money(totalIncome, currency)}</span>
+            <span className="font-medium text-muted-foreground">
+              {isGrossProfit ? "Gross Profit (from Trading)" : "Gross Loss (from Trading)"}
+            </span>
+            <span className={cn("font-semibold tabular-nums", isGrossProfit ? "text-sky-700" : "text-rose-700")}>
+              {isGrossProfit ? "+" : "−"}
+              {money(Math.abs(pnl.grossProfitLoss), currency)}
+            </span>
           </div>
           <div className="flex items-center justify-between py-2">
-            <span className="font-medium text-muted-foreground">Less: Total Expenses</span>
+            <span className="font-medium text-muted-foreground">Less: Expenses</span>
             <span className="font-semibold tabular-nums text-rose-700">
-              −{money(totalExpenses, currency)}
+              −{money(pnl.totalExpenses, currency)}
             </span>
           </div>
           <div className="flex items-center justify-between pt-2.5 text-sm font-bold">
-            <span>{isProfit ? "Net Profit" : "Net Loss"}</span>
-            <span className={cn("tabular-nums", isProfit ? "text-emerald-700" : "text-rose-700")}>
-              {isProfit ? "+" : "−"}
-              {money(Math.abs(netProfit), currency)}
+            <span>{isNetProfit ? "Net Profit" : "Net Loss"}</span>
+            <span className={cn("tabular-nums", isNetProfit ? "text-emerald-700" : "text-rose-700")}>
+              {isNetProfit ? "+" : "−"}
+              {money(Math.abs(pnl.netProfitLoss), currency)}
             </span>
           </div>
         </div>
@@ -2866,7 +3960,7 @@ function FigureCard({
         }
       }}
       className={cn(
-        "card-soft group relative cursor-pointer overflow-hidden p-3.5 text-left transition hover:-translate-y-0.5 hover:shadow-md focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none",
+        "card-soft group relative cursor-pointer overflow-hidden border border-border/85 p-3.5 text-left transition-colors hover:border-primary/45 focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none",
         wide && "col-span-2 lg:col-span-1",
       )}
     >
@@ -2883,7 +3977,7 @@ function FigureCard({
       </p>
       <p className="relative mt-1.5 flex items-center gap-0.5 text-[0.68rem] text-muted-foreground">
         {hint}
-        <ChevronRight className="size-3 opacity-0 transition group-hover:opacity-100" />
+        <ChevronRight className="size-3 opacity-0 transition-opacity group-hover:opacity-100" />
       </p>
     </div>
   );
@@ -2891,7 +3985,7 @@ function FigureCard({
 
 function MiniStat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-xl border border-border bg-muted/25 px-3 py-2">
+    <div className="rounded-xl border border-border/85 bg-muted/25 px-3 py-2">
       <p className="text-[0.68rem] font-semibold text-muted-foreground">{label}</p>
       <p className="mt-0.5 text-sm font-bold tabular-nums">{value}</p>
     </div>
@@ -2933,31 +4027,37 @@ function LedgersTab({
 }) {
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState<string>("all");
+  const deferredSearch = useDeferredValue(search.trim().toLowerCase());
 
-  const typeOptions = useMemo(() => {
+  const { typeOptions, indexedBalances } = useMemo(() => {
     const unique = new Map<string, string>();
-    for (const b of balances) {
-      const key = String(b.type).toLowerCase();
-      if (!unique.has(key)) {
-        unique.set(key, formatLedgerTypeLabel(key));
+    const prepared = balances.map((b) => {
+      const typeKey = String(b.type).toLowerCase();
+      const typeLabel = formatLedgerTypeLabel(typeKey);
+      if (!unique.has(typeKey)) {
+        unique.set(typeKey, typeLabel);
       }
-    }
-    return [...unique.entries()];
+      return {
+        row: b,
+        typeKey,
+        searchBlob: `${b.name.toLowerCase()} ${b.code.toLowerCase()} ${typeLabel.toLowerCase()}`,
+      };
+    });
+    return {
+      typeOptions: [...unique.entries()],
+      indexedBalances: prepared,
+    };
   }, [balances]);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return balances.filter((b) => {
-      const matchesType = typeFilter === "all" || String(b.type).toLowerCase() === typeFilter;
-      if (!matchesType) return false;
-      if (!q) return true;
-      return (
-        b.name.toLowerCase().includes(q) ||
-        b.code.toLowerCase().includes(q) ||
-        formatLedgerTypeLabel(String(b.type)).toLowerCase().includes(q)
-      );
-    });
-  }, [balances, search, typeFilter]);
+    return indexedBalances
+      .filter(({ typeKey, searchBlob }) => {
+        if (typeFilter !== "all" && typeKey !== typeFilter) return false;
+        if (!deferredSearch) return true;
+        return searchBlob.includes(deferredSearch);
+      })
+      .map((item) => item.row);
+  }, [indexedBalances, deferredSearch, typeFilter]);
 
   return (
     <div className="space-y-3">
@@ -3001,11 +4101,11 @@ function LedgersTab({
             body="Try clearing your search or changing the account type filter."
           />
         ) : (
-          <ul className="divide-y divide-border/60">
+          <ul className="divide-y divide-border/75 rounded-xl border border-border/80 px-3">
             {filtered.map((b) => (
               <li
                 key={b.id}
-                className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0 hover:bg-secondary/30"
+                className="flex items-center justify-between gap-3 py-2.5 hover:bg-secondary/30"
               >
                 <div className="flex min-w-0 flex-1 items-center gap-2.5">
                   <span className="w-11 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
@@ -3048,25 +4148,38 @@ function LedgersTab({
 }
 
 function VouchersTab({
+  active,
+  balances,
   currency,
   fiscalYear,
   canEditPosted,
   onMutated,
   onPrintEntry,
 }: {
+  active: boolean;
+  balances: Balance[];
   currency: string;
   fiscalYear: FiscalYearOption;
   canEditPosted: boolean;
   onMutated: () => void;
-  onPrintEntry: (entry: JournalEntryRecord, kind: VoucherKind, voucherNo?: string) => void;
+  onPrintEntry: (voucher: PrintableVoucher) => void;
 }) {
   const [selectedKind, setSelectedKind] = useState<VoucherFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const deferredSearch = useDeferredValue(searchQuery.trim().toLowerCase());
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const journal = trpc.accounting.journal.useQuery({ limit: 200 }, LIVE_QUERY_OPTIONS);
+  const purchaseLedger = useMemo(
+    () => balances.find((b) => isPurchaseLedgerEntry(b)),
+    [balances],
+  );
+
+  const journal = trpc.accounting.journal.useQuery(
+    { limit: 200 },
+    { ...STANDARD_QUERY_OPTIONS, enabled: active },
+  );
 
   const deleteVoucher = trpc.accounting.deleteVoucher.useMutation({
     onSuccess: () => {
@@ -3117,46 +4230,68 @@ function VouchersTab({
     [fyEntries],
   );
 
+  const { classifiedEntries, countsByKind } = useMemo(() => {
+    const counts: Record<VoucherFilter, number> = {
+      all: fyEntries.length,
+      sales: 0,
+      purchase: 0,
+      payment: 0,
+      receipt: 0,
+      contra: 0,
+      journal: 0,
+    };
+
+    const items = fyEntries.map((entry) => {
+      const info = voucherInfoById.get(entry.id);
+      const kind = info?.kind ?? classifyJournalVoucher(entry);
+      const displayVoucherNo = info?.voucherNo ?? formatVoucherNumber(entry.entryNo, kind);
+      counts[kind] += 1;
+
+      const displayLines = (entry.lines ?? []).map((l) =>
+        normalizeVoucherLineForDisplay(l, kind, purchaseLedger),
+      );
+
+      let totalDebit = 0;
+      const lineParts: string[] = [];
+      for (const l of displayLines) {
+        totalDebit += l.debit;
+        if (l.name) lineParts.push(String(l.name).toLowerCase());
+        if (l.code) lineParts.push(String(l.code).toLowerCase());
+      }
+
+      const searchBlob = [
+        String(entry.description ?? "").toLowerCase(),
+        displayVoucherNo.toLowerCase(),
+        String(entry.entryNo ?? "").toLowerCase(),
+        VOUCHER_META[kind].label.toLowerCase(),
+        ...lineParts,
+      ].join(" ");
+
+      return {
+        entry,
+        kind,
+        displayVoucherNo,
+        displayLines,
+        totalDebit,
+        formattedDate: safeFormatDate(entry.entryDate),
+        entryFy: getBsFiscalYearForDate(entry.entryDate),
+        searchBlob,
+      };
+    });
+
+    return { classifiedEntries: items, countsByKind: counts };
+  }, [fyEntries, voucherInfoById, purchaseLedger]);
+
+  const visibleEntries = useMemo(() => {
+    return classifiedEntries.filter((item) => {
+      if (selectedKind !== "all" && item.kind !== selectedKind) return false;
+      if (!deferredSearch) return true;
+      return item.searchBlob.includes(deferredSearch);
+    });
+  }, [classifiedEntries, deferredSearch, selectedKind]);
+
   if (journal.isLoading) return <SkeletonList rows={4} />;
   if (journal.isError) return <ErrorState message={journal.error.message} onRetry={() => journal.refetch()} />;
-
-  const classifiedEntries = fyEntries.map((entry) => {
-    const info = voucherInfoById.get(entry.id);
-    const kind = info?.kind ?? classifyJournalVoucher(entry);
-    const displayVoucherNo = info?.voucherNo ?? formatVoucherNumber(entry.entryNo, kind);
-    return {
-      entry,
-      kind,
-      displayVoucherNo,
-    };
-  });
-
-  const countsByKind: Record<VoucherFilter, number> = {
-    all: classifiedEntries.length,
-    sales: classifiedEntries.filter((x) => x.kind === "sales").length,
-    purchase: classifiedEntries.filter((x) => x.kind === "purchase").length,
-    payment: classifiedEntries.filter((x) => x.kind === "payment").length,
-    receipt: classifiedEntries.filter((x) => x.kind === "receipt").length,
-    contra: classifiedEntries.filter((x) => x.kind === "contra").length,
-    journal: classifiedEntries.filter((x) => x.kind === "journal").length,
-  };
-
-  const q = searchQuery.trim().toLowerCase();
-  const visibleEntries = classifiedEntries.filter(({ entry, kind, displayVoucherNo }) => {
-    if (selectedKind !== "all" && kind !== selectedKind) return false;
-    if (!q) return true;
-    const inHeader =
-      String(entry.description ?? "").toLowerCase().includes(q) ||
-      displayVoucherNo.toLowerCase().includes(q) ||
-      String(entry.entryNo ?? "").toLowerCase().includes(q) ||
-      VOUCHER_META[kind].label.toLowerCase().includes(q);
-    const inLines = (entry.lines ?? []).some(
-      (l) =>
-        String(l.name ?? "").toLowerCase().includes(q) ||
-        String(l.code ?? "").toLowerCase().includes(q),
-    );
-    return inHeader || inLines;
-  });
 
   const activeFilterLabel =
     selectedKind === "all" ? "Vouchers" : VOUCHER_META[selectedKind].label;
@@ -3242,25 +4377,25 @@ function VouchersTab({
       <div className="mb-3 flex flex-col gap-2">
         <div className="flex flex-wrap gap-1.5">
           {VOUCHER_FILTERS.map((vf) => {
-            const active = selectedKind === vf.key;
+            const activeFilter = selectedKind === vf.key;
             return (
               <button
                 key={vf.key}
                 type="button"
                 onClick={() => handleSelectKind(vf.key)}
-                aria-pressed={active}
+                aria-pressed={activeFilter}
                 className={cn(
-                  "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition",
-                  active
+                  "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors",
+                  activeFilter
                     ? "border-primary bg-primary text-primary-foreground shadow-2xs"
-                    : "border-border bg-muted/30 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                    : "border-border/85 bg-muted/30 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
                 )}
               >
                 <span>{vf.label}</span>
                 <span
                   className={cn(
                     "rounded-full px-1.5 py-0.2 text-[0.62rem] tabular-nums",
-                    active
+                    activeFilter
                       ? "bg-primary-foreground/20 text-primary-foreground"
                       : "bg-background text-foreground",
                   )}
@@ -3294,128 +4429,159 @@ function VouchersTab({
         />
       ) : (
         <ul className="space-y-3">
-          {visibleEntries.map(({ entry: e, kind, displayVoucherNo }) => {
-            const total = e.lines.reduce((s, l) => s + l.debit, 0);
-            const formattedEntryDate = safeFormatDate(e.entryDate);
-            const entryFy = getBsFiscalYearForDate(e.entryDate);
-            const meta = VOUCHER_META[kind];
-            const isConfirmingThis = confirmDeleteId === e.id;
-            const isDeletingThis = deleteVoucher.isPending && isConfirmingThis;
+          {visibleEntries.map(
+            ({
+              entry: e,
+              kind,
+              displayVoucherNo,
+              displayLines,
+              totalDebit,
+              formattedDate,
+              entryFy,
+            }) => {
+              const meta = VOUCHER_META[kind];
+              const isConfirmingThis = confirmDeleteId === e.id;
+              const isDeletingThis = deleteVoucher.isPending && isConfirmingThis;
 
-            return (
-              <li key={e.id} className="rounded-xl border border-border bg-card p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Pill tone={meta.badgeClass}>{meta.shortLabel}</Pill>
-                      <p className="text-sm font-semibold">{e.description}</p>
-                      {entryFy && (
-                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[0.6rem] font-medium text-muted-foreground">
-                          FY {entryFy}
-                        </span>
-                      )}
+              return (
+                <li key={e.id} className="rounded-xl border border-border/85 bg-card p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Pill tone={meta.badgeClass}>{meta.shortLabel}</Pill>
+                        <p className="text-sm font-semibold">{e.description}</p>
+                        {entryFy && (
+                          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[0.6rem] font-medium text-muted-foreground">
+                            FY {entryFy}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 font-mono text-[0.68rem] text-muted-foreground">
+                        {[displayVoucherNo, formattedDate].filter(Boolean).join(" · ")}
+                      </p>
                     </div>
-                    <p className="mt-0.5 font-mono text-[0.68rem] text-muted-foreground">
-                      {[displayVoucherNo, formattedEntryDate].filter(Boolean).join(" · ")}
-                    </p>
-                  </div>
 
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-7 rounded-lg px-2 text-xs"
-                      disabled={isBusy}
-                      onClick={() => onPrintEntry(e, kind, displayVoucherNo)}
-                    >
-                      <Printer className="size-3" /> Print
-                    </Button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 rounded-lg px-2 text-xs"
+                        disabled={isBusy}
+                        onClick={() =>
+                          onPrintEntry({
+                            voucherType: meta.label,
+                            entryNo: displayVoucherNo,
+                            date: e.entryDate,
+                            description: e.description,
+                            lines: displayLines.map((l) => ({
+                              code: l.code,
+                              account: l.name,
+                              debit: l.debit,
+                              credit: l.credit,
+                            })),
+                          })
+                        }
+                      >
+                        <Printer className="size-3" /> Print
+                      </Button>
 
-                    {canEditPosted &&
-                      (isConfirmingThis ? (
-                        <>
+                      {canEditPosted &&
+                        (isConfirmingThis ? (
+                          <>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="destructive"
+                              className="h-7 rounded-lg px-2 text-xs"
+                              disabled={isBusy}
+                              onClick={() => {
+                                setActionError(null);
+                                deleteVoucher.mutate({ id: e.id });
+                              }}
+                            >
+                              {isDeletingThis ? (
+                                <Loader2 className="size-3 animate-spin" />
+                              ) : (
+                                <Trash2 className="size-3" />
+                              )}
+                              Confirm
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 rounded-lg px-2 text-xs"
+                              disabled={isBusy}
+                              onClick={() => setConfirmDeleteId(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </>
+                        ) : (
                           <Button
                             type="button"
                             size="sm"
-                            variant="destructive"
-                            className="h-7 rounded-lg px-2 text-xs"
+                            variant="outline"
+                            className="h-7 rounded-lg border-rose-200 px-2 text-xs text-rose-700 hover:bg-rose-50 hover:text-rose-800"
                             disabled={isBusy}
                             onClick={() => {
                               setActionError(null);
-                              deleteVoucher.mutate({ id: e.id });
+                              setConfirmDeleteId(e.id);
                             }}
+                            title={`Delete ${displayVoucherNo}`}
                           >
-                            {isDeletingThis ? (
-                              <Loader2 className="size-3 animate-spin" />
-                            ) : (
-                              <Trash2 className="size-3" />
-                            )}
-                            Confirm
+                            <Trash2 className="size-3" /> Delete
                           </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            className="h-7 rounded-lg px-2 text-xs"
-                            disabled={isBusy}
-                            onClick={() => setConfirmDeleteId(null)}
-                          >
-                            Cancel
-                          </Button>
-                        </>
-                      ) : (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="h-7 rounded-lg border-rose-200 px-2 text-xs text-rose-700 hover:bg-rose-50 hover:text-rose-800"
-                          disabled={isBusy}
-                          onClick={() => {
-                            setActionError(null);
-                            setConfirmDeleteId(e.id);
-                          }}
-                          title={`Delete ${displayVoucherNo}`}
-                        >
-                          <Trash2 className="size-3" /> Delete
-                        </Button>
-                      ))}
+                        ))}
+                    </div>
                   </div>
-                </div>
 
-                <table className="mt-2 w-full text-xs">
-                  <tbody>
-                    {e.lines.map((l, i) => (
-                      <tr key={i} className="border-t border-border/40 first:border-0">
-                        <td className="py-1 pr-2 font-mono text-[0.65rem] text-muted-foreground">{l.code}</td>
-                        <td className="py-1 pr-2">{l.name}</td>
-                        <td className="py-1 text-right tabular-nums">
-                          {l.debit > 0 ? money(l.debit, currency) : ""}
-                        </td>
-                        <td className="py-1 pl-3 text-right tabular-nums">
-                          {l.credit > 0 ? money(l.credit, currency) : ""}
-                        </td>
+                  <table className="mt-2 w-full border-collapse text-xs">
+                    <tbody>
+                      {displayLines.map((l, i) => (
+                        <tr key={i} className="border-t border-border/75">
+                          <td className="py-1 pr-2 font-mono text-[0.65rem] text-muted-foreground">{l.code}</td>
+                          <td className="py-1 pr-2">{l.name}</td>
+                          <td className="py-1 text-right tabular-nums">
+                            {l.debit > 0 ? money(l.debit, currency) : ""}
+                          </td>
+                          <td className="py-1 pl-3 text-right tabular-nums">
+                            {l.credit > 0 ? money(l.credit, currency) : ""}
+                          </td>
+                        </tr>
+                      ))}
+                      <tr className="border-t border-border font-semibold">
+                        <td />
+                        <td className="py-1 text-[0.68rem] text-muted-foreground">Total</td>
+                        <td className="py-1 text-right tabular-nums">{money(totalDebit, currency)}</td>
+                        <td className="py-1 pl-3 text-right tabular-nums">{money(totalDebit, currency)}</td>
                       </tr>
-                    ))}
-                    <tr className="border-t border-border font-semibold">
-                      <td />
-                      <td className="py-1 text-[0.68rem] text-muted-foreground">Total</td>
-                      <td className="py-1 text-right tabular-nums">{money(total, currency)}</td>
-                      <td className="py-1 pl-3 text-right tabular-nums">{money(total, currency)}</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </li>
-            );
-          })}
+                    </tbody>
+                  </table>
+                </li>
+              );
+            },
+          )}
         </ul>
       )}
     </Panel>
   );
 }
 
-function TrialTab({ currency, fiscalYearLabel }: { currency: string; fiscalYearLabel: string }) {
-  const trial = trpc.accounting.trial.useQuery(undefined, LIVE_QUERY_OPTIONS);
+function TrialTab({
+  active,
+  currency,
+  fiscalYearLabel,
+}: {
+  active: boolean;
+  currency: string;
+  fiscalYearLabel: string;
+}) {
+  const trial = trpc.accounting.trial.useQuery(undefined, {
+    ...STANDARD_QUERY_OPTIONS,
+    enabled: active,
+  });
 
   if (trial.isLoading) return <SkeletonList rows={4} />;
   if (trial.isError) return <ErrorState message={trial.error.message} onRetry={() => trial.refetch()} />;
@@ -3438,30 +4604,30 @@ function TrialTab({ currency, fiscalYearLabel }: { currency: string; fiscalYearL
         </Pill>
       }
     >
-      <div className="overflow-x-auto">
-        <table className="w-full text-xs">
+      <div className="overflow-x-auto rounded-xl border border-border/85">
+        <table className="w-full border-collapse text-xs">
           <thead>
-            <tr className="border-b border-border text-left text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
-              <th className="py-1.5 pr-2">Code</th>
+            <tr className="border-b border-border/85 bg-muted/30 text-left text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
+              <th className="py-1.5 pr-2 pl-3">Code</th>
               <th className="py-1.5 pr-2">Ledger</th>
               <th className="py-1.5 pr-2 text-right">Debit</th>
-              <th className="py-1.5 text-right">Credit</th>
+              <th className="py-1.5 pr-3 text-right">Credit</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody className="divide-y divide-border/75">
             {t.rows.map((r) => (
-              <tr key={r.ledgerId} className="border-b border-border/40">
-                <td className="py-1.5 pr-2 font-mono text-[0.65rem] text-muted-foreground">{r.code}</td>
+              <tr key={r.ledgerId}>
+                <td className="py-1.5 pr-2 pl-3 font-mono text-[0.65rem] text-muted-foreground">{r.code}</td>
                 <td className="py-1.5 pr-2">{r.name}</td>
                 <td className="py-1.5 pr-2 text-right tabular-nums">{r.debit > 0 ? money(r.debit, currency) : "—"}</td>
-                <td className="py-1.5 text-right tabular-nums">{r.credit > 0 ? money(r.credit, currency) : "—"}</td>
+                <td className="py-1.5 pr-3 text-right tabular-nums">{r.credit > 0 ? money(r.credit, currency) : "—"}</td>
               </tr>
             ))}
-            <tr className="font-bold">
+            <tr className="border-t-2 border-border bg-muted/20 font-bold">
               <td />
               <td className="py-2 text-[0.7rem]">Total</td>
               <td className="py-2 pr-2 text-right tabular-nums">{money(t.debit, currency)}</td>
-              <td className="py-2 text-right tabular-nums">{money(t.credit, currency)}</td>
+              <td className="py-2 pr-3 text-right tabular-nums">{money(t.credit, currency)}</td>
             </tr>
           </tbody>
         </table>
@@ -3479,7 +4645,10 @@ function StatementSheet({
   currency: string;
   onClose: () => void;
 }) {
-  const statement = trpc.accounting.statement.useQuery({ ledgerId }, LIVE_QUERY_OPTIONS);
+  const statement = trpc.accounting.statement.useQuery(
+    { ledgerId },
+    { ...STANDARD_QUERY_OPTIONS, enabled: Boolean(ledgerId) },
+  );
 
   return (
     <Modal
@@ -3495,7 +4664,7 @@ function StatementSheet({
       {statement.isLoading && <SkeletonList rows={3} />}
       {statement.isError && <ErrorState message={statement.error.message} onRetry={() => statement.refetch()} />}
       {statement.data && (
-        <div className="max-h-[60vh] overflow-y-auto">
+        <div className="max-h-[60vh] overflow-y-auto rounded-xl border border-border/85">
           {statement.data.movements.length === 0 ? (
             <EmptyState
               compact
@@ -3504,20 +4673,20 @@ function StatementSheet({
               body="This ledger has no postings yet."
             />
           ) : (
-            <table className="w-full text-xs">
+            <table className="w-full border-collapse text-xs">
               <thead>
-                <tr className="border-b border-border text-left text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
-                  <th className="py-1.5 pr-2">Date</th>
+                <tr className="border-b border-border/85 bg-muted/30 text-left text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
+                  <th className="py-1.5 pr-2 pl-3">Date</th>
                   <th className="py-1.5 pr-2">Entry</th>
                   <th className="py-1.5 pr-2 text-right">Dr</th>
                   <th className="py-1.5 pr-2 text-right">Cr</th>
-                  <th className="py-1.5 text-right">Balance</th>
+                  <th className="py-1.5 pr-3 text-right">Balance</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-border/75">
                 {statement.data.movements.map((m) => (
-                  <tr key={m.id} className="border-b border-border/40">
-                    <td className="py-1.5 pr-2 whitespace-nowrap text-muted-foreground">
+                  <tr key={m.id}>
+                    <td className="py-1.5 pr-2 pl-3 whitespace-nowrap text-muted-foreground">
                       {safeFormatDate(m.entryDate) ?? "—"}
                     </td>
                     <td className="py-1.5 pr-2">
@@ -3526,7 +4695,7 @@ function StatementSheet({
                     </td>
                     <td className="py-1.5 pr-2 text-right tabular-nums">{m.debit > 0 ? money(m.debit, currency) : "—"}</td>
                     <td className="py-1.5 pr-2 text-right tabular-nums">{m.credit > 0 ? money(m.credit, currency) : "—"}</td>
-                    <td className="py-1.5 text-right font-semibold tabular-nums">{money(m.balance, currency)}</td>
+                    <td className="py-1.5 pr-3 text-right font-semibold tabular-nums">{money(m.balance, currency)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -3553,13 +4722,19 @@ function PayLiabilityDialog({
 }) {
   const defaultId = initialLiabilityId ?? liabilities[0]?.ledgerId ?? "";
   const [liabilityId, setLiabilityId] = useState<string>(defaultId);
+
+  const liabilityById = useMemo(
+    () => new Map(liabilities.map((l) => [l.ledgerId, l])),
+    [liabilities],
+  );
+
   const selected = useMemo(
-    () => liabilities.find((l) => l.ledgerId === liabilityId) ?? liabilities[0] ?? null,
-    [liabilities, liabilityId],
+    () => liabilityById.get(liabilityId) ?? liabilities[0] ?? null,
+    [liabilityById, liabilities, liabilityId],
   );
 
   const [amount, setAmount] = useState<string>(() => {
-    const target = liabilities.find((l) => l.ledgerId === defaultId) ?? liabilities[0];
+    const target = liabilityById.get(defaultId) ?? liabilities[0];
     return target && target.balance > 0 ? String(target.balance) : "";
   });
   const [account, setAccount] = useState<"cash" | "bank">("cash");
@@ -3569,7 +4744,7 @@ function PayLiabilityDialog({
 
   const settle = trpc.accounting.settleLiability.useMutation({
     onSuccess: (_res, variables) => {
-      const targetLedger = liabilities.find((l) => l.ledgerId === variables.liabilityId);
+      const targetLedger = liabilityById.get(variables.liabilityId);
       const voucher: PrintableVoucher = {
         voucherType: "Payment Voucher (Liability Settlement)",
         date: variables.paidAt ?? "",
@@ -3659,7 +4834,7 @@ function PayLiabilityDialog({
               onChange={(e) => {
                 const nextId = e.target.value;
                 setLiabilityId(nextId);
-                const nextRow = liabilities.find((l) => l.ledgerId === nextId);
+                const nextRow = liabilityById.get(nextId);
                 if (nextRow && nextRow.balance > 0) {
                   setAmount(String(nextRow.balance));
                 }
@@ -3920,11 +5095,13 @@ function AddLedgerDialog({
 
 function AddExpenseDialog({
   currency,
+  balances,
   liabilityLedgers,
   onClose,
   onDone,
 }: {
   currency: string;
+  balances: Balance[];
   liabilityLedgers: Balance[];
   onClose: () => void;
   onDone: (voucher?: PrintableVoucher) => void;
@@ -3940,14 +5117,20 @@ function AddExpenseDialog({
   );
   const [error, setError] = useState<string | null>(null);
 
+  const liabilityById = useMemo(
+    () => new Map(liabilityLedgers.map((l) => [l.id, l])),
+    [liabilityLedgers],
+  );
+
   const selectedPayee = useMemo(
-    () => liabilityLedgers.find((l) => l.id === payeeLedgerId) ?? liabilityLedgers[0] ?? null,
-    [liabilityLedgers, payeeLedgerId],
+    () => liabilityById.get(payeeLedgerId) ?? liabilityLedgers[0] ?? null,
+    [liabilityById, liabilityLedgers, payeeLedgerId],
   );
 
   const create = trpc.expenses.create.useMutation({
     onSuccess: (_res, variables) => {
       const varRec = variables as typeof variables & { paidFrom?: string };
+      const debitAccount = resolveExpenseVoucherAccount(variables.category, balances);
       const creditAccount =
         varRec.paidFrom === "credit"
           ? {
@@ -3965,12 +5148,12 @@ function AddExpenseDialog({
             ? "Journal Voucher (Credit Expense)"
             : "Payment Voucher (Expense)",
         date: variables.spentAt,
-        description: `Expense — ${variables.category}`,
+        description: `${variables.category}${variables.description ? ` — ${variables.description}` : ""}`,
         notes: variables.description,
         lines: [
           {
-            code: "5000",
-            account: `Clinic Expenses (${variables.category})`,
+            code: debitAccount.code,
+            account: debitAccount.account,
             debit: variables.amount,
             credit: 0,
           },
@@ -3996,8 +5179,8 @@ function AddExpenseDialog({
       title="Add an expense"
       description={
         expenseMode === "credit"
-          ? "Posts Dr Clinic Expenses, Cr selected party / staff / liability ledger (shows in Total payable)."
-          : "Posts Dr Clinic Expenses, Cr Cash or Bank."
+          ? "Posts Dr expense/purchase ledger, Cr selected party / staff / liability ledger (shows in Total payable)."
+          : "Posts Dr expense/purchase ledger, Cr Cash or Bank."
       }
       footer={
         <div className="flex gap-2">
@@ -4062,14 +5245,14 @@ function AddExpenseDialog({
       <div className="space-y-4">
         <div className="space-y-1.5">
           <label className="text-xs font-semibold text-foreground">Expense settlement</label>
-          <div className="grid grid-cols-2 gap-2 rounded-xl border border-border bg-muted/40 p-1">
+          <div className="grid grid-cols-2 gap-2 rounded-xl border border-border/85 bg-muted/40 p-1">
             <button
               type="button"
               onClick={() => setExpenseMode("payment")}
               className={cn(
-                "rounded-lg py-1.5 text-xs font-semibold transition",
+                "rounded-lg py-1.5 text-xs font-semibold transition-colors",
                 expenseMode === "payment"
-                  ? "bg-background text-foreground shadow-xs"
+                  ? "bg-background text-foreground shadow-2xs"
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
@@ -4079,9 +5262,9 @@ function AddExpenseDialog({
               type="button"
               onClick={() => setExpenseMode("credit")}
               className={cn(
-                "rounded-lg py-1.5 text-xs font-semibold transition",
+                "rounded-lg py-1.5 text-xs font-semibold transition-colors",
                 expenseMode === "credit"
-                  ? "bg-background text-foreground shadow-xs"
+                  ? "bg-background text-foreground shadow-2xs"
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
@@ -4133,7 +5316,7 @@ function AddExpenseDialog({
           >
             {liabilityLedgers.length === 0 ? (
               <p className="rounded-lg border border-dashed border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                No liability ledgers yet. Click <strong>Liability</strong> above to create a party, staff, or payable ledger.
+                No liability ledgers yet. Create a party, staff, or payable ledger first.
               </p>
             ) : (
               <Select

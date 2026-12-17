@@ -906,6 +906,7 @@ export default function PatientDetail({
     ],
   );
 
+  // Completed ONLY when all package days are done AND OPD completion / bill has been issued
   const hasIncompleteOpdPackage = packageEval.hasIncompletePackage;
 
   const hasOpdPackage = useMemo(() => {

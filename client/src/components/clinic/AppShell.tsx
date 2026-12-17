@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, startTransition, useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "wouter";
 import {
   Activity,
@@ -9,7 +9,7 @@ import {
   ClipboardList,
   LayoutGrid,
   Loader2,
-  PackageCheck,
+  LogOut,
   ReceiptText,
   RefreshCw,
   Rocket,
@@ -28,17 +28,35 @@ import { useDepartment, type Department } from "./department";
 
 type NavTabId = Department | "sales" | "purchase";
 
-const LEFT_NAV_ITEMS: {
+type LeftNavItem = {
   id: NavTabId;
   label: string;
   href: string;
   icon: typeof Activity;
-}[] = [
-  { id: "clinic", label: "Clinic", href: "/clinic", icon: Activity },
-  { id: "sales", label: "Sales", href: "/sales", icon: TrendingUp },
-  { id: "purchase", label: "Purchase", href: "/purchase", icon: ShoppingBag },
-  { id: "stock", label: "Stock", href: "/stock", icon: Boxes },
-  { id: "accounting", label: "Accounting", href: "/accounting", icon: Calculator },
+};
+
+type LeftNavGroup = {
+  heading: string;
+  items: LeftNavItem[];
+};
+
+const LEFT_NAV_GROUPS: LeftNavGroup[] = [
+  {
+    heading: "Front Desk & Care",
+    items: [{ id: "clinic", label: "Clinic", href: "/clinic", icon: Activity }],
+  },
+  {
+    heading: "Commerce & Inventory",
+    items: [
+      { id: "sales", label: "Sales", href: "/sales", icon: TrendingUp },
+      { id: "purchase", label: "Purchase", href: "/purchase", icon: ShoppingBag },
+      { id: "stock", label: "Stock", href: "/stock", icon: Boxes },
+    ],
+  },
+  {
+    heading: "Finance",
+    items: [{ id: "accounting", label: "Accounting", href: "/accounting", icon: Calculator }],
+  },
 ];
 
 function isTransientPackagePath(pathname: string): boolean {
@@ -49,7 +67,7 @@ function getCleanPath(raw: string): string {
   return raw.split("?")[0] || "/";
 }
 
-function HeaderClock() {
+const HeaderClock = memo(function HeaderClock() {
   const [now, setNow] = useState<Date>(() => new Date());
 
   useEffect(() => {
@@ -68,17 +86,20 @@ function HeaderClock() {
 
   return (
     <div className="hidden leading-none md:block">
-      <p className="text-[11px] font-semibold whitespace-nowrap text-foreground">{bsDateLabel}</p>
-      <p className="mt-0.5 font-mono text-[10px] whitespace-nowrap text-muted-foreground">
+      <p className="text-[11px] font-semibold whitespace-nowrap text-foreground">
+        {bsDateLabel}
+      </p>
+      <p className="mt-0.5 font-mono text-[10px] whitespace-nowrap text-muted-foreground tabular-nums">
         {timeLabel}
       </p>
     </div>
   );
-}
+});
 
-function SyncFromLiveButton() {
+function LocalSyncToolbar() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [isError, setIsError] = useState(false);
+  const [gitStatus, setGitStatus] = useState<"idle" | "pushing" | "pushed">("idle");
   const utils = trpc.useUtils();
 
   const syncMutation = trpc.deployment.syncFromLive.useMutation({
@@ -94,62 +115,6 @@ function SyncFromLiveButton() {
     },
   });
 
-  const isLocalhost =
-    typeof window !== "undefined" &&
-    (window.location.hostname === "localhost" ||
-      window.location.hostname === "127.0.0.1");
-
-  if (!isLocalhost) return null;
-
-  function handleSyncFromLive() {
-    if (syncMutation.isPending) return;
-    setStatusMessage(null);
-    setIsError(false);
-    syncMutation.mutate();
-  }
-
-  return (
-    <div className="flex items-center gap-1.5">
-      <Button
-        type="button"
-        size="sm"
-        variant="outline"
-        onClick={handleSyncFromLive}
-        disabled={syncMutation.isPending}
-        title="Pull database rows from Live Supabase into your local PostgreSQL database"
-        className="h-7 gap-1.5 rounded-full border-teal-700/30 bg-background px-2.5 text-[11px] font-semibold text-teal-800 shadow-2xs transition hover:bg-teal-50"
-      >
-        {syncMutation.isPending ? (
-          <>
-            <Loader2 className="size-3.5 animate-spin" />
-            <span>Syncing...</span>
-          </>
-        ) : (
-          <>
-            <RefreshCw className="size-3.5" />
-            <span>Sync from Live</span>
-          </>
-        )}
-      </Button>
-      {statusMessage ? (
-        <span
-          className={cn(
-            "hidden max-w-[160px] truncate text-[10px] font-medium xl:inline",
-            isError ? "text-rose-600" : "text-emerald-700",
-          )}
-          title={statusMessage}
-        >
-          {statusMessage}
-        </span>
-      ) : null}
-    </div>
-  );
-}
-
-function PushDataToLiveButton() {
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [isError, setIsError] = useState(false);
-
   const pushDataMutation = trpc.deployment.pushLocalToLive.useMutation({
     onSuccess: (data) => {
       setIsError(false);
@@ -164,6 +129,8 @@ function PushDataToLiveButton() {
     },
   });
 
+  const pushCodeMutation = trpc.deployment.pushToLive.useMutation();
+
   const isLocalhost =
     typeof window !== "undefined" &&
     (window.location.hostname === "localhost" ||
@@ -171,8 +138,21 @@ function PushDataToLiveButton() {
 
   if (!isLocalhost) return null;
 
+  const isAnyBusy =
+    syncMutation.isPending ||
+    pushDataMutation.isPending ||
+    gitStatus === "pushing" ||
+    pushCodeMutation.isPending;
+
+  function handleSyncFromLive() {
+    if (isAnyBusy) return;
+    setStatusMessage(null);
+    setIsError(false);
+    syncMutation.mutate();
+  }
+
   function handlePushDataToLive() {
-    if (pushDataMutation.isPending) return;
+    if (isAnyBusy) return;
     const confirmed = window.confirm(
       "Push your local PostgreSQL database rows up to Live Supabase (replacing current live data)?",
     );
@@ -183,57 +163,8 @@ function PushDataToLiveButton() {
     pushDataMutation.mutate();
   }
 
-  return (
-    <div className="flex items-center gap-1.5">
-      <Button
-        type="button"
-        size="sm"
-        variant="outline"
-        onClick={handlePushDataToLive}
-        disabled={pushDataMutation.isPending}
-        title="Push local PostgreSQL database rows up to Live Supabase"
-        className="h-7 gap-1.5 rounded-full border-sky-700/30 bg-background px-2.5 text-[11px] font-semibold text-sky-800 shadow-2xs transition hover:bg-sky-50"
-      >
-        {pushDataMutation.isPending ? (
-          <>
-            <Loader2 className="size-3.5 animate-spin" />
-            <span>Pushing DB...</span>
-          </>
-        ) : (
-          <>
-            <UploadCloud className="size-3.5" />
-            <span>Push Data to Live</span>
-          </>
-        )}
-      </Button>
-      {statusMessage ? (
-        <span
-          className={cn(
-            "hidden max-w-[160px] truncate text-[10px] font-medium xl:inline",
-            isError ? "text-rose-600" : "text-emerald-700",
-          )}
-          title={statusMessage}
-        >
-          {statusMessage}
-        </span>
-      ) : null}
-    </div>
-  );
-}
-
-function LocalGitPushButton() {
-  const [status, setStatus] = useState<"idle" | "pushing" | "pushed">("idle");
-  const pushToLiveMutation = trpc.deployment.pushToLive.useMutation();
-
-  const isLocalhost =
-    typeof window !== "undefined" &&
-    (window.location.hostname === "localhost" ||
-      window.location.hostname === "127.0.0.1");
-
-  if (!isLocalhost) return null;
-
-  async function handlePushToLive() {
-    if (status === "pushing" || pushToLiveMutation.isPending) return;
+  async function handlePushCodeToLive() {
+    if (isAnyBusy) return;
 
     const note = window.prompt(
       "Commit message for GitHub & Vercel deploy:",
@@ -241,57 +172,119 @@ function LocalGitPushButton() {
     );
     if (note === null) return;
 
-    setStatus("pushing");
+    setGitStatus("pushing");
     try {
-      const result = await pushToLiveMutation.mutateAsync({
+      const result = await pushCodeMutation.mutateAsync({
         commitMessage: note.trim() || "Update clinic app",
       });
 
-      setStatus("pushed");
-      window.setTimeout(() => setStatus("idle"), 5000);
-
-      if (result?.message) {
-        console.info("[Push to Live]", result.message);
-      }
+      setGitStatus("pushed");
+      setStatusMessage(result?.message || "Pushed code to GitHub & Vercel");
+      setIsError(false);
+      window.setTimeout(() => {
+        setGitStatus("idle");
+        setStatusMessage(null);
+      }, 5000);
     } catch (err) {
-      setStatus("idle");
+      setGitStatus("idle");
       const message =
         err instanceof Error ? err.message : String(err || "Unknown error");
-      window.alert(`Git push failed:\n${message}`);
+      setIsError(true);
+      setStatusMessage(`Git push failed: ${message}`);
     }
   }
 
   return (
-    <Button
-      type="button"
-      size="sm"
-      onClick={handlePushToLive}
-      disabled={status === "pushing" || pushToLiveMutation.isPending}
-      title="Commit all local changes and push code to GitHub (triggers Vercel deployment)"
-      className={cn(
-        "h-7 gap-1.5 rounded-full px-2.5 text-[11px] font-semibold shadow-sm transition",
-        status === "pushed"
-          ? "bg-emerald-600 text-white hover:bg-emerald-600"
-          : "bg-primary text-primary-foreground hover:bg-primary/90",
-      )}
-    >
-      {status === "pushing" || pushToLiveMutation.isPending ? (
-        <>
-          <Loader2 className="size-3.5 animate-spin" />
-          <span>Pushing...</span>
-        </>
-      ) : status === "pushed" ? (
-        <>
-          <Check className="size-3.5" />
-          <span>Pushed to Vercel!</span>
-        </>
-      ) : (
-        <>
-          <Rocket className="size-3.5" />
-          <span>Push to Live</span>
-        </>
-      )}
-    </Button>
+    <div className="flex items-center gap-1.5">
+      {statusMessage ? (
+        <span
+          className={cn(
+            "hidden max-w-[170px] truncate rounded-full border px-2 py-0.5 text-[10px] font-medium xl:inline-block",
+            isError
+              ? "border-rose-200 bg-rose-50 text-rose-700"
+              : "border-emerald-200 bg-emerald-50 text-emerald-700",
+          )}
+          title={statusMessage}
+        >
+          {statusMessage}
+        </span>
+      ) : null}
+
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        onClick={handleSyncFromLive}
+        disabled={isAnyBusy}
+        title="Pull database rows from Live Supabase into your local PostgreSQL database"
+        className="h-7 gap-1.5 rounded-lg border-border/90 bg-background px-2.5 text-[11px] font-semibold text-foreground shadow-2xs transition-colors hover:bg-secondary/70"
+      >
+        {syncMutation.isPending ? (
+          <>
+            <Loader2 className="size-3.5 animate-spin text-teal-700" />
+            <span>Syncing...</span>
+          </>
+        ) : (
+          <>
+            <RefreshCw className="size-3.5 text-teal-700" />
+            <span className="hidden md:inline">Sync DB</span>
+          </>
+        )}
+      </Button>
+
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        onClick={handlePushDataToLive}
+        disabled={isAnyBusy}
+        title="Push local PostgreSQL database rows up to Live Supabase"
+        className="h-7 gap-1.5 rounded-lg border-border/90 bg-background px-2.5 text-[11px] font-semibold text-foreground shadow-2xs transition-colors hover:bg-secondary/70"
+      >
+        {pushDataMutation.isPending ? (
+          <>
+            <Loader2 className="size-3.5 animate-spin text-sky-700" />
+            <span>Pushing DB...</span>
+          </>
+        ) : (
+          <>
+            <UploadCloud className="size-3.5 text-sky-700" />
+            <span className="hidden md:inline">Push DB</span>
+          </>
+        )}
+      </Button>
+
+      <Button
+        type="button"
+        size="sm"
+        onClick={handlePushCodeToLive}
+        disabled={isAnyBusy}
+        title="Commit all local changes and push code to GitHub (triggers Vercel deployment)"
+        className={cn(
+          "h-7 gap-1.5 rounded-lg px-2.5 text-[11px] font-semibold shadow-2xs transition-colors",
+          gitStatus === "pushed"
+            ? "bg-emerald-600 text-white hover:bg-emerald-600"
+            : "bg-primary text-primary-foreground hover:bg-primary/90",
+        )}
+      >
+        {gitStatus === "pushing" || pushCodeMutation.isPending ? (
+          <>
+            <Loader2 className="size-3.5 animate-spin" />
+            <span>Deploying...</span>
+          </>
+        ) : gitStatus === "pushed" ? (
+          <>
+            <Check className="size-3.5" />
+            <span>Pushed</span>
+          </>
+        ) : (
+          <>
+            <Rocket className="size-3.5" />
+            <span>Deploy Code</span>
+          </>
+        )}
+      </Button>
+    </div>
   );
 }
 
@@ -304,11 +297,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
   const clinicName = settings.data?.clinicName?.trim() || "Physio Clinic";
 
-  const [historyStack, setHistoryStack] = useState<string[]>(() => {
-    if (typeof window === "undefined") return [path];
-    const initial = `${window.location.pathname}${window.location.search}` || path;
-    return [initial];
-  });
+  const historyStackRef = useRef<string[]>(
+    typeof window === "undefined"
+      ? [path]
+      : [`${window.location.pathname}${window.location.search}` || path],
+  );
 
   useEffect(() => {
     const currentFull =
@@ -316,10 +309,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         ? `${window.location.pathname}${window.location.search}`
         : locationValue;
 
-    setHistoryStack((prev) => {
-      if (prev[prev.length - 1] === currentFull) return prev;
-      return [...prev, currentFull];
-    });
+    const stack = historyStackRef.current;
+    if (stack[stack.length - 1] !== currentFull) {
+      historyStackRef.current = [...stack, currentFull];
+    }
   }, [locationValue]);
 
   const activeUser = (user ?? meQuery.data) as
@@ -352,35 +345,46 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const canGoBack = path !== homeHref;
 
-  function handleBack() {
+  const handleBack = useCallback(() => {
     const pkgMatch = path.match(/^\/patients\/([^/]+)\/register-package(?:\/|$)/);
     if (pkgMatch?.[1]) {
       const targetPatientUrl = `/patients/${pkgMatch[1]}`;
-      setHistoryStack((prev) => [
-        ...prev.filter((entry) => !isTransientPackagePath(getCleanPath(entry))),
+      historyStackRef.current = [
+        ...historyStackRef.current.filter(
+          (entry) => !isTransientPackagePath(getCleanPath(entry)),
+        ),
         targetPatientUrl,
-      ]);
-      navigate(targetPatientUrl, { replace: true });
+      ];
+      startTransition(() => {
+        navigate(targetPatientUrl, { replace: true });
+      });
       return;
     }
 
-    for (let i = historyStack.length - 2; i >= 0; i -= 1) {
-      const candidate = historyStack[i];
+    const stack = historyStackRef.current;
+    for (let i = stack.length - 2; i >= 0; i -= 1) {
+      const candidate = stack[i];
       const candidatePath = getCleanPath(candidate);
       if (candidatePath !== path && !isTransientPackagePath(candidatePath)) {
-        setHistoryStack((prev) => prev.slice(0, i + 1));
-        navigate(candidate, { replace: true });
+        historyStackRef.current = stack.slice(0, i + 1);
+        startTransition(() => {
+          navigate(candidate, { replace: true });
+        });
         return;
       }
     }
 
     if (/^\/patients\/[^/]+$/.test(path)) {
-      navigate("/patients", { replace: true });
+      startTransition(() => {
+        navigate("/patients", { replace: true });
+      });
       return;
     }
 
-    navigate(homeHref, { replace: true });
-  }
+    startTransition(() => {
+      navigate(homeHref, { replace: true });
+    });
+  }, [homeHref, navigate, path]);
 
   const tabs =
     department === "clinic"
@@ -415,33 +419,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               { href: "/purchase", label: "Purchase", icon: ShoppingBag },
             ];
 
-  const departmentLabel =
-    path === "/sales"
-      ? "Sales"
-      : path === "/purchase"
-        ? "Purchase"
-        : department === "clinic"
-          ? "Clinic department"
-          : department === "sales_purchase"
-            ? "Sales & Purchase"
-            : department === "stock"
-              ? "Stock department"
-              : "Accounting department";
-
-  async function onLogout() {
+  const onLogout = useCallback(async () => {
     await logout();
     navigate("/login");
-  }
+  }, [logout, navigate]);
 
-  function handleSelectNav(next: NavTabId, href: string) {
-    if (next === "sales" || next === "purchase") {
-      setDepartment("sales_purchase");
-      navigate(href);
-      return;
-    }
-    setDepartment(next);
-    navigate(href);
-  }
+  const handleSelectNav = useCallback(
+    (next: NavTabId, href: string) => {
+      if (next === "sales" || next === "purchase") {
+        setDepartment("sales_purchase");
+      } else {
+        setDepartment(next);
+      }
+      startTransition(() => {
+        navigate(href);
+      });
+    },
+    [navigate, setDepartment],
+  );
 
   function isNavActive(id: NavTabId, href: string) {
     if (id === "sales") return path === "/sales";
@@ -458,65 +453,66 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <div className="min-h-screen bg-background">
-      <header className="no-print sticky top-0 z-30 border-b border-border/70 bg-background/85 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl items-center gap-2 px-3 py-1.5 sm:gap-3 sm:px-5 sm:py-2">
-          <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
-            <Link to={homeHref} className="flex min-w-0 shrink-0 items-center gap-2">
-              <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-primary text-primary-foreground shadow-sm">
-                {path === "/sales" ? (
-                  <TrendingUp className="size-4" />
-                ) : path === "/purchase" ? (
-                  <ShoppingBag className="size-4" />
-                ) : department === "clinic" ? (
-                  <Stethoscope className="size-4" />
-                ) : department === "sales_purchase" ? (
-                  <PackageCheck className="size-4" />
-                ) : department === "stock" ? (
-                  <Boxes className="size-4" />
-                ) : (
-                  <Calculator className="size-4" />
-                )}
+    <div className="min-h-screen bg-background text-foreground">
+      <header className="no-print sticky top-0 z-30 border-b border-border/80 bg-background/95 backdrop-blur">
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-3 px-3 sm:px-5">
+          <div className="flex min-w-0 items-center gap-3">
+            <Link to={homeHref} className="flex min-w-0 shrink-0 items-center gap-2.5">
+              <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-primary text-primary-foreground shadow-2xs">
+                <Stethoscope className="size-4" />
               </span>
               <span className="min-w-0">
-                <span className="block truncate font-display text-xs leading-tight font-bold tracking-tight sm:text-sm">
+                <span className="block truncate font-display text-sm leading-tight font-bold tracking-tight">
                   {clinicName}
                 </span>
-                <span className="block truncate text-[10px] leading-tight font-medium text-muted-foreground">
-                  {departmentLabel}
+                <span className="hidden truncate text-[10px] leading-tight font-medium text-muted-foreground sm:block">
+                  Local Workspace
                 </span>
               </span>
             </Link>
 
-            {greetingName ? (
-              <span
-                title={`Signed in as ${greetingName}`}
-                className="hidden max-w-[160px] items-center truncate rounded-full border border-border/80 bg-secondary/50 px-2.5 py-0.5 text-[11px] whitespace-nowrap text-muted-foreground sm:inline-flex"
-              >
-                Hello,&nbsp;
-                <strong className="truncate font-semibold text-foreground">{greetingName}</strong>
-              </span>
-            ) : null}
+            <span className="hidden h-5 w-px bg-border/80 md:block" aria-hidden="true" />
 
             <HeaderClock />
           </div>
 
-          <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
-            <SyncFromLiveButton />
-            <PushDataToLiveButton />
-            <LocalGitPushButton />
+          <div className="flex shrink-0 items-center gap-2">
+            <LocalSyncToolbar />
 
-            <div className="hidden shrink-0 items-center gap-1 lg:flex">
+            {greetingName ? (
+              <span
+                title={`Signed in as ${greetingName}`}
+                className="hidden max-w-[150px] items-center truncate rounded-lg border border-border/80 bg-secondary/40 px-2.5 py-1 text-[11px] font-medium text-muted-foreground lg:inline-flex"
+              >
+                {greetingName}
+              </span>
+            ) : null}
+
+            <div className="hidden shrink-0 items-center gap-1 sm:flex">
               <Link
                 to="/settings"
-                className="grid size-8 place-items-center rounded-lg text-muted-foreground transition hover:bg-secondary hover:text-foreground"
+                className={cn(
+                  "grid size-8 place-items-center rounded-lg transition-colors",
+                  path === "/settings"
+                    ? "bg-primary/10 text-primary"
+                    : "text-muted-foreground hover:bg-secondary hover:text-foreground",
+                )}
                 aria-label="Settings"
+                title="Settings"
               >
                 <SettingsIcon className="size-4" />
               </Link>
               {activeUser && (
-                <Button variant="ghost" size="sm" onClick={onLogout} className="h-7 px-2 text-xs">
-                  Sign out
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={onLogout}
+                  title="Sign out"
+                  className="h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <LogOut className="size-3.5" />
+                  <span className="hidden xl:inline">Sign out</span>
                 </Button>
               )}
             </div>
@@ -527,41 +523,64 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <div className="mx-auto flex w-full max-w-7xl flex-col sm:flex-row sm:items-start">
         <aside
           aria-label="Primary navigation"
-          className="no-print hidden shrink-0 border-b border-border/70 bg-card/60 p-2.5 sm:sticky sm:top-[53px] sm:flex sm:w-48 sm:flex-col sm:gap-1 sm:self-start sm:rounded-b-xl sm:border-r sm:border-b lg:w-52 lg:p-3"
+          className="no-print hidden shrink-0 border-r border-border/70 bg-card/60 sm:sticky sm:top-14 sm:flex sm:h-[calc(100vh-3.5rem)] sm:w-52 sm:flex-col sm:justify-between sm:p-3 lg:w-56"
         >
-          <p className="mb-1 px-2 text-[10px] font-bold tracking-wider text-muted-foreground uppercase">
-            Navigation
-          </p>
-          {LEFT_NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = isNavActive(item.id, item.href);
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleSelectNav(item.id, item.href)}
-                aria-pressed={active}
-                className={cn(
-                  "flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold transition",
-                  active
-                    ? "bg-primary text-primary-foreground shadow-sm"
-                    : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
-                )}
-              >
-                <Icon className="size-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
-              </button>
-            );
-          })}
+          <div className="space-y-4">
+            {LEFT_NAV_GROUPS.map((group) => (
+              <div key={group.heading}>
+                <p className="mb-1.5 px-2.5 text-[10px] font-bold tracking-wider text-muted-foreground uppercase">
+                  {group.heading}
+                </p>
+                <div className="space-y-0.5">
+                  {group.items.map((item) => {
+                    const Icon = item.icon;
+                    const active = isNavActive(item.id, item.href);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleSelectNav(item.id, item.href)}
+                        aria-pressed={active}
+                        className={cn(
+                          "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold !transition-none",
+                          active
+                            ? "bg-primary text-primary-foreground shadow-2xs"
+                            : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
+                        )}
+                      >
+                        <Icon className="size-4 shrink-0" />
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="border-t border-border/70 pt-3">
+            <Link
+              to="/settings"
+              className={cn(
+                "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition-colors",
+                path === "/settings"
+                  ? "bg-primary/10 text-primary"
+                  : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
+              )}
+            >
+              <SettingsIcon className="size-4 shrink-0" />
+              <span className="truncate">Settings</span>
+            </Link>
+          </div>
         </aside>
 
-        <main className="min-w-0 flex-1 px-3 pt-2.5 pb-20 sm:px-5 sm:pt-3 sm:pb-6">
+        <main className="min-w-0 flex-1 px-3 pt-3 pb-20 sm:px-5 sm:pt-4 sm:pb-8">
           {canGoBack && (
-            <div className="no-print mb-2.5">
+            <div className="no-print mb-3">
               <button
                 type="button"
                 onClick={handleBack}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border/80 bg-card px-2.5 py-1 text-xs font-semibold text-foreground shadow-2xs transition hover:bg-secondary/70 active:scale-[0.99]"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border/80 bg-card px-2.5 py-1 text-xs font-semibold text-foreground shadow-2xs transition-colors hover:bg-secondary/70 active:scale-[0.99]"
               >
                 <ArrowLeft className="size-3.5" />
                 <span>Back</span>
@@ -572,7 +591,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </main>
       </div>
 
-      <nav className="no-print safe-bottom fixed inset-x-0 bottom-0 z-30 border-t border-border/80 bg-background/95 backdrop-blur-md sm:hidden">
+      <nav className="no-print safe-bottom fixed inset-x-0 bottom-0 z-30 border-t border-border/80 bg-background/95 backdrop-blur sm:hidden">
         <div className="mx-auto flex max-w-lg items-stretch">
           {tabs.map((t) => {
             const active =
@@ -588,13 +607,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 key={t.href}
                 to={t.href}
                 className={cn(
-                  "flex flex-1 flex-col items-center gap-0.5 py-1.5 text-[0.62rem] font-semibold transition",
+                  "flex flex-1 flex-col items-center gap-0.5 py-1.5 text-[0.62rem] font-semibold transition-colors",
                   active ? "text-primary" : "text-muted-foreground",
                 )}
               >
                 <span
                   className={cn(
-                    "grid size-8 place-items-center rounded-xl transition",
+                    "grid size-8 place-items-center rounded-xl transition-colors",
                     active ? "bg-primary/10" : "",
                   )}
                 >
@@ -607,7 +626,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <Link
             to="/settings"
             className={cn(
-              "flex flex-1 flex-col items-center gap-0.5 py-1.5 text-[0.62rem] font-semibold transition",
+              "flex flex-1 flex-col items-center gap-0.5 py-1.5 text-[0.62rem] font-semibold transition-colors",
               path === "/settings" ? "text-primary" : "text-muted-foreground",
             )}
           >

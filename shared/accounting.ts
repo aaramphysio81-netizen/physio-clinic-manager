@@ -46,6 +46,19 @@ export function isDebitNormal(type: string): boolean {
   if (!normalized) return true;
 
   if (
+    normalized.includes("prepaid") ||
+    normalized.includes("advance") ||
+    normalized.includes("receivable") ||
+    normalized.includes("debtor") ||
+    normalized.includes("stock") ||
+    normalized.includes("inventory") ||
+    normalized.includes("cash") ||
+    normalized.includes("bank")
+  ) {
+    return true;
+  }
+
+  if (
     normalized.includes("liab") ||
     normalized.includes("payable") ||
     normalized.includes("loan") ||
@@ -65,12 +78,6 @@ export function isDebitNormal(type: string): boolean {
     normalized === "asset" ||
     normalized === "expense" ||
     normalized.includes("asset") ||
-    normalized.includes("cash") ||
-    normalized.includes("bank") ||
-    normalized.includes("receivable") ||
-    normalized.includes("debtor") ||
-    normalized.includes("stock") ||
-    normalized.includes("inventory") ||
     normalized.includes("expense") ||
     normalized.includes("cost") ||
     normalized.includes("purchase")
@@ -99,6 +106,7 @@ export const DEFAULT_CHART: {
   { code: "3000", name: "Owner's Equity", type: "equity", group: "equity", isCashBank: false, isSystem: true },
   { code: "4000", name: "Patient Revenue", type: "income", group: "revenue", isCashBank: false, isSystem: true },
   { code: "5000", name: "Clinic Expenses", type: "expense", group: "expense", isCashBank: false, isSystem: true },
+  { code: "5010", name: "Purchases", type: "expense", group: "purchase", isCashBank: false, isSystem: true },
 ];
 
 export const CASH_CODE = "1000";
@@ -107,6 +115,7 @@ export const PAYABLE_CODE = "2000";
 export const EQUITY_CODE = "3000";
 export const REVENUE_CODE = "4000";
 export const EXPENSE_CODE = "5000";
+export const PURCHASE_CODE = "5010";
 
 const BANK_METHODS = new Set([
   "card",
@@ -162,7 +171,104 @@ export type TrialRow = {
 
 /** A trial balance is only meaningful when both columns agree. */
 export function trialTotals(rows: TrialRow[]): { debit: number; credit: number; balanced: boolean } {
-  const debit = round2(rows.reduce((s, r) => s + (Number.isFinite(Number(r.debit)) ? Number(r.debit) : 0), 0));
-  const credit = round2(rows.reduce((s, r) => s + (Number.isFinite(Number(r.credit)) ? Number(r.credit) : 0), 0));
+  const debit = round2(
+    rows.reduce((s, r) => s + (Number.isFinite(Number(r.debit)) ? Number(r.debit) : 0), 0),
+  );
+  const credit = round2(
+    rows.reduce((s, r) => s + (Number.isFinite(Number(r.credit)) ? Number(r.credit) : 0), 0),
+  );
   return { debit, credit, balanced: Math.abs(debit - credit) < 0.005 };
+}
+
+export type StockMovementInput = {
+  itemId: string;
+  name?: string;
+  unit?: string;
+  openingQty?: number;
+  openingUnitCost?: number;
+  fallbackUnitCost?: number;
+  purchasedQty: number;
+  purchasedCost: number;
+  soldQty: number;
+};
+
+export type ComputedClosingStockItem = {
+  itemId: string;
+  name: string;
+  unit: string;
+  openingQty: number;
+  purchasedQty: number;
+  soldQty: number;
+  closingQty: number;
+  avgUnitCost: number;
+  closingValue: number;
+};
+
+export type ActualClosingStockSummary = {
+  totalClosingQty: number;
+  totalClosingValue: number;
+  items: ComputedClosingStockItem[];
+};
+
+function nonNegNum(v: unknown, fallback = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+/**
+ * Calculates actual closing stock quantity and weighted-average cost valuation
+ * from opening stock, purchase movements, and sales movements.
+ */
+export function calculateActualClosingStock(
+  inputs: StockMovementInput[],
+): ActualClosingStockSummary {
+  let totalClosingQty = 0;
+  let totalClosingValue = 0;
+
+  const items = inputs.map((row) => {
+    const openingQty = nonNegNum(row.openingQty, 0);
+    const fallbackRate = nonNegNum(row.fallbackUnitCost, 0);
+    const openingRate =
+      row.openingUnitCost !== undefined && row.openingUnitCost !== null
+        ? nonNegNum(row.openingUnitCost, fallbackRate)
+        : fallbackRate;
+    const openingCost = round2(openingQty * openingRate);
+
+    const purchasedQty = nonNegNum(row.purchasedQty, 0);
+    const purchasedCost = round2(nonNegNum(row.purchasedCost, 0));
+    const soldQty = nonNegNum(row.soldQty, 0);
+
+    const totalInQty = openingQty + purchasedQty;
+    const totalInCost = round2(openingCost + purchasedCost);
+
+    const rawUnitCost =
+      totalInQty > 0 && totalInCost > 0
+        ? totalInCost / totalInQty
+        : fallbackRate;
+    const avgUnitCost = round2(rawUnitCost);
+
+    const closingQty = Math.max(0, round2(totalInQty - soldQty));
+    const closingValue = round2(closingQty * rawUnitCost);
+
+    totalClosingQty = round2(totalClosingQty + closingQty);
+    totalClosingValue = round2(totalClosingValue + closingValue);
+
+    return {
+      itemId: row.itemId,
+      name: row.name ?? row.itemId,
+      unit: row.unit ?? "pcs",
+      openingQty,
+      purchasedQty,
+      soldQty,
+      closingQty,
+      avgUnitCost,
+      closingValue,
+    };
+  });
+
+  return {
+    totalClosingQty,
+    totalClosingValue,
+    items,
+  };
 }

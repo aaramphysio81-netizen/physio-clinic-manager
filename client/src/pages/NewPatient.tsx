@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   Loader2,
+  PhoneCall,
   Search,
   UserCheck,
   UserPlus,
@@ -31,15 +32,36 @@ type ExistingPatientCandidate = {
 type ParsedSubmitError = {
   message: string;
   isActiveOpdPackage: boolean;
+  isDuplicatePhone: boolean;
   code?: string;
 };
+
+function normalizePhone(rawPhone: string | null | undefined): string {
+  const digits = String(rawPhone ?? "").replace(/\D+/g, "");
+  if (!digits) return "";
+  if (digits.startsWith("977") && digits.length > 10) {
+    return digits.slice(3);
+  }
+  return digits;
+}
+
+function extractPatientList(raw: unknown): ExistingPatientCandidate[] {
+  if (Array.isArray(raw)) return raw as ExistingPatientCandidate[];
+  if (Array.isArray((raw as { patients?: unknown })?.patients)) {
+    return (raw as { patients: ExistingPatientCandidate[] }).patients;
+  }
+  if (Array.isArray((raw as { items?: unknown })?.items)) {
+    return (raw as { items: ExistingPatientCandidate[] }).items;
+  }
+  return [];
+}
 
 function parseSubmitError(
   err: unknown,
   fallback = "Could not complete the request.",
 ): ParsedSubmitError {
   if (!err || typeof err !== "object") {
-    return { message: fallback, isActiveOpdPackage: false };
+    return { message: fallback, isActiveOpdPackage: false, isDuplicatePhone: false };
   }
 
   const e = err as {
@@ -73,9 +95,17 @@ function parseSubmitError(
     code === "active_opd_package" ||
     /cannot admit patient to ipd while opd package/i.test(message);
 
+  const isDuplicatePhone =
+    code === "DUPLICATE_PHONE" ||
+    code === "duplicate_phone" ||
+    /already registered|duplicate.*phone|phone.*already exists|contact number.*exists/i.test(
+      message,
+    );
+
   return {
     message,
     isActiveOpdPackage,
+    isDuplicatePhone,
     code,
   };
 }
@@ -93,33 +123,46 @@ export default function NewPatient() {
   const [errorState, setErrorState] = useState<ParsedSubmitError | null>(null);
 
   const trimmedName = fullName.trim();
+  const normalizedInputPhone = useMemo(() => normalizePhone(phone), [phone]);
+
+  const shouldLookupPatients =
+    trimmedName.length >= 2 || normalizedInputPhone.length >= 6;
 
   const patientsQuery = trpc.patients.list.useQuery(undefined, {
-    enabled: trimmedName.length >= 2,
+    enabled: shouldLookupPatients,
     staleTime: 30_000,
   });
 
+  const allPatients = useMemo<ExistingPatientCandidate[]>(
+    () => extractPatientList(patientsQuery.data),
+    [patientsQuery.data],
+  );
+
+  const duplicatePhonePatients = useMemo<ExistingPatientCandidate[]>(() => {
+    if (normalizedInputPhone.length < 6) return [];
+    return allPatients.filter(
+      (p) => normalizePhone(p.phone) === normalizedInputPhone,
+    );
+  }, [allPatients, normalizedInputPhone]);
+
+  const hasDuplicatePhone = duplicatePhonePatients.length > 0;
+
   const matchingPatients = useMemo<ExistingPatientCandidate[]>(() => {
     if (trimmedName.length < 2) return [];
-    const raw = patientsQuery.data as unknown;
-    const list: ExistingPatientCandidate[] = Array.isArray(raw)
-      ? raw
-      : Array.isArray((raw as { patients?: unknown })?.patients)
-        ? (raw as { patients: ExistingPatientCandidate[] }).patients
-        : Array.isArray((raw as { items?: unknown })?.items)
-          ? (raw as { items: ExistingPatientCandidate[] }).items
-          : [];
-
     const needle = trimmedName.toLowerCase();
-    return list
+    return allPatients
       .filter((p) => {
         const pName = String(p.fullName ?? p.name ?? "").toLowerCase();
         const pCode = String(p.code ?? "").toLowerCase();
         const pPhone = String(p.phone ?? "").toLowerCase();
-        return pName.includes(needle) || pCode.includes(needle) || pPhone.includes(needle);
+        return (
+          pName.includes(needle) ||
+          pCode.includes(needle) ||
+          pPhone.includes(needle)
+        );
       })
       .slice(0, 6);
-  }, [patientsQuery.data, trimmedName]);
+  }, [allPatients, trimmedName]);
 
   const create = trpc.patients.create.useMutation({
     onSuccess: async (row) => {
@@ -151,6 +194,20 @@ export default function NewPatient() {
       setErrorState({
         message: "Enter the patient's full name.",
         isActiveOpdPackage: false,
+        isDuplicatePhone: false,
+      });
+      return;
+    }
+
+    if (hasDuplicatePhone) {
+      const existing = duplicatePhonePatients[0];
+      const existingName = String(existing?.fullName ?? existing?.name ?? "Existing patient");
+      const existingCode = existing?.code ? ` (${existing.code})` : "";
+      setErrorState({
+        message: `Contact number already belongs to ${existingName}${existingCode}. Duplicate patient registration is blocked.`,
+        isActiveOpdPackage: false,
+        isDuplicatePhone: true,
+        code: "DUPLICATE_PHONE",
       });
       return;
     }
@@ -160,6 +217,7 @@ export default function NewPatient() {
       setErrorState({
         message: "Enter a valid age between 0 and 130.",
         isActiveOpdPackage: false,
+        isDuplicatePhone: false,
       });
       return;
     }
@@ -175,7 +233,8 @@ export default function NewPatient() {
     });
   }
 
-  const primaryMatchedPatient = matchingPatients[0] ?? null;
+  const primaryMatchedPatient =
+    duplicatePhonePatients[0] ?? matchingPatients[0] ?? null;
 
   return (
     <div className="mx-auto max-w-4xl space-y-2.5 text-xs">
@@ -343,18 +402,66 @@ export default function NewPatient() {
               </div>
 
               <div className="sm:col-span-3">
-                <Field label="Phone" htmlFor="p-phone">
+                <Field
+                  label="Phone"
+                  htmlFor="p-phone"
+                  error={
+                    hasDuplicatePhone ? "Already registered" : undefined
+                  }
+                >
                   <Input
                     id="p-phone"
                     type="tel"
                     inputMode="tel"
                     value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
+                    onChange={(e) => {
+                      setErrorState(null);
+                      setPhone(e.target.value);
+                    }}
                     placeholder="98XXXXXXXX"
                     autoComplete="tel"
-                    className="h-8 text-xs"
+                    aria-invalid={hasDuplicatePhone}
+                    className={
+                      hasDuplicatePhone
+                        ? "h-8 border-destructive text-xs focus-visible:ring-destructive/40"
+                        : "h-8 text-xs"
+                    }
                   />
                 </Field>
+
+                {hasDuplicatePhone && (
+                  <div className="mt-1.5 rounded-lg border border-destructive/40 bg-destructive/10 p-2 text-[10.5px] text-destructive">
+                    <div className="flex items-center gap-1 font-semibold">
+                      <PhoneCall className="size-3 shrink-0" />
+                      <span>Contact number already registered:</span>
+                    </div>
+                    <ul className="mt-1 space-y-1">
+                      {duplicatePhonePatients.slice(0, 3).map((match) => {
+                        const displayName = String(
+                          match.fullName ?? match.name ?? "Unnamed patient",
+                        );
+                        return (
+                          <li
+                            key={match.id}
+                            className="flex items-center justify-between gap-1.5 rounded bg-background/90 px-2 py-1 text-foreground"
+                          >
+                            <span className="truncate font-medium">
+                              {displayName}
+                              {match.code ? ` (${match.code})` : ""}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => openFreshPackagePage(match)}
+                              className="shrink-0 font-semibold text-primary underline hover:opacity-80"
+                            >
+                              New package
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -415,17 +522,30 @@ export default function NewPatient() {
               <span>{errorState.message}</span>
             </div>
 
-            {errorState.isActiveOpdPackage && primaryMatchedPatient && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-6 gap-1 border-destructive/40 bg-background px-2 text-[10.5px] text-destructive hover:bg-destructive/10"
-                onClick={() => navigate(`/patients/${primaryMatchedPatient.id}`)}
-              >
-                Open patient record <ArrowUpRight className="size-3" />
-              </Button>
-            )}
+            {(errorState.isActiveOpdPackage || errorState.isDuplicatePhone) &&
+              primaryMatchedPatient && (
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-6 gap-1 border-destructive/40 bg-background px-2 text-[10.5px] text-destructive hover:bg-destructive/10"
+                    onClick={() => navigate(`/patients/${primaryMatchedPatient.id}`)}
+                  >
+                    Open patient record <ArrowUpRight className="size-3" />
+                  </Button>
+                  {errorState.isDuplicatePhone && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-6 gap-1 px-2 text-[10.5px]"
+                      onClick={() => openFreshPackagePage(primaryMatchedPatient)}
+                    >
+                      New OPD / IPD <ArrowUpRight className="size-3" />
+                    </Button>
+                  )}
+                </div>
+              )}
           </div>
         )}
 
@@ -445,7 +565,7 @@ export default function NewPatient() {
             type="submit"
             size="sm"
             className="h-8 rounded-lg px-5 text-xs"
-            disabled={create.isPending}
+            disabled={create.isPending || hasDuplicatePhone}
           >
             {create.isPending ? (
               <Loader2 className="size-3.5 animate-spin" />

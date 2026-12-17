@@ -28,26 +28,41 @@ function checkHasActiveOpd(
   visitsList: Array<Record<string, any>>,
   unbilledList: Array<Record<string, any>>,
 ): boolean {
-  const stage = String(patient?.stage ?? raw?.stage ?? "").toLowerCase();
-  if (stage === "opd") return true;
+  const hasUnbilled = unbilledList.some((item) => !item?.billId);
+  if (hasUnbilled) return true;
 
   const hasActivePkg = packagesList.some((pkg) => {
+    if (pkg?.isCompleted === true) return false;
+
     const status = String(pkg?.status ?? pkg?.state ?? "").toLowerCase();
-    if (status === "completed" || status === "billed" || status === "closed" || status === "cancelled") {
+    if (
+      status === "completed" ||
+      status === "billed" ||
+      status === "closed" ||
+      status === "cancelled"
+    ) {
       return false;
     }
+
+    const daysRemaining = Number(pkg?.daysRemaining);
+    const hasBillIssued = Boolean(pkg?.hasBillIssued || pkg?.billId);
+    if (Number.isFinite(daysRemaining) && daysRemaining <= 0 && hasBillIssued) {
+      return false;
+    }
+
     return Boolean(pkg?.isActive || pkg?.active || !pkg?.completedAt);
   });
   if (hasActivePkg) return true;
+
+  const stage = String(patient?.stage ?? raw?.stage ?? "").toLowerCase();
+  if (stage === "opd") return true;
 
   const hasOpenVisit = visitsList.some((v) => {
     const status = String(v?.status ?? v?.state ?? "").toLowerCase();
     if (status === "completed" || status === "billed" || status === "closed") return false;
     return Boolean(v?.isActive || v?.active || (!v?.completedAt && !v?.billId));
   });
-  if (hasOpenVisit) return true;
-
-  return unbilledList.some((item) => !item?.billId);
+  return hasOpenVisit;
 }
 
 export default function RegisterPatientPackage() {

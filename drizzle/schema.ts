@@ -319,9 +319,11 @@ export const tradeItems = pgTable(
     sku: text("sku").notNull(), // e.g. ITM-0001
     name: text("name").notNull(),
     unit: text("unit").notNull().default("pcs"), // pcs | box | pack | bottle | set
+    openingStock: integer("opening_stock").notNull().default(0),
     purchasePrice: numeric("purchase_price", { precision: 12, scale: 2 }).notNull().default("0"),
     salePrice: numeric("sale_price", { precision: 12, scale: 2 }).notNull().default("0"),
     stockQty: integer("stock_qty").notNull().default(0),
+    lowStockThreshold: integer("low_stock_threshold").notNull().default(5),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -490,6 +492,32 @@ export const provisionBillItems = pgTable(
   ],
 );
 
+// Stock adjustments — tracks period-end closing stock valuation (lower of cost or NRV),
+// owner drawings at cost, and free samples/promotional goods at cost.
+export const stockAdjustments = pgTable(
+  "stock_adjustments",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerId: uuid("owner_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    adjustmentType: text("adjustment_type").notNull(), // 'drawings' | 'sample' | 'closing_nrv'
+    itemId: uuid("item_id").references(() => tradeItems.id, { onDelete: "set null" }),
+    itemName: text("item_name").notNull(),
+    quantity: integer("quantity").notNull().default(0),
+    costRate: numeric("cost_rate", { precision: 12, scale: 2 }).notNull().default("0"),
+    nrvRate: numeric("nrv_rate", { precision: 12, scale: 2 }),
+    amount: numeric("amount", { precision: 12, scale: 2 }).notNull().default("0"),
+    adjustedAt: date("adjusted_at", { mode: "string" }).notNull(),
+    notes: text("notes"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("stock_adjustments_owner_idx").on(t.ownerId),
+    index("stock_adjustments_owner_date_idx").on(t.ownerId, t.adjustedAt),
+  ],
+);
+
 // ── Double-entry accounting ──────────────────────────────────────────────────
 export const ledgers = pgTable(
   "ledgers",
@@ -523,7 +551,7 @@ export const journalEntries = pgTable(
     entryNo: text("entry_no").notNull(), // JV-0001
     entryDate: date("entry_date", { mode: "string" }).notNull(),
     description: text("description").notNull(),
-    sourceType: text("source_type").notNull(), // invoice | receipt | expense | liability | transfer | opening | purchase | sale
+    sourceType: text("source_type").notNull(), // invoice | receipt | expense | liability | transfer | opening | purchase | sale | stock_adjustment
     sourceId: text("source_id").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
