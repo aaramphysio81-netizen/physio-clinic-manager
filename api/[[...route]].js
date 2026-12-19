@@ -8223,7 +8223,10 @@ function mapMutationError(err, fallback) {
   });
 }
 var DEFAULT_LOCAL_DB_URL = "postgresql://postgres:postgres@localhost:5432/physio_clinic_local";
-var SYNC_SKIP_TABLES = /* @__PURE__ */ new Set(["__drizzle_migrations"]);
+var SYNC_SKIP_TABLES = /* @__PURE__ */ new Set([
+  "__drizzle_migrations",
+  "password_reset_codes"
+]);
 var SYNC_STATE_FILE = path2.resolve(process.cwd(), ".local-live-sync-state.json");
 function writeLastPushTimestamp(isoTimestamp) {
   try {

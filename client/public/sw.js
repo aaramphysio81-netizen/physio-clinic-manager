@@ -1,8 +1,15 @@
 // Minimal service worker: makes the app installable and keeps the shell
 // available offline. API calls are never cached — patient data must always be
 // fresh, and a stale bill is worse than an error.
-const CACHE = "physio-shell-v1";
-const SHELL = ["/", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png"];
+const CACHE = "physio-shell-v2";
+const SHELL = [
+  "/",
+  "/manifest.webmanifest",
+  "/icons/icon-192.png",
+  "/icons/icon-512.png",
+  "/icons/icon-maskable-512.png",
+  "/icons/apple-touch-icon.png",
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

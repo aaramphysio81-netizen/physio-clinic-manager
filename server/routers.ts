@@ -1104,7 +1104,11 @@ function mapMutationError(err: unknown, fallback: string): TRPCError {
 
 const DEFAULT_LOCAL_DB_URL = "postgresql://postgres:postgres@localhost:5432/physio_clinic_local";
 
-const SYNC_SKIP_TABLES = new Set(["__drizzle_migrations"]);
+// Recovery codes are temporary auth state and must not be copied between environments.
+const SYNC_SKIP_TABLES = new Set([
+  "__drizzle_migrations",
+  "password_reset_codes",
+]);
 const SYNC_STATE_FILE = path.resolve(process.cwd(), ".local-live-sync-state.json");
 
 function writeLastPushTimestamp(isoTimestamp: string) {

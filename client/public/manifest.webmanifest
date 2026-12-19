@@ -2,6 +2,7 @@
   "name": "Physio Clinic Manager",
   "short_name": "Physio Clinic",
   "description": "Patient registration, OPD and IPD management, billing and accounting for a physiotherapy clinic.",
+  "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
