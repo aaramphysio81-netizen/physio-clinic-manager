@@ -1,5 +1,5 @@
 import { memo, startTransition, useCallback, useEffect, useRef, useState } from "react";
-import { Link, useLocation } from "wouter";
+import { Link, Redirect, useLocation } from "wouter";
 import {
   Activity,
   ArrowLeft,
@@ -24,6 +24,7 @@ import { trpc } from "@/_core/trpc";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { formatNepaliDate } from "@shared/clinic";
+import { isViewerDashboardPath } from "@/lib/viewerAccess";
 import { useDepartment, type Department } from "./department";
 
 type NavTabId = Department | "sales" | "purchase";
@@ -331,9 +332,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     activeUser?.username?.trim() ||
     activeUser?.email?.split("@")[0]?.trim() ||
     "";
+  const isViewer = activeUser?.role?.trim().toLowerCase() === "viewer";
 
-  const homeHref =
-    path === "/sales"
+  const homeHref = isViewer
+    ? path === "/accounting"
+      ? "/accounting"
+      : "/clinic"
+    : path === "/sales"
       ? "/sales"
       : path === "/purchase"
         ? "/purchase"
@@ -388,8 +393,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     });
   }, [homeHref, navigate, path]);
 
-  const tabs =
-    department === "clinic"
+  const tabs = isViewer
+    ? [
+        { href: "/clinic", label: "Clinic", icon: Activity },
+        { href: "/accounting", label: "Accounting", icon: Calculator },
+      ]
+    : department === "clinic"
       ? [
           { href: "/clinic", label: "Clinic", icon: Activity },
           { href: "/patients", label: "Patients", icon: ClipboardList },
@@ -420,6 +429,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               { href: "/sales", label: "Sales", icon: TrendingUp },
               { href: "/purchase", label: "Purchase", icon: ShoppingBag },
             ];
+  const leftNavGroups = isViewer
+    ? LEFT_NAV_GROUPS.map((group) => ({
+        ...group,
+        items: group.items.filter((item) => item.id === "clinic" || item.id === "accounting"),
+      })).filter((group) => group.items.length > 0)
+    : LEFT_NAV_GROUPS;
 
   const onLogout = useCallback(async () => {
     await logout();
@@ -454,6 +469,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return path === href || path.startsWith(`${href}/`);
   }
 
+  if (isViewer && !isViewerDashboardPath(path)) {
+    return <Redirect to="/clinic" />;
+  }
+
   return (
     <div className="min-h-screen bg-background text-foreground">
       <header className="no-print sticky top-0 z-30 border-b border-border/80 bg-background/95 backdrop-blur">
@@ -479,7 +498,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <LocalSyncToolbar />
+            {!isViewer && <LocalSyncToolbar />}
 
             {greetingName ? (
               <span
@@ -490,20 +509,36 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </span>
             ) : null}
 
-            <div className="hidden shrink-0 items-center gap-1 sm:flex">
-              <Link
-                to="/settings"
-                className={cn(
-                  "grid size-8 place-items-center rounded-lg transition-colors",
-                  path === "/settings"
-                    ? "bg-primary/10 text-primary"
-                    : "text-muted-foreground hover:bg-secondary hover:text-foreground",
-                )}
-                aria-label="Settings"
-                title="Settings"
+            {isViewer && activeUser && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={onLogout}
+                aria-label="Sign out"
+                title="Sign out"
+                className="size-8 sm:hidden"
               >
-                <SettingsIcon className="size-4" />
-              </Link>
+                <LogOut className="size-3.5" />
+              </Button>
+            )}
+
+            <div className="hidden shrink-0 items-center gap-1 sm:flex">
+              {!isViewer && (
+                <Link
+                  to="/settings"
+                  className={cn(
+                    "grid size-8 place-items-center rounded-lg transition-colors",
+                    path === "/settings"
+                      ? "bg-primary/10 text-primary"
+                      : "text-muted-foreground hover:bg-secondary hover:text-foreground",
+                  )}
+                  aria-label="Settings"
+                  title="Settings"
+                >
+                  <SettingsIcon className="size-4" />
+                </Link>
+              )}
               {activeUser && (
                 <Button
                   type="button"
@@ -528,7 +563,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           className="no-print hidden shrink-0 border-r border-border/70 bg-card/60 sm:sticky sm:top-14 sm:flex sm:h-[calc(100vh-3.5rem)] sm:w-52 sm:flex-col sm:justify-between sm:p-3 lg:w-56"
         >
           <div className="space-y-4">
-            {LEFT_NAV_GROUPS.map((group) => (
+            {leftNavGroups.map((group) => (
               <div key={group.heading}>
                 <p className="mb-1.5 px-2.5 text-[10px] font-bold tracking-wider text-muted-foreground uppercase">
                   {group.heading}
@@ -560,20 +595,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             ))}
           </div>
 
-          <div className="border-t border-border/70 pt-3">
-            <Link
-              to="/settings"
-              className={cn(
-                "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition-colors",
-                path === "/settings"
-                  ? "bg-primary/10 text-primary"
-                  : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
-              )}
-            >
-              <SettingsIcon className="size-4 shrink-0" />
-              <span className="truncate">Settings</span>
-            </Link>
-          </div>
+          {!isViewer && (
+            <div className="border-t border-border/70 pt-3">
+              <Link
+                to="/settings"
+                className={cn(
+                  "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition-colors",
+                  path === "/settings"
+                    ? "bg-primary/10 text-primary"
+                    : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
+                )}
+              >
+                <SettingsIcon className="size-4 shrink-0" />
+                <span className="truncate">Settings</span>
+              </Link>
+            </div>
+          )}
         </aside>
 
         <main className="min-w-0 flex-1 px-3 pt-3 pb-20 sm:px-5 sm:pt-4 sm:pb-8">
@@ -625,23 +662,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </Link>
             );
           })}
-          <Link
-            to="/settings"
-            className={cn(
-              "flex flex-1 flex-col items-center gap-0.5 py-1.5 text-[0.62rem] font-semibold transition-colors",
-              path === "/settings" ? "text-primary" : "text-muted-foreground",
-            )}
-          >
-            <span
+          {!isViewer && (
+            <Link
+              to="/settings"
               className={cn(
-                "grid size-8 place-items-center rounded-xl",
-                path === "/settings" ? "bg-primary/10" : "",
+                "flex flex-1 flex-col items-center gap-0.5 py-1.5 text-[0.62rem] font-semibold transition-colors",
+                path === "/settings" ? "text-primary" : "text-muted-foreground",
               )}
             >
-              <SettingsIcon className="size-[1.1rem]" />
-            </span>
-            More
-          </Link>
+              <span
+                className={cn(
+                  "grid size-8 place-items-center rounded-xl",
+                  path === "/settings" ? "bg-primary/10" : "",
+                )}
+              >
+                <SettingsIcon className="size-[1.1rem]" />
+              </span>
+              More
+            </Link>
+          )}
         </div>
       </nav>
     </div>

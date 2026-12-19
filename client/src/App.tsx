@@ -3,6 +3,7 @@ import { Route, Switch, useLocation, Redirect, Link } from "wouter";
 import Protected from "./_core/Protected";
 import { AppShell } from "./components/clinic/AppShell";
 import { DepartmentProvider, hasStoredDepartment } from "./components/clinic/department";
+import { useAuth } from "./_core/useAuth";
 
 const Login = lazy(() => import("./pages/Login"));
 const Signup = lazy(() => import("./pages/Signup"));
@@ -36,6 +37,9 @@ function getStoredDepartmentSafely(): string | null {
 
 /** `/` — resume the last department, or ask which one to open. */
 function Root() {
+  const { user } = useAuth();
+  if (user?.role?.trim().toLowerCase() === "viewer") return <Redirect to="/clinic" />;
+
   const stored = getStoredDepartmentSafely();
   if (stored) {
     if (stored === "accounting") return <Redirect to="/accounting" />;

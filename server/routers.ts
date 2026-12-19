@@ -36,6 +36,12 @@ import {
   storagePutUrl,
   StorageError,
 } from "./_core/storage";
+import {
+  genericRequestMessage,
+  invalidCodeMessage,
+  requestOwnerPasswordReset,
+  resetOwnerPassword,
+} from "./services/passwordReset";
 import * as q from "./db";
 import * as ledgerMod from "./ledger";
 import { recordSalePayment } from "./ledger";
@@ -1528,6 +1534,29 @@ const authRouter = router({
         }
         throw e;
       }
+    }),
+
+  requestPasswordReset: publicProcedure
+    .input(z.object({ email: z.string().trim().email().max(254) }))
+    .mutation(async ({ input }) => {
+      await requestOwnerPasswordReset(input.email);
+      return { message: genericRequestMessage };
+    }),
+
+  resetPassword: publicProcedure
+    .input(
+      z.object({
+        email: z.string().trim().email().max(254),
+        code: z.string().regex(/^\d{6}$/, "Enter the 6-digit code."),
+        newPassword: z.string().min(6, "Use at least 6 characters"),
+      }),
+    )
+    .mutation(async ({ input }) => {
+      const reset = await resetOwnerPassword(input.email, input.code, input.newPassword);
+      if (!reset) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: invalidCodeMessage });
+      }
+      return { ok: true };
     }),
 
   createUser: ownerProcedure

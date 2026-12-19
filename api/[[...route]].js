@@ -14,15 +14,15 @@ import { trpcServer } from "@hono/trpc-server";
 
 // server/routers.ts
 import { execFile } from "node:child_process";
-import crypto3 from "node:crypto";
+import crypto4 from "node:crypto";
 import fs2 from "node:fs";
 import path2 from "node:path";
 import { promisify } from "node:util";
 import pg2 from "pg";
 import { z } from "zod";
 import { TRPCError as TRPCError3 } from "@trpc/server";
-import { compare as compare2, hash as bcryptHash2 } from "bcryptjs";
-import { asc as asc4, eq as eq6 } from "drizzle-orm";
+import { compare as compare2, hash as bcryptHash3 } from "bcryptjs";
+import { asc as asc4, eq as eq7 } from "drizzle-orm";
 
 // server/_core/db.ts
 import { neon } from "@neondatabase/serverless";
@@ -45,6 +45,7 @@ __export(schema_exports, {
   opdPatientItems: () => opdPatientItems,
   opdServices: () => opdServices,
   opdVisits: () => opdVisits,
+  passwordResetCodes: () => passwordResetCodes,
   patients: () => patients,
   provisionBillItems: () => provisionBillItems,
   provisionBills: () => provisionBills,
@@ -90,6 +91,14 @@ var users = pgTable(
     index("users_email_idx").on(t2.email)
   ]
 );
+var passwordResetCodes = pgTable("password_reset_codes", {
+  ownerId: uuid("owner_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  codeHash: text("code_hash").notNull(),
+  requestedAt: timestamp("requested_at", { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  failedAttempts: integer("failed_attempts").notNull().default(0),
+  consumedBy: text("consumed_by")
+});
 var files = pgTable(
   "files",
   {
@@ -736,6 +745,17 @@ var db = new Proxy({}, {
     return typeof value === "function" ? value.bind(target) : value;
   }
 });
+async function atomic(build) {
+  const activeDriver = getDriver();
+  if (env.dbDriver === "http") {
+    return activeDriver.batch(build(db));
+  }
+  const out = [];
+  await activeDriver.transaction(async (tx) => {
+    for (const q of build(tx)) out.push(await q);
+  });
+  return out;
+}
 
 // server/_core/trpc.ts
 import { initTRPC, TRPCError } from "@trpc/server";
@@ -1220,6 +1240,154 @@ async function serveAppStorage(c) {
   }
 }
 
+// server/services/passwordReset.ts
+import crypto from "node:crypto";
+import { hash as bcryptHash2 } from "bcryptjs";
+import { and as and2, eq as eq4, exists, gt, isNull as isNull2, lt, sql as sql2 } from "drizzle-orm";
+
+// server/_core/fetch.ts
+async function outboundFetch(url, opts = {}) {
+  const { timeoutMs = 1e4, ...init } = opts;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ac.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// server/services/passwordReset.ts
+var CODE_TTL_MS = 10 * 60 * 1e3;
+var REQUEST_COOLDOWN_MS = 60 * 1e3;
+var MAX_FAILED_ATTEMPTS = 5;
+var genericRequestMessage = "If an Owner account matches that email, a recovery code has been sent.";
+var invalidCodeMessage = "The recovery code is invalid or expired. Request a new code and try again.";
+function normalizeEmail2(email) {
+  return email.trim().toLowerCase();
+}
+function hashCode(ownerId, code) {
+  return crypto.createHmac("sha256", env.jwtSecret).update(`${ownerId}:${code}`).digest("hex");
+}
+async function sendRecoveryCode(to, code) {
+  const apiKey = env.secret("RESEND_API_KEY");
+  const from = env.config("RESEND_FROM_EMAIL");
+  const response = await outboundFetch("https://api.resend.com/emails", {
+    method: "POST",
+    timeoutMs: 1e4,
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      from,
+      to: [to],
+      subject: "Your clinic account recovery code",
+      text: `Your recovery code is ${code}. It expires in 10 minutes. If you did not request this code, you can ignore this email.`,
+      html: `<p>Your clinic account recovery code is:</p><p style="font-size:24px;font-weight:700;letter-spacing:4px">${code}</p><p>This code expires in 10 minutes. If you did not request it, you can ignore this email.</p>`
+    })
+  });
+  if (!response.ok) {
+    console.error("[password-reset] Resend rejected recovery email", {
+      status: response.status
+    });
+  }
+}
+async function requestOwnerPasswordReset(email) {
+  const normalizedEmail = normalizeEmail2(email);
+  env.secret("RESEND_API_KEY");
+  env.config("RESEND_FROM_EMAIL");
+  const owners = await db.select({ id: users.id, email: users.email }).from(users).where(and2(eq4(users.role, "owner"), sql2`lower(${users.email}) = ${normalizedEmail}`)).limit(2);
+  const owner = owners[0];
+  if (owners.length !== 1 || !owner?.email) return;
+  const code = String(crypto.randomInt(1e5, 1e6));
+  const now = /* @__PURE__ */ new Date();
+  const [resetRow] = await db.insert(passwordResetCodes).values({
+    ownerId: owner.id,
+    codeHash: hashCode(owner.id, code),
+    requestedAt: now,
+    expiresAt: new Date(now.getTime() + CODE_TTL_MS),
+    failedAttempts: 0,
+    consumedBy: null
+  }).onConflictDoUpdate({
+    target: passwordResetCodes.ownerId,
+    set: {
+      codeHash: hashCode(owner.id, code),
+      requestedAt: now,
+      expiresAt: new Date(now.getTime() + CODE_TTL_MS),
+      failedAttempts: 0,
+      consumedBy: null
+    },
+    setWhere: lt(
+      passwordResetCodes.requestedAt,
+      new Date(now.getTime() - REQUEST_COOLDOWN_MS)
+    )
+  }).returning({ ownerId: passwordResetCodes.ownerId });
+  if (!resetRow) return;
+  try {
+    await sendRecoveryCode(owner.email, code);
+  } catch (error) {
+    console.error("[password-reset] Recovery email delivery failed", {
+      error: error instanceof Error ? error.name : "unknown"
+    });
+  }
+}
+async function resetOwnerPassword(email, code, newPassword) {
+  const normalizedEmail = normalizeEmail2(email);
+  const owners = await db.select({ id: users.id }).from(users).where(and2(eq4(users.role, "owner"), sql2`lower(${users.email}) = ${normalizedEmail}`)).limit(2);
+  if (owners.length !== 1) return false;
+  const owner = owners[0];
+  if (!owner) return false;
+  const [resetRow] = await db.select().from(passwordResetCodes).where(eq4(passwordResetCodes.ownerId, owner.id)).limit(1);
+  const now = /* @__PURE__ */ new Date();
+  if (!resetRow || resetRow.consumedBy !== null || resetRow.expiresAt <= now || resetRow.failedAttempts >= MAX_FAILED_ATTEMPTS || !/^[a-f0-9]{64}$/i.test(resetRow.codeHash)) {
+    return false;
+  }
+  const submittedHash = hashCode(owner.id, code);
+  const matches = crypto.timingSafeEqual(
+    Buffer.from(submittedHash, "hex"),
+    Buffer.from(resetRow.codeHash, "hex")
+  );
+  if (!matches) {
+    await db.update(passwordResetCodes).set({ failedAttempts: sql2`${passwordResetCodes.failedAttempts} + 1` }).where(
+      and2(
+        eq4(passwordResetCodes.ownerId, owner.id),
+        isNull2(passwordResetCodes.consumedBy),
+        gt(passwordResetCodes.expiresAt, now),
+        lt(passwordResetCodes.failedAttempts, MAX_FAILED_ATTEMPTS)
+      )
+    );
+    return false;
+  }
+  const passwordHash = await bcryptHash2(newPassword, 10);
+  const claimId = crypto.randomUUID();
+  const [, updatedUsers] = await atomic((batch) => [
+    batch.update(passwordResetCodes).set({ consumedBy: claimId }).where(
+      and2(
+        eq4(passwordResetCodes.ownerId, owner.id),
+        eq4(passwordResetCodes.codeHash, submittedHash),
+        isNull2(passwordResetCodes.consumedBy),
+        gt(passwordResetCodes.expiresAt, now),
+        lt(passwordResetCodes.failedAttempts, MAX_FAILED_ATTEMPTS)
+      )
+    ).returning({ ownerId: passwordResetCodes.ownerId }),
+    batch.update(users).set({ passwordHash }).where(
+      and2(
+        eq4(users.id, owner.id),
+        exists(
+          batch.select({ ownerId: passwordResetCodes.ownerId }).from(passwordResetCodes).where(
+            and2(
+              eq4(passwordResetCodes.ownerId, owner.id),
+              eq4(passwordResetCodes.consumedBy, claimId)
+            )
+          )
+        )
+      )
+    ).returning({ id: users.id })
+  ]);
+  return updatedUsers.length === 1;
+}
+
 // server/db.ts
 var db_exports = {};
 __export(db_exports, {
@@ -1295,8 +1463,8 @@ __export(db_exports, {
   updateTradeItem: () => updateTradeItem,
   updateTradeItemStock: () => updateTradeItemStock
 });
-import crypto2 from "node:crypto";
-import { and as and3, asc as asc3, desc as desc3, eq as eq5, ilike, inArray as inArray2, isNull as isNull2, or as or2, sql as sql3 } from "drizzle-orm";
+import crypto3 from "node:crypto";
+import { and as and4, asc as asc3, desc as desc3, eq as eq6, ilike, inArray as inArray2, isNull as isNull3, or as or2, sql as sql4 } from "drizzle-orm";
 
 // shared/clinic.ts
 function safeNum(value, fallback = 0) {
@@ -1431,8 +1599,8 @@ __export(ledger_exports, {
   transferCashBank: () => transferCashBank,
   trialBalance: () => trialBalance
 });
-import crypto from "node:crypto";
-import { and as and2, asc as asc2, desc as desc2, eq as eq4, inArray, sql as sql2 } from "drizzle-orm";
+import crypto2 from "node:crypto";
+import { and as and3, asc as asc2, desc as desc2, eq as eq5, inArray, sql as sql3 } from "drizzle-orm";
 
 // shared/accounting.ts
 function round22(n) {
@@ -1576,8 +1744,8 @@ async function withLedgerTx(exec, fn) {
 }
 async function acquireOwnerLock(runner, ownerId) {
   if (typeof runner.execute !== "function") return;
-  const lockKey = crypto.createHash("sha256").update(`ledger:${ownerId}`).digest().readBigInt64BE(0);
-  await runner.execute(sql2`SELECT pg_advisory_xact_lock(${lockKey})`);
+  const lockKey = crypto2.createHash("sha256").update(`ledger:${ownerId}`).digest().readBigInt64BE(0);
+  await runner.execute(sql3`SELECT pg_advisory_xact_lock(${lockKey})`);
 }
 var num = (v) => {
   const n = typeof v === "number" ? v : Number(v ?? 0);
@@ -1652,7 +1820,7 @@ function extractJvNumber(raw) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
 async function allocateNextJournalEntryNo(ownerId, runner) {
-  const rows = await runner.select({ entryNo: journalEntries.entryNo }).from(journalEntries).where(eq4(journalEntries.ownerId, ownerId));
+  const rows = await runner.select({ entryNo: journalEntries.entryNo }).from(journalEntries).where(eq5(journalEntries.ownerId, ownerId));
   let maxNum = 0;
   for (const r of rows) {
     const n = extractJvNumber(r.entryNo);
@@ -1663,9 +1831,9 @@ async function allocateNextJournalEntryNo(ownerId, runner) {
 async function allocateNextSalesReceiptNo(ownerId, reservedNumbers, exec) {
   const runner = exec ?? db;
   const [receiptRows, saleReceiptEntries] = await Promise.all([
-    runner.select({ receiptNo: receipts.receiptNo }).from(receipts).where(eq4(receipts.ownerId, ownerId)),
+    runner.select({ receiptNo: receipts.receiptNo }).from(receipts).where(eq5(receipts.ownerId, ownerId)),
     runner.select({ description: journalEntries.description }).from(journalEntries).where(
-      and2(eq4(journalEntries.ownerId, ownerId), eq4(journalEntries.sourceType, "sale_receipt"))
+      and3(eq5(journalEntries.ownerId, ownerId), eq5(journalEntries.sourceType, "sale_receipt"))
     )
   ]);
   let maxNum = 0;
@@ -1687,7 +1855,7 @@ async function allocateNextSalesReceiptNo(ownerId, reservedNumbers, exec) {
   return `REC-${String(nextNum).padStart(4, "0")}`;
 }
 async function ensurePurchaseLedger(runner, ownerId, existingLedgers) {
-  const pool = existingLedgers ?? await runner.select().from(ledgers).where(eq4(ledgers.ownerId, ownerId));
+  const pool = existingLedgers ?? await runner.select().from(ledgers).where(eq5(ledgers.ownerId, ownerId));
   const matched = pool.find((l) => l.code === PURCHASE_LEDGER_CODE) ?? pool.find((l) => l.group === "purchase" || /^purchases?$/i.test(l.name.trim()));
   if (matched) return matched;
   const used = new Set(pool.map((l) => l.code));
@@ -1707,7 +1875,7 @@ async function ensurePurchaseLedger(runner, ownerId, existingLedgers) {
     isSystem: true,
     notes: "Trading and stock purchase ledger"
   }).onConflictDoNothing().returning();
-  const resolved = created ?? (await runner.select().from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.code, code))).limit(1))[0];
+  const resolved = created ?? (await runner.select().from(ledgers).where(and3(eq5(ledgers.ownerId, ownerId), eq5(ledgers.code, code))).limit(1))[0];
   if (resolved && existingLedgers && !existingLedgers.some((item) => item.id === resolved.id)) {
     existingLedgers.push(resolved);
   }
@@ -1716,13 +1884,13 @@ async function ensurePurchaseLedger(runner, ownerId, existingLedgers) {
 async function computeActualClosingStock(ownerId, opts, tx) {
   const runner = tx ?? db;
   const [itemRows, pBills, pItems, sBills, sItems, openProvisions, provItems] = await Promise.all([
-    runner.select().from(tradeItems).where(eq4(tradeItems.ownerId, ownerId)),
-    runner.select().from(purchaseBills).where(eq4(purchaseBills.ownerId, ownerId)),
-    runner.select().from(purchaseItems).where(eq4(purchaseItems.ownerId, ownerId)),
-    runner.select().from(salesBills).where(eq4(salesBills.ownerId, ownerId)),
-    runner.select().from(salesItems).where(eq4(salesItems.ownerId, ownerId)),
-    runner.select().from(provisionBills).where(and2(eq4(provisionBills.ownerId, ownerId), eq4(provisionBills.status, "open"))),
-    runner.select().from(provisionBillItems).where(eq4(provisionBillItems.ownerId, ownerId))
+    runner.select().from(tradeItems).where(eq5(tradeItems.ownerId, ownerId)),
+    runner.select().from(purchaseBills).where(eq5(purchaseBills.ownerId, ownerId)),
+    runner.select().from(purchaseItems).where(eq5(purchaseItems.ownerId, ownerId)),
+    runner.select().from(salesBills).where(eq5(salesBills.ownerId, ownerId)),
+    runner.select().from(salesItems).where(eq5(salesItems.ownerId, ownerId)),
+    runner.select().from(provisionBills).where(and3(eq5(provisionBills.ownerId, ownerId), eq5(provisionBills.status, "open"))),
+    runner.select().from(provisionBillItems).where(eq5(provisionBillItems.ownerId, ownerId))
   ]);
   const cleanStart = opts?.startDate ? toLocalDateISO(opts.startDate) : null;
   const cleanAsOf = opts?.asOfDate ? toLocalDateISO(opts.asOfDate) : null;
@@ -1801,14 +1969,14 @@ async function deleteVoucherById(ownerId, entryId, tx) {
       id: journalEntries.id,
       sourceType: journalEntries.sourceType,
       sourceId: journalEntries.sourceId
-    }).from(journalEntries).where(and2(eq4(journalEntries.id, cleanId), eq4(journalEntries.ownerId, ownerId))).limit(1);
+    }).from(journalEntries).where(and3(eq5(journalEntries.id, cleanId), eq5(journalEntries.ownerId, ownerId))).limit(1);
     if (!entry) {
       throw new Error("Voucher not found.");
     }
     const entryLineRows = await d.select({
       debit: journalLines.debit,
       credit: journalLines.credit
-    }).from(journalLines).where(and2(eq4(journalLines.entryId, cleanId), eq4(journalLines.ownerId, ownerId)));
+    }).from(journalLines).where(and3(eq5(journalLines.entryId, cleanId), eq5(journalLines.ownerId, ownerId)));
     const voucherAmount = round2(
       Math.max(
         entryLineRows.reduce((s, l) => s + num(l.debit), 0),
@@ -1816,14 +1984,14 @@ async function deleteVoucherById(ownerId, entryId, tx) {
       )
     );
     if (entry.sourceType === "expense" && entry.sourceId) {
-      await d.delete(expenses).where(and2(eq4(expenses.id, entry.sourceId), eq4(expenses.ownerId, ownerId)));
+      await d.delete(expenses).where(and3(eq5(expenses.id, entry.sourceId), eq5(expenses.ownerId, ownerId)));
     } else if (entry.sourceType === "receipt" && entry.sourceId) {
-      await d.delete(receipts).where(and2(eq4(receipts.id, entry.sourceId), eq4(receipts.ownerId, ownerId)));
+      await d.delete(receipts).where(and3(eq5(receipts.id, entry.sourceId), eq5(receipts.ownerId, ownerId)));
     } else if (entry.sourceType === "invoice" && entry.sourceId) {
-      await d.delete(bills).where(and2(eq4(bills.id, entry.sourceId), eq4(bills.ownerId, ownerId)));
+      await d.delete(bills).where(and3(eq5(bills.id, entry.sourceId), eq5(bills.ownerId, ownerId)));
     } else if (entry.sourceType === "purchase" && entry.sourceId) {
       const pLines = await d.select({ itemId: purchaseItems.itemId, quantity: purchaseItems.quantity }).from(purchaseItems).where(
-        and2(eq4(purchaseItems.purchaseId, entry.sourceId), eq4(purchaseItems.ownerId, ownerId))
+        and3(eq5(purchaseItems.purchaseId, entry.sourceId), eq5(purchaseItems.ownerId, ownerId))
       );
       const qtyByItem = /* @__PURE__ */ new Map();
       for (const l of pLines) {
@@ -1832,21 +2000,21 @@ async function deleteVoucherById(ownerId, entryId, tx) {
         if (q > 0) qtyByItem.set(l.itemId, round2((qtyByItem.get(l.itemId) ?? 0) + q));
       }
       const itemIds = [...qtyByItem.keys()];
-      const catalog = itemIds.length > 0 ? await d.select({ id: tradeItems.id, stockQty: tradeItems.stockQty }).from(tradeItems).where(and2(eq4(tradeItems.ownerId, ownerId), inArray(tradeItems.id, itemIds))) : [];
+      const catalog = itemIds.length > 0 ? await d.select({ id: tradeItems.id, stockQty: tradeItems.stockQty }).from(tradeItems).where(and3(eq5(tradeItems.ownerId, ownerId), inArray(tradeItems.id, itemIds))) : [];
       const stockById = new Map(catalog.map((c) => [c.id, num(c.stockQty)]));
       await d.delete(purchaseItems).where(
-        and2(eq4(purchaseItems.purchaseId, entry.sourceId), eq4(purchaseItems.ownerId, ownerId))
+        and3(eq5(purchaseItems.purchaseId, entry.sourceId), eq5(purchaseItems.ownerId, ownerId))
       );
-      await d.delete(purchaseBills).where(and2(eq4(purchaseBills.id, entry.sourceId), eq4(purchaseBills.ownerId, ownerId)));
+      await d.delete(purchaseBills).where(and3(eq5(purchaseBills.id, entry.sourceId), eq5(purchaseBills.ownerId, ownerId)));
       for (const [itemId, q] of qtyByItem.entries()) {
         const cur = stockById.get(itemId);
         if (cur !== void 0) {
-          await d.update(tradeItems).set({ stockQty: round2(Math.max(0, cur - q)), updatedAt: /* @__PURE__ */ new Date() }).where(and2(eq4(tradeItems.id, itemId), eq4(tradeItems.ownerId, ownerId)));
+          await d.update(tradeItems).set({ stockQty: round2(Math.max(0, cur - q)), updatedAt: /* @__PURE__ */ new Date() }).where(and3(eq5(tradeItems.id, itemId), eq5(tradeItems.ownerId, ownerId)));
         }
       }
     } else if (entry.sourceType === "sale" && entry.sourceId) {
-      const [sale] = await d.select({ id: salesBills.id, provisionBillId: salesBills.provisionBillId }).from(salesBills).where(and2(eq4(salesBills.id, entry.sourceId), eq4(salesBills.ownerId, ownerId))).limit(1);
-      const sLines = sale ? await d.select({ itemId: salesItems.itemId, quantity: salesItems.quantity }).from(salesItems).where(and2(eq4(salesItems.salesId, sale.id), eq4(salesItems.ownerId, ownerId))) : [];
+      const [sale] = await d.select({ id: salesBills.id, provisionBillId: salesBills.provisionBillId }).from(salesBills).where(and3(eq5(salesBills.id, entry.sourceId), eq5(salesBills.ownerId, ownerId))).limit(1);
+      const sLines = sale ? await d.select({ itemId: salesItems.itemId, quantity: salesItems.quantity }).from(salesItems).where(and3(eq5(salesItems.salesId, sale.id), eq5(salesItems.ownerId, ownerId))) : [];
       const restoreByItem = /* @__PURE__ */ new Map();
       for (const l of sLines) {
         if (!l.itemId) continue;
@@ -1854,11 +2022,11 @@ async function deleteVoucherById(ownerId, entryId, tx) {
         if (q > 0) restoreByItem.set(l.itemId, round2((restoreByItem.get(l.itemId) ?? 0) + q));
       }
       const itemIds = [...restoreByItem.keys()];
-      const catalog = itemIds.length > 0 ? await d.select({ id: tradeItems.id, stockQty: tradeItems.stockQty }).from(tradeItems).where(and2(eq4(tradeItems.ownerId, ownerId), inArray(tradeItems.id, itemIds))) : [];
+      const catalog = itemIds.length > 0 ? await d.select({ id: tradeItems.id, stockQty: tradeItems.stockQty }).from(tradeItems).where(and3(eq5(tradeItems.ownerId, ownerId), inArray(tradeItems.id, itemIds))) : [];
       const stockById = new Map(catalog.map((c) => [c.id, num(c.stockQty)]));
       if (sale) {
-        await d.delete(salesItems).where(and2(eq4(salesItems.salesId, sale.id), eq4(salesItems.ownerId, ownerId)));
-        await d.delete(salesBills).where(and2(eq4(salesBills.id, sale.id), eq4(salesBills.ownerId, ownerId)));
+        await d.delete(salesItems).where(and3(eq5(salesItems.salesId, sale.id), eq5(salesItems.ownerId, ownerId)));
+        await d.delete(salesBills).where(and3(eq5(salesBills.id, sale.id), eq5(salesBills.ownerId, ownerId)));
         if (sale.provisionBillId) {
           await d.update(provisionBills).set({
             status: "open",
@@ -1866,45 +2034,45 @@ async function deleteVoucherById(ownerId, entryId, tx) {
             issuedAt: null,
             updatedAt: /* @__PURE__ */ new Date()
           }).where(
-            and2(
-              eq4(provisionBills.id, sale.provisionBillId),
-              eq4(provisionBills.ownerId, ownerId)
+            and3(
+              eq5(provisionBills.id, sale.provisionBillId),
+              eq5(provisionBills.ownerId, ownerId)
             )
           );
         }
         for (const [itemId, q] of restoreByItem.entries()) {
           const cur = stockById.get(itemId);
           if (cur !== void 0) {
-            await d.update(tradeItems).set({ stockQty: round2(cur + q), updatedAt: /* @__PURE__ */ new Date() }).where(and2(eq4(tradeItems.id, itemId), eq4(tradeItems.ownerId, ownerId)));
+            await d.update(tradeItems).set({ stockQty: round2(cur + q), updatedAt: /* @__PURE__ */ new Date() }).where(and3(eq5(tradeItems.id, itemId), eq5(tradeItems.ownerId, ownerId)));
           }
         }
       }
     } else if (entry.sourceType === "sale_receipt" && entry.sourceId) {
       const saleId = entry.sourceId.split(":")[0]?.trim();
       if (saleId && voucherAmount > 0) {
-        const [sale] = await d.select({ id: salesBills.id, total: salesBills.total, paidAmount: salesBills.paidAmount }).from(salesBills).where(and2(eq4(salesBills.id, saleId), eq4(salesBills.ownerId, ownerId))).limit(1);
+        const [sale] = await d.select({ id: salesBills.id, total: salesBills.total, paidAmount: salesBills.paidAmount }).from(salesBills).where(and3(eq5(salesBills.id, saleId), eq5(salesBills.ownerId, ownerId))).limit(1);
         if (sale) {
           const currentPaid = round2(Math.max(0, num(sale.paidAmount)));
           const nextPaid = round2(Math.max(0, currentPaid - voucherAmount));
-          await d.update(salesBills).set({ paidAmount: str(nextPaid) }).where(and2(eq4(salesBills.id, sale.id), eq4(salesBills.ownerId, ownerId)));
+          await d.update(salesBills).set({ paidAmount: str(nextPaid) }).where(and3(eq5(salesBills.id, sale.id), eq5(salesBills.ownerId, ownerId)));
         }
       }
     }
-    await d.delete(journalLines).where(and2(eq4(journalLines.entryId, cleanId), eq4(journalLines.ownerId, ownerId)));
-    await d.delete(journalEntries).where(and2(eq4(journalEntries.id, cleanId), eq4(journalEntries.ownerId, ownerId)));
+    await d.delete(journalLines).where(and3(eq5(journalLines.entryId, cleanId), eq5(journalLines.ownerId, ownerId)));
+    await d.delete(journalEntries).where(and3(eq5(journalEntries.id, cleanId), eq5(journalEntries.ownerId, ownerId)));
     return { deletedId: cleanId };
   });
 }
 async function deleteAllVouchersInBooks(ownerId, tx) {
   return await withLedgerTx(tx, async (d) => {
     await acquireOwnerLock(d, ownerId);
-    const existing = await d.select({ id: journalEntries.id }).from(journalEntries).where(eq4(journalEntries.ownerId, ownerId));
+    const existing = await d.select({ id: journalEntries.id }).from(journalEntries).where(eq5(journalEntries.ownerId, ownerId));
     const deletedCount = existing.length;
     if (deletedCount === 0) {
       return { deletedCount: 0 };
     }
-    await d.delete(journalLines).where(eq4(journalLines.ownerId, ownerId));
-    await d.delete(journalEntries).where(eq4(journalEntries.ownerId, ownerId));
+    await d.delete(journalLines).where(eq5(journalLines.ownerId, ownerId));
+    await d.delete(journalEntries).where(eq5(journalEntries.ownerId, ownerId));
     return { deletedCount };
   });
 }
@@ -1916,7 +2084,7 @@ async function ensureChart(ownerId, tx) {
 async function listLedgers(ownerId, tx) {
   await ensureChart(ownerId, tx);
   const runner = tx ?? db;
-  const rows = await runner.select().from(ledgers).where(eq4(ledgers.ownerId, ownerId)).orderBy(asc2(ledgers.code));
+  const rows = await runner.select().from(ledgers).where(eq5(ledgers.ownerId, ownerId)).orderBy(asc2(ledgers.code));
   return rows.map((l) => ({
     id: l.id,
     code: l.code,
@@ -1967,7 +2135,7 @@ async function resolvePartyLedgerInternal(d, ownerId, partyName, ctx) {
   if (ctx?.cache?.has(plainTarget)) {
     return ctx.cache.get(plainTarget);
   }
-  const ledgerPool = ctx?.allLedgers ?? await d.select().from(ledgers).where(eq4(ledgers.ownerId, ownerId));
+  const ledgerPool = ctx?.allLedgers ?? await d.select().from(ledgers).where(eq5(ledgers.ownerId, ownerId));
   const matched = ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget) ?? ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget);
   if (matched) {
     cacheLedgerRecord(ctx?.cache, matched);
@@ -1988,7 +2156,7 @@ async function resolvePartyLedgerInternal(d, ownerId, partyName, ctx) {
     isSystem: false,
     notes: `Customer/patient ledger for ${cleanName}`
   }).onConflictDoNothing().returning();
-  const resolved = created ?? (await d.select().from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.code, code))).limit(1))[0] ?? (await d.select().from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.name, prefixedName))).limit(1))[0] ?? ledgerPool[0];
+  const resolved = created ?? (await d.select().from(ledgers).where(and3(eq5(ledgers.ownerId, ownerId), eq5(ledgers.code, code))).limit(1))[0] ?? (await d.select().from(ledgers).where(and3(eq5(ledgers.ownerId, ownerId), eq5(ledgers.name, prefixedName))).limit(1))[0] ?? ledgerPool[0];
   if (resolved) {
     if (ctx?.allLedgers && !ctx.allLedgers.some((item) => item.id === resolved.id)) {
       ctx.allLedgers.push(resolved);
@@ -2008,7 +2176,7 @@ async function resolveSupplierLedgerInternal(d, ownerId, supplierName, ctx) {
   if (ctx?.cache?.has(plainTarget)) {
     return ctx.cache.get(plainTarget);
   }
-  const ledgerPool = ctx?.allLedgers ?? await d.select().from(ledgers).where(eq4(ledgers.ownerId, ownerId));
+  const ledgerPool = ctx?.allLedgers ?? await d.select().from(ledgers).where(eq5(ledgers.ownerId, ownerId));
   const matched = ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget) ?? ledgerPool.find(
     (l) => l.type === "liability" && l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget
   );
@@ -2031,7 +2199,7 @@ async function resolveSupplierLedgerInternal(d, ownerId, supplierName, ctx) {
     isSystem: false,
     notes: `Supplier payable ledger for ${cleanName}`
   }).onConflictDoNothing().returning();
-  const resolved = created ?? (await d.select().from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.code, code))).limit(1))[0] ?? (await d.select().from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.name, prefixedName))).limit(1))[0] ?? ledgerPool[0];
+  const resolved = created ?? (await d.select().from(ledgers).where(and3(eq5(ledgers.ownerId, ownerId), eq5(ledgers.code, code))).limit(1))[0] ?? (await d.select().from(ledgers).where(and3(eq5(ledgers.ownerId, ownerId), eq5(ledgers.name, prefixedName))).limit(1))[0] ?? ledgerPool[0];
   if (resolved) {
     if (ctx?.allLedgers && !ctx.allLedgers.some((item) => item.id === resolved.id)) {
       ctx.allLedgers.push(resolved);
@@ -2060,7 +2228,7 @@ async function createLedger(ownerId, input, tx) {
     await ensureChart(ownerId, d);
     const normalizedType = input.type.trim().toLowerCase();
     const { start, defaultGroup } = defaultCodeRangeForType(normalizedType);
-    const existingCodes = await d.select({ code: ledgers.code }).from(ledgers).where(eq4(ledgers.ownerId, ownerId));
+    const existingCodes = await d.select({ code: ledgers.code }).from(ledgers).where(eq5(ledgers.ownerId, ownerId));
     const used = new Set(existingCodes.map((r) => r.code));
     let code = input.code?.trim() || "";
     if (!code || used.has(code)) {
@@ -2133,20 +2301,20 @@ async function postEntry(ownerId, input, tx) {
     await acquireOwnerLock(d, ownerId);
     await ensureChart(ownerId, d);
     const existing = await d.select({ id: journalEntries.id }).from(journalEntries).where(
-      and2(
-        eq4(journalEntries.ownerId, ownerId),
-        eq4(journalEntries.sourceType, input.sourceType),
-        eq4(journalEntries.sourceId, input.sourceId)
+      and3(
+        eq5(journalEntries.ownerId, ownerId),
+        eq5(journalEntries.sourceType, input.sourceType),
+        eq5(journalEntries.sourceId, input.sourceId)
       )
     ).limit(1);
     if (existing.length > 0) return existing[0].id;
     const codes = [...new Set(lines.map((l) => l.code))];
-    const ledgerRows = await d.select({ id: ledgers.id, code: ledgers.code }).from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), inArray(ledgers.code, codes)));
+    const ledgerRows = await d.select({ id: ledgers.id, code: ledgers.code }).from(ledgers).where(and3(eq5(ledgers.ownerId, ownerId), inArray(ledgers.code, codes)));
     const byCode = new Map(ledgerRows.map((l) => [l.code, l.id]));
     for (const c of codes) {
       if (!byCode.has(c)) throw new Error(`Ledger ${c} is missing from the chart of accounts.`);
     }
-    const entryId = crypto.randomUUID();
+    const entryId = crypto2.randomUUID();
     const safeDate = toLocalDateISO(input.entryDate) ?? todayISO();
     let insertedEntryId = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -2166,10 +2334,10 @@ async function postEntry(ownerId, input, tx) {
           break;
         }
         const raceExisting = await d.select({ id: journalEntries.id }).from(journalEntries).where(
-          and2(
-            eq4(journalEntries.ownerId, ownerId),
-            eq4(journalEntries.sourceType, input.sourceType),
-            eq4(journalEntries.sourceId, input.sourceId)
+          and3(
+            eq5(journalEntries.ownerId, ownerId),
+            eq5(journalEntries.sourceType, input.sourceType),
+            eq5(journalEntries.sourceId, input.sourceId)
           )
         ).limit(1);
         if (raceExisting.length > 0) {
@@ -2202,16 +2370,16 @@ async function replaceJournalEntryForSource(ownerId, sourceType, sourceId, tx) {
   await withLedgerTx(tx, async (d) => {
     await acquireOwnerLock(d, ownerId);
     const existing = await d.select({ id: journalEntries.id }).from(journalEntries).where(
-      and2(
-        eq4(journalEntries.ownerId, ownerId),
-        eq4(journalEntries.sourceType, sourceType),
-        eq4(journalEntries.sourceId, sourceId)
+      and3(
+        eq5(journalEntries.ownerId, ownerId),
+        eq5(journalEntries.sourceType, sourceType),
+        eq5(journalEntries.sourceId, sourceId)
       )
     );
     if (existing.length === 0) return;
     const ids = existing.map((e) => e.id);
-    await d.delete(journalLines).where(and2(eq4(journalLines.ownerId, ownerId), inArray(journalLines.entryId, ids)));
-    await d.delete(journalEntries).where(and2(eq4(journalEntries.ownerId, ownerId), inArray(journalEntries.id, ids)));
+    await d.delete(journalLines).where(and3(eq5(journalLines.ownerId, ownerId), inArray(journalLines.entryId, ids)));
+    await d.delete(journalEntries).where(and3(eq5(journalEntries.ownerId, ownerId), inArray(journalEntries.id, ids)));
   });
 }
 async function postInvoice(ownerId, bill, tx) {
@@ -2276,7 +2444,7 @@ async function postExpense(ownerId, expense, tx) {
         code: ledgers.code,
         name: ledgers.name,
         type: ledgers.type
-      }).from(ledgers).where(and2(eq4(ledgers.id, expense.liabilityLedgerId), eq4(ledgers.ownerId, ownerId))).limit(1);
+      }).from(ledgers).where(and3(eq5(ledgers.id, expense.liabilityLedgerId), eq5(ledgers.ownerId, ownerId))).limit(1);
       if (!targetLedger) {
         throw new Error("Selected liability ledger was not found.");
       }
@@ -2322,7 +2490,7 @@ async function postPurchase(ownerId, purchase, tx) {
           code: ledgers.code,
           name: ledgers.name,
           type: ledgers.type
-        }).from(ledgers).where(and2(eq4(ledgers.id, purchase.liabilityLedgerId), eq4(ledgers.ownerId, ownerId))).limit(1);
+        }).from(ledgers).where(and3(eq5(ledgers.id, purchase.liabilityLedgerId), eq5(ledgers.ownerId, ownerId))).limit(1);
         if (!found) {
           throw new Error("Selected supplier liability ledger was not found.");
         }
@@ -2428,7 +2596,7 @@ async function recordSalePayment(ownerId, input, tx) {
   }
   return await withLedgerTx(tx, async (d) => {
     await acquireOwnerLock(d, ownerId);
-    const [sale] = await d.select().from(salesBills).where(and2(eq4(salesBills.id, input.salesId), eq4(salesBills.ownerId, ownerId))).limit(1);
+    const [sale] = await d.select().from(salesBills).where(and3(eq5(salesBills.id, input.salesId), eq5(salesBills.ownerId, ownerId))).limit(1);
     if (!sale) {
       throw new Error("Sales bill not found.");
     }
@@ -2447,10 +2615,10 @@ async function recordSalePayment(ownerId, input, tx) {
     const [updatedSale] = await d.update(salesBills).set({
       paidAmount: str(nextPaid)
     }).where(
-      and2(
-        eq4(salesBills.id, sale.id),
-        eq4(salesBills.ownerId, ownerId),
-        sql2`coalesce(${salesBills.paidAmount}::numeric, 0) + ${appliedAmount} <= coalesce(${salesBills.total}::numeric, 0) + 0.005`
+      and3(
+        eq5(salesBills.id, sale.id),
+        eq5(salesBills.ownerId, ownerId),
+        sql3`coalesce(${salesBills.paidAmount}::numeric, 0) + ${appliedAmount} <= coalesce(${salesBills.total}::numeric, 0) + 0.005`
       )
     ).returning({ id: salesBills.id });
     if (!updatedSale) {
@@ -2461,8 +2629,8 @@ async function recordSalePayment(ownerId, input, tx) {
     const methodCode = accountForMethod(resolvedMethod);
     await ensureChart(ownerId, d);
     const ledgerRows = await d.select({ id: ledgers.id, code: ledgers.code }).from(ledgers).where(
-      and2(
-        eq4(ledgers.ownerId, ownerId),
+      and3(
+        eq5(ledgers.ownerId, ownerId),
         inArray(ledgers.code, [methodCode, customerLedger.code])
       )
     );
@@ -2475,8 +2643,8 @@ async function recordSalePayment(ownerId, input, tx) {
     }
     const receiptNo = await allocateNextSalesReceiptNo(ownerId, void 0, d);
     const entryDate = toLocalDateISO(input.paidAt) ?? todayISO();
-    const paymentEventId = `${sale.id}:${crypto.randomUUID()}`;
-    const entryId = crypto.randomUUID();
+    const paymentEventId = `${sale.id}:${crypto2.randomUUID()}`;
+    const entryId = crypto2.randomUUID();
     const cleanNotes = input.notes?.trim();
     const description = `Receipt ${receiptNo} (${sale.salesNo}) \u2014 ${sale.customerName}${cleanNotes ? `: ${cleanNotes}` : ""}`;
     let insertedEntryId = null;
@@ -2534,7 +2702,7 @@ async function createLiability(ownerId, input, tx) {
   return await withLedgerTx(tx, async (d) => {
     await acquireOwnerLock(d, ownerId);
     await ensureChart(ownerId, d);
-    const existing = await d.select({ code: ledgers.code }).from(ledgers).where(eq4(ledgers.ownerId, ownerId));
+    const existing = await d.select({ code: ledgers.code }).from(ledgers).where(eq5(ledgers.ownerId, ownerId));
     const used = new Set(existing.map((r) => r.code));
     let n = 2001;
     while (used.has(String(n))) n += 1;
@@ -2577,7 +2745,7 @@ async function settleLiability(ownerId, input, tx) {
     if (amount <= 0) {
       throw new Error("Enter a payment amount greater than zero.");
     }
-    const [target] = await d.select().from(ledgers).where(and2(eq4(ledgers.id, input.liabilityId), eq4(ledgers.ownerId, ownerId))).limit(1);
+    const [target] = await d.select().from(ledgers).where(and3(eq5(ledgers.id, input.liabilityId), eq5(ledgers.ownerId, ownerId))).limit(1);
     if (!target) {
       throw new Error("Liability ledger not found.");
     }
@@ -2586,7 +2754,7 @@ async function settleLiability(ownerId, input, tx) {
     }
     const entryDate = toLocalDateISO(input.paidAt) ?? todayISO();
     const creditCode = accountForPaidFrom(input.account);
-    const paymentId = crypto.randomUUID();
+    const paymentId = crypto2.randomUUID();
     await postEntry(
       ownerId,
       {
@@ -2622,7 +2790,7 @@ async function transferCashBank(ownerId, input, tx) {
     await ensureChart(ownerId, d);
     const fromCode = accountForPaidFrom(input.from);
     const toCode = accountForPaidFrom(input.to);
-    const id = crypto.randomUUID();
+    const id = crypto2.randomUUID();
     await postEntry(
       ownerId,
       {
@@ -2655,19 +2823,19 @@ async function syncBooks(ownerId, tx) {
       existingEntries,
       patientRows
     ] = await Promise.all([
-      d.select().from(bills).where(eq4(bills.ownerId, ownerId)),
-      d.select().from(receipts).where(eq4(receipts.ownerId, ownerId)),
-      d.select().from(expenses).where(eq4(expenses.ownerId, ownerId)),
-      d.select().from(purchaseBills).where(eq4(purchaseBills.ownerId, ownerId)),
-      d.select().from(salesBills).where(eq4(salesBills.ownerId, ownerId)),
-      d.select().from(ledgers).where(eq4(ledgers.ownerId, ownerId)),
+      d.select().from(bills).where(eq5(bills.ownerId, ownerId)),
+      d.select().from(receipts).where(eq5(receipts.ownerId, ownerId)),
+      d.select().from(expenses).where(eq5(expenses.ownerId, ownerId)),
+      d.select().from(purchaseBills).where(eq5(purchaseBills.ownerId, ownerId)),
+      d.select().from(salesBills).where(eq5(salesBills.ownerId, ownerId)),
+      d.select().from(ledgers).where(eq5(ledgers.ownerId, ownerId)),
       d.select({
         id: journalEntries.id,
         sourceType: journalEntries.sourceType,
         sourceId: journalEntries.sourceId,
         description: journalEntries.description
-      }).from(journalEntries).where(eq4(journalEntries.ownerId, ownerId)),
-      d.select({ id: patients.id, fullName: patients.fullName }).from(patients).where(eq4(patients.ownerId, ownerId))
+      }).from(journalEntries).where(eq5(journalEntries.ownerId, ownerId)),
+      d.select({ id: patients.id, fullName: patients.fullName }).from(patients).where(eq5(patients.ownerId, ownerId))
     ]);
     const purchaseLedger = await ensurePurchaseLedger(d, ownerId, allLedgers);
     const entryIds = existingEntries.map((e) => e.id);
@@ -2675,8 +2843,8 @@ async function syncBooks(ownerId, tx) {
       entryId: journalLines.entryId,
       ledgerId: journalLines.ledgerId
     }).from(journalLines).where(
-      and2(
-        eq4(journalLines.ownerId, ownerId),
+      and3(
+        eq5(journalLines.ownerId, ownerId),
         inArray(journalLines.entryId, entryIds)
       )
     ) : [];
@@ -2899,7 +3067,7 @@ async function syncBooks(ownerId, tx) {
     if (legacyAr) {
       const isReferenced = existingLines.some((l) => l.ledgerId === legacyAr.id);
       if (!isReferenced) {
-        await d.delete(ledgers).where(and2(eq4(ledgers.id, legacyAr.id), eq4(ledgers.ownerId, ownerId)));
+        await d.delete(ledgers).where(and3(eq5(ledgers.id, legacyAr.id), eq5(ledgers.ownerId, ownerId)));
       }
     }
   });
@@ -2918,9 +3086,9 @@ async function ledgerBalances(ownerId, tx, opts) {
     group: ledgers.group,
     isCashBank: ledgers.isCashBank,
     isSystem: ledgers.isSystem,
-    debit: sql2`coalesce(sum(${journalLines.debit}), 0)`,
-    credit: sql2`coalesce(sum(${journalLines.credit}), 0)`
-  }).from(ledgers).leftJoin(journalLines, eq4(journalLines.ledgerId, ledgers.id)).where(eq4(ledgers.ownerId, ownerId)).groupBy(ledgers.id).orderBy(asc2(ledgers.code));
+    debit: sql3`coalesce(sum(${journalLines.debit}), 0)`,
+    credit: sql3`coalesce(sum(${journalLines.credit}), 0)`
+  }).from(ledgers).leftJoin(journalLines, eq5(journalLines.ledgerId, ledgers.id)).where(eq5(ledgers.ownerId, ownerId)).groupBy(ledgers.id).orderBy(asc2(ledgers.code));
   return rows.map((r) => {
     const type = r.type;
     const debit = round2(num(r.debit));
@@ -2954,7 +3122,7 @@ async function trialBalance(ownerId, tx, opts) {
 }
 async function journal(ownerId, limit = 200, tx) {
   const runner = tx ?? db;
-  const entries = await runner.select().from(journalEntries).where(eq4(journalEntries.ownerId, ownerId)).orderBy(
+  const entries = await runner.select().from(journalEntries).where(eq5(journalEntries.ownerId, ownerId)).orderBy(
     desc2(journalEntries.entryDate),
     desc2(journalEntries.entryNo),
     desc2(journalEntries.createdAt)
@@ -2967,9 +3135,9 @@ async function journal(ownerId, limit = 200, tx) {
     memo: journalLines.memo,
     code: ledgers.code,
     name: ledgers.name
-  }).from(journalLines).innerJoin(ledgers, eq4(ledgers.id, journalLines.ledgerId)).where(
-    and2(
-      eq4(journalLines.ownerId, ownerId),
+  }).from(journalLines).innerJoin(ledgers, eq5(ledgers.id, journalLines.ledgerId)).where(
+    and3(
+      eq5(journalLines.ownerId, ownerId),
       inArray(
         journalLines.entryId,
         entries.map((e) => e.id)
@@ -2999,7 +3167,7 @@ async function journal(ownerId, limit = 200, tx) {
 }
 async function ledgerStatement(ownerId, ledgerId, tx) {
   const runner = tx ?? db;
-  const [ledger] = await runner.select().from(ledgers).where(and2(eq4(ledgers.id, ledgerId), eq4(ledgers.ownerId, ownerId))).limit(1);
+  const [ledger] = await runner.select().from(ledgers).where(and3(eq5(ledgers.id, ledgerId), eq5(ledgers.ownerId, ownerId))).limit(1);
   if (!ledger) return null;
   const rows = await runner.select({
     id: journalLines.id,
@@ -3010,7 +3178,7 @@ async function ledgerStatement(ownerId, ledgerId, tx) {
     entryDate: journalEntries.entryDate,
     entryNo: journalEntries.entryNo,
     description: journalEntries.description
-  }).from(journalLines).innerJoin(journalEntries, eq4(journalEntries.id, journalLines.entryId)).where(and2(eq4(journalLines.ownerId, ownerId), eq4(journalLines.ledgerId, ledgerId))).orderBy(
+  }).from(journalLines).innerJoin(journalEntries, eq5(journalEntries.id, journalLines.entryId)).where(and3(eq5(journalLines.ownerId, ownerId), eq5(journalLines.ledgerId, ledgerId))).orderBy(
     asc2(journalEntries.entryDate),
     asc2(journalEntries.entryNo),
     asc2(journalEntries.createdAt)
@@ -3061,17 +3229,17 @@ async function accountingOverview(ownerId, tx, opts) {
     actualClosingStock
   ] = await Promise.all([
     ledgerBalances(ownerId, tx, opts),
-    runner.select().from(bills).where(eq4(bills.ownerId, ownerId)).orderBy(desc2(bills.issuedAt)),
-    runner.select().from(salesBills).where(eq4(salesBills.ownerId, ownerId)).orderBy(desc2(salesBills.soldAt)),
-    runner.select().from(receipts).where(eq4(receipts.ownerId, ownerId)),
-    runner.select().from(expenses).where(eq4(expenses.ownerId, ownerId)).orderBy(desc2(expenses.spentAt), desc2(expenses.createdAt)),
-    runner.select().from(purchaseBills).where(eq4(purchaseBills.ownerId, ownerId)).orderBy(desc2(purchaseBills.purchasedAt), desc2(purchaseBills.createdAt)),
+    runner.select().from(bills).where(eq5(bills.ownerId, ownerId)).orderBy(desc2(bills.issuedAt)),
+    runner.select().from(salesBills).where(eq5(salesBills.ownerId, ownerId)).orderBy(desc2(salesBills.soldAt)),
+    runner.select().from(receipts).where(eq5(receipts.ownerId, ownerId)),
+    runner.select().from(expenses).where(eq5(expenses.ownerId, ownerId)).orderBy(desc2(expenses.spentAt), desc2(expenses.createdAt)),
+    runner.select().from(purchaseBills).where(eq5(purchaseBills.ownerId, ownerId)).orderBy(desc2(purchaseBills.purchasedAt), desc2(purchaseBills.createdAt)),
     runner.select({
       id: patients.id,
       fullName: patients.fullName,
       code: patients.code,
       phone: patients.phone
-    }).from(patients).where(eq4(patients.ownerId, ownerId)),
+    }).from(patients).where(eq5(patients.ownerId, ownerId)),
     computeActualClosingStock(ownerId, void 0, tx)
   ]);
   const patientById = new Map(patientRows.map((p) => [p.id, p]));
@@ -3213,8 +3381,8 @@ async function accountingOverview(ownerId, tx, opts) {
       entryNo: journalEntries.entryNo,
       entryDate: journalEntries.entryDate,
       description: journalEntries.description
-    }).from(journalLines).innerJoin(journalEntries, eq4(journalEntries.id, journalLines.entryId)).innerJoin(ledgers, eq4(ledgers.id, journalLines.ledgerId)).where(
-      and2(eq4(journalLines.ownerId, ownerId), inArray(journalLines.ledgerId, cashBankIds))
+    }).from(journalLines).innerJoin(journalEntries, eq5(journalEntries.id, journalLines.entryId)).innerJoin(ledgers, eq5(ledgers.id, journalLines.ledgerId)).where(
+      and3(eq5(journalLines.ownerId, ownerId), inArray(journalLines.ledgerId, cashBankIds))
     ).orderBy(
       desc2(journalEntries.entryDate),
       desc2(journalEntries.entryNo),
@@ -3322,10 +3490,10 @@ function isMissingColumnError(err) {
 }
 async function assertNotAdmittedForOpdPackage(ownerId, patientId, currentStage, runner = db) {
   const [activeAdm] = await runner.select({ id: admissions.id }).from(admissions).where(
-    and3(
-      eq5(admissions.ownerId, ownerId),
-      eq5(admissions.patientId, patientId),
-      eq5(admissions.status, "active")
+    and4(
+      eq6(admissions.ownerId, ownerId),
+      eq6(admissions.patientId, patientId),
+      eq6(admissions.status, "active")
     )
   ).limit(1);
   if (activeAdm || String(currentStage ?? "").trim().toLowerCase() === "ipd") {
@@ -3350,11 +3518,11 @@ async function assertNoActiveOpdPackageForAdmission(ownerId, patientId, fallback
 }
 async function acquireOwnerLock2(runner, ownerId) {
   if (typeof runner.execute !== "function") return;
-  const digest = crypto2.createHash("sha256").update(`db:${ownerId}`).digest();
+  const digest = crypto3.createHash("sha256").update(`db:${ownerId}`).digest();
   if (!Buffer.isBuffer(digest) || digest.length < 8) return;
   const keyA = digest.readInt32BE(0);
   const keyB = digest.readInt32BE(4);
-  await runner.execute(sql3`SELECT pg_advisory_xact_lock(${keyA}, ${keyB})`);
+  await runner.execute(sql4`SELECT pg_advisory_xact_lock(${keyA}, ${keyB})`);
 }
 async function runTx(fn, ownerId) {
   const dbWithTx = db;
@@ -3381,9 +3549,9 @@ async function lockCatalogAndAdjustStockWith(tx, ownerId, deltasByItemId, opts) 
     stockQty: tradeItems.stockQty,
     isActive: tradeItems.isActive
   }).from(tradeItems).where(
-    and3(
-      eq5(tradeItems.ownerId, ownerId),
-      eq5(tradeItems.isActive, true),
+    and4(
+      eq6(tradeItems.ownerId, ownerId),
+      eq6(tradeItems.isActive, true),
       inArray2(tradeItems.id, targetIds)
     )
   ).for("update") : [];
@@ -3401,13 +3569,13 @@ async function lockCatalogAndAdjustStockWith(tx, ownerId, deltasByItemId, opts) 
         );
       }
       const [updated] = await tx.update(tradeItems).set({
-        stockQty: sql3`GREATEST(0, ${tradeItems.stockQty} - ${deductQty})`,
+        stockQty: sql4`GREATEST(0, ${tradeItems.stockQty} - ${deductQty})`,
         updatedAt: /* @__PURE__ */ new Date()
       }).where(
-        and3(
-          eq5(tradeItems.id, itemId),
-          eq5(tradeItems.ownerId, ownerId),
-          ...opts?.enforceNonNegativeOnDeduct !== false ? [sql3`${tradeItems.stockQty} >= ${deductQty}`] : []
+        and4(
+          eq6(tradeItems.id, itemId),
+          eq6(tradeItems.ownerId, ownerId),
+          ...opts?.enforceNonNegativeOnDeduct !== false ? [sql4`${tradeItems.stockQty} >= ${deductQty}`] : []
         )
       ).returning({ stockQty: tradeItems.stockQty });
       if (!updated) {
@@ -3418,9 +3586,9 @@ async function lockCatalogAndAdjustStockWith(tx, ownerId, deltasByItemId, opts) 
       itemById.set(itemId, { ...current, stockQty: updated.stockQty });
     } else if (delta > 0) {
       const [updated] = await tx.update(tradeItems).set({
-        stockQty: sql3`${tradeItems.stockQty} + ${delta}`,
+        stockQty: sql4`${tradeItems.stockQty} + ${delta}`,
         updatedAt: /* @__PURE__ */ new Date()
-      }).where(and3(eq5(tradeItems.id, itemId), eq5(tradeItems.ownerId, ownerId))).returning({ stockQty: tradeItems.stockQty });
+      }).where(and4(eq6(tradeItems.id, itemId), eq6(tradeItems.ownerId, ownerId))).returning({ stockQty: tradeItems.stockQty });
       if (!updated) {
         throw new Error(`Failed to update stock for "${current.name}".`);
       }
@@ -3458,16 +3626,16 @@ function isCreditNormalLedgerType(typeRaw) {
 }
 async function recalculateLedgerBalancesWith(exec, ownerId, ledgerIds) {
   const ledgerRows = await exec.select().from(ledgers).where(
-    and3(
-      ...ownerId ? [eq5(ledgers.ownerId, ownerId)] : [],
+    and4(
+      ...ownerId ? [eq6(ledgers.ownerId, ownerId)] : [],
       ...ledgerIds && ledgerIds.length > 0 ? [inArray2(ledgers.id, ledgerIds)] : []
     )
   );
   if (ledgerRows.length === 0) return;
   const targetIds = ledgerRows.map((l) => l.id);
   const lineRows = await exec.select().from(journalLines).where(
-    and3(
-      ...ownerId ? [eq5(journalLines.ownerId, ownerId)] : [],
+    and4(
+      ...ownerId ? [eq6(journalLines.ownerId, ownerId)] : [],
       inArray2(journalLines.ledgerId, targetIds)
     )
   );
@@ -3488,7 +3656,7 @@ async function recalculateLedgerBalancesWith(exec, ownerId, ledgerIds) {
     if ("debitTotal" in ledgerRecord) patch.debitTotal = str2(totals.debit);
     if ("creditTotal" in ledgerRecord) patch.creditTotal = str2(totals.credit);
     if (Object.keys(patch).length > 0) {
-      await exec.update(ledgers).set(patch).where(eq5(ledgers.id, ledger.id));
+      await exec.update(ledgers).set(patch).where(eq6(ledgers.id, ledger.id));
     }
   }
 }
@@ -3500,9 +3668,9 @@ async function deleteVoucherById2(ownerIdOrVoucherId, maybeVoucherId) {
   }
   return await runTx(async (tx) => {
     const affectedLines = await tx.select({ ledgerId: journalLines.ledgerId }).from(journalLines).where(
-      and3(
-        ...ownerId ? [eq5(journalLines.ownerId, ownerId)] : [],
-        eq5(journalLines.entryId, voucherId)
+      and4(
+        ...ownerId ? [eq6(journalLines.ownerId, ownerId)] : [],
+        eq6(journalLines.entryId, voucherId)
       )
     );
     const affectedLedgerIds = Array.from(
@@ -3559,20 +3727,20 @@ var toLocalDateISO2 = (value) => {
 };
 async function deleteEntryForWith(exec, ownerId, sourceType, sourceId) {
   const rows = await exec.select({ id: journalEntries.id }).from(journalEntries).where(
-    and3(
-      eq5(journalEntries.ownerId, ownerId),
-      eq5(journalEntries.sourceType, sourceType),
-      eq5(journalEntries.sourceId, sourceId)
+    and4(
+      eq6(journalEntries.ownerId, ownerId),
+      eq6(journalEntries.sourceType, sourceType),
+      eq6(journalEntries.sourceId, sourceId)
     )
   );
   if (rows.length === 0) return;
   const ids = rows.map((r) => r.id);
-  const affectedLines = await exec.select({ ledgerId: journalLines.ledgerId }).from(journalLines).where(and3(eq5(journalLines.ownerId, ownerId), inArray2(journalLines.entryId, ids)));
+  const affectedLines = await exec.select({ ledgerId: journalLines.ledgerId }).from(journalLines).where(and4(eq6(journalLines.ownerId, ownerId), inArray2(journalLines.entryId, ids)));
   const affectedLedgerIds = Array.from(
     new Set(affectedLines.map((l) => l.ledgerId).filter((id) => Boolean(id)))
   );
-  await exec.delete(journalLines).where(and3(eq5(journalLines.ownerId, ownerId), inArray2(journalLines.entryId, ids)));
-  await exec.delete(journalEntries).where(and3(eq5(journalEntries.ownerId, ownerId), inArray2(journalEntries.id, ids)));
+  await exec.delete(journalLines).where(and4(eq6(journalLines.ownerId, ownerId), inArray2(journalLines.entryId, ids)));
+  await exec.delete(journalEntries).where(and4(eq6(journalEntries.ownerId, ownerId), inArray2(journalEntries.id, ids)));
   await recalculateLedgerBalancesWith(exec, ownerId, affectedLedgerIds);
 }
 function defaultShrawan1AdDate(fyCode) {
@@ -3609,7 +3777,7 @@ ${encoded}` : encoded;
 }
 async function readFiscalYearStoreWith(exec, ownerId) {
   await exec.insert(settings).values({ ownerId }).onConflictDoNothing();
-  const [row] = await exec.select().from(settings).where(eq5(settings.ownerId, ownerId)).limit(1);
+  const [row] = await exec.select().from(settings).where(eq6(settings.ownerId, ownerId)).limit(1);
   const rowNotes = row?.notes;
   const parsed = extractFyStoreFromText(rowNotes);
   if (parsed) return parsed;
@@ -3637,13 +3805,13 @@ async function readFiscalYearStore(ownerId) {
 }
 async function writeFiscalYearStoreWith(exec, ownerId, store) {
   await exec.insert(settings).values({ ownerId }).onConflictDoNothing();
-  const [row] = await exec.select().from(settings).where(eq5(settings.ownerId, ownerId)).limit(1);
+  const [row] = await exec.select().from(settings).where(eq6(settings.ownerId, ownerId)).limit(1);
   const existingNotes = row?.notes;
   const nextNotes = embedFyStoreInText(existingNotes, store);
   await exec.update(settings).set({
     notes: nextNotes,
     updatedAt: /* @__PURE__ */ new Date()
-  }).where(eq5(settings.ownerId, ownerId));
+  }).where(eq6(settings.ownerId, ownerId));
 }
 function classifyAccountNature(typeRaw) {
   const t2 = typeRaw.trim().toLowerCase();
@@ -3675,8 +3843,8 @@ async function listFiscalYears(ownerId) {
 async function setActiveFiscalYear(ownerId, fiscalYear) {
   return await runTx(async (tx) => {
     const store = await readFiscalYearStoreWith(tx, ownerId);
-    const exists = store.years.some((y) => y.code === fiscalYear);
-    if (!exists) {
+    const exists2 = store.years.some((y) => y.code === fiscalYear);
+    if (!exists2) {
       throw new Error(`Financial year ${fiscalYear} has not been created yet.`);
     }
     store.activeFiscalYear = fiscalYear;
@@ -3783,8 +3951,8 @@ async function createAndTransferFiscalYear(ownerId, input) {
   }
   const startDateAd = preview.startDateAd;
   const equityLedgerId = String(equityLedger.id);
-  const rolloverVoucherId = crypto2.randomUUID();
-  const entryId = crypto2.randomUUID();
+  const rolloverVoucherId = crypto3.randomUUID();
+  const entryId = crypto3.randomUUID();
   const entryNo = `JV-FY${input.targetFiscalYear.replace(/[^0-9]/g, "").slice(0, 6)}`;
   return await runTx(async (tx) => {
     const store = await readFiscalYearStoreWith(tx, ownerId);
@@ -3820,7 +3988,7 @@ async function createAndTransferFiscalYear(ownerId, input) {
     if (input.switchActive ?? true) {
       nextStore.activeFiscalYear = input.targetFiscalYear;
     }
-    const allLedgerRows = await tx.select({ id: ledgers.id }).from(ledgers).where(eq5(ledgers.ownerId, ownerId));
+    const allLedgerRows = await tx.select({ id: ledgers.id }).from(ledgers).where(eq6(ledgers.ownerId, ownerId));
     const validLedgerIds = new Set(allLedgerRows.map((l) => l.id));
     const openingLines = [];
     for (const asset of preview.carriedAssets) {
@@ -3944,14 +4112,14 @@ function isWithinFyWindow(dateIso, window) {
 async function getPatientPackageProgressList(ownerId, patientId, fallbackStartDate, runner = db) {
   const [pkgItemRows, pkgRows, visitRows] = await Promise.all([
     runner.select().from(opdPatientItems).where(
-      and3(
-        eq5(opdPatientItems.ownerId, ownerId),
-        eq5(opdPatientItems.patientId, patientId),
-        eq5(opdPatientItems.itemType, "package")
+      and4(
+        eq6(opdPatientItems.ownerId, ownerId),
+        eq6(opdPatientItems.patientId, patientId),
+        eq6(opdPatientItems.itemType, "package")
       )
     ).orderBy(asc3(opdPatientItems.createdAt)),
-    runner.select().from(opdPackages).where(eq5(opdPackages.ownerId, ownerId)),
-    runner.select().from(opdVisits).where(and3(eq5(opdVisits.ownerId, ownerId), eq5(opdVisits.patientId, patientId))).orderBy(asc3(opdVisits.visitAt))
+    runner.select().from(opdPackages).where(eq6(opdPackages.ownerId, ownerId)),
+    runner.select().from(opdVisits).where(and4(eq6(opdVisits.ownerId, ownerId), eq6(opdVisits.patientId, patientId))).orderBy(asc3(opdVisits.visitAt))
   ]);
   const pkgById = new Map(pkgRows.map((p) => [p.id, p]));
   const visitById = new Map(visitRows.map((v) => [v.id, v]));
@@ -4044,13 +4212,13 @@ async function assertPackageBillingAllowed(ownerId, patientId, fallbackStartDate
 }
 async function getSettings(ownerId) {
   await db.insert(settings).values({ ownerId }).onConflictDoNothing();
-  const [row] = await db.select().from(settings).where(eq5(settings.ownerId, ownerId)).limit(1);
+  const [row] = await db.select().from(settings).where(eq6(settings.ownerId, ownerId)).limit(1);
   return row;
 }
 async function saveSettings(ownerId, input) {
   return await runTx(async (tx) => {
     await tx.insert(settings).values({ ownerId }).onConflictDoNothing();
-    const [current] = await tx.select().from(settings).where(eq5(settings.ownerId, ownerId)).limit(1);
+    const [current] = await tx.select().from(settings).where(eq6(settings.ownerId, ownerId)).limit(1);
     const existingNotes = current?.notes;
     const fyStore = extractFyStoreFromText(existingNotes);
     const nextNotes = fyStore ? embedFyStoreInText(existingNotes, fyStore) : existingNotes ?? null;
@@ -4074,7 +4242,7 @@ async function saveSettings(ownerId, input) {
         updatedAt: /* @__PURE__ */ new Date()
       }
     });
-    const [updated] = await tx.select().from(settings).where(eq5(settings.ownerId, ownerId)).limit(1);
+    const [updated] = await tx.select().from(settings).where(eq6(settings.ownerId, ownerId)).limit(1);
     return updated;
   }, ownerId);
 }
@@ -4092,7 +4260,7 @@ function resolveAdmissionRoomType(roomType, bedWard) {
   return "non_ac";
 }
 async function allocateNextPatientCode(ownerId, runner) {
-  const rows = await runner.select({ code: patients.code }).from(patients).where(eq5(patients.ownerId, ownerId));
+  const rows = await runner.select({ code: patients.code }).from(patients).where(eq6(patients.ownerId, ownerId));
   return allocateNextFormattedCode(
     rows.map((r) => r.code),
     "PT",
@@ -4100,7 +4268,7 @@ async function allocateNextPatientCode(ownerId, runner) {
   );
 }
 async function allocateNextBillNo(ownerId, runner) {
-  const rows = await runner.select({ billNo: bills.billNo }).from(bills).where(eq5(bills.ownerId, ownerId));
+  const rows = await runner.select({ billNo: bills.billNo }).from(bills).where(eq6(bills.ownerId, ownerId));
   return allocateNextFormattedCode(
     rows.map((r) => r.billNo),
     "INV",
@@ -4112,16 +4280,16 @@ async function allocateNextAdvanceReceiptNo(ownerId, runner) {
     receiptNo: receipts.receiptNo,
     isAdvance: receipts.isAdvance,
     billId: receipts.billId
-  }).from(receipts).where(eq5(receipts.ownerId, ownerId));
+  }).from(receipts).where(eq6(receipts.ownerId, ownerId));
   const advanceReceiptNos = rows.filter((r) => Boolean(r.isAdvance) || !r.billId).map((r) => r.receiptNo);
   return allocateNextFormattedCode(advanceReceiptNos, "REC", 3);
 }
 async function listUnbilledOpdItemsWith(exec, ownerId, patientId) {
   const rows = await exec.select().from(opdPatientItems).where(
-    and3(
-      eq5(opdPatientItems.ownerId, ownerId),
-      eq5(opdPatientItems.patientId, patientId),
-      isNull2(opdPatientItems.billId)
+    and4(
+      eq6(opdPatientItems.ownerId, ownerId),
+      eq6(opdPatientItems.patientId, patientId),
+      isNull3(opdPatientItems.billId)
     )
   ).orderBy(asc3(opdPatientItems.createdAt));
   const merged = /* @__PURE__ */ new Map();
@@ -4153,7 +4321,7 @@ async function listUnbilledOpdItemsWith(exec, ownerId, patientId) {
   return [...merged.values()];
 }
 async function listPatients(ownerId, opts = {}) {
-  const clauses = [eq5(patients.ownerId, ownerId)];
+  const clauses = [eq6(patients.ownerId, ownerId)];
   const q = opts.search?.trim();
   if (q) {
     const like = `%${q}%`;
@@ -4165,17 +4333,17 @@ async function listPatients(ownerId, opts = {}) {
     );
     if (searchClause) clauses.push(searchClause);
   }
-  const rows = await db.select().from(patients).where(and3(...clauses)).orderBy(desc3(patients.updatedAt));
+  const rows = await db.select().from(patients).where(and4(...clauses)).orderBy(desc3(patients.updatedAt));
   if (rows.length === 0) return [];
   const [admRows, billRows, receiptRows, opdRows, opdItemRows] = await Promise.all([
-    db.select().from(admissions).where(and3(eq5(admissions.ownerId, ownerId), eq5(admissions.status, "active"))),
-    db.select().from(bills).where(eq5(bills.ownerId, ownerId)),
-    db.select().from(receipts).where(eq5(receipts.ownerId, ownerId)),
-    db.select().from(opdVisits).where(eq5(opdVisits.ownerId, ownerId)),
+    db.select().from(admissions).where(and4(eq6(admissions.ownerId, ownerId), eq6(admissions.status, "active"))),
+    db.select().from(bills).where(eq6(bills.ownerId, ownerId)),
+    db.select().from(receipts).where(eq6(receipts.ownerId, ownerId)),
+    db.select().from(opdVisits).where(eq6(opdVisits.ownerId, ownerId)),
     db.select({
       patientId: opdPatientItems.patientId,
       billId: opdPatientItems.billId
-    }).from(opdPatientItems).where(eq5(opdPatientItems.ownerId, ownerId))
+    }).from(opdPatientItems).where(eq6(opdPatientItems.ownerId, ownerId))
   ]);
   const admByPatient = new Map(admRows.map((a) => [a.patientId, a]));
   const unbilledOpdPatients = new Set(
@@ -4245,19 +4413,19 @@ async function listPatients(ownerId, opts = {}) {
   return mapped;
 }
 async function getPatient(ownerId, patientId) {
-  const [row] = await db.select().from(patients).where(and3(eq5(patients.id, patientId), eq5(patients.ownerId, ownerId))).limit(1);
+  const [row] = await db.select().from(patients).where(and4(eq6(patients.id, patientId), eq6(patients.ownerId, ownerId))).limit(1);
   return row ?? null;
 }
 async function getPatientDetail(ownerId, patientId) {
   const patient = await getPatient(ownerId, patientId);
   if (!patient) return null;
   const [admRows, opdRows, opdItemRows, pkgRows, billRows, receiptRows, s] = await Promise.all([
-    db.select().from(admissions).where(and3(eq5(admissions.ownerId, ownerId), eq5(admissions.patientId, patientId))).orderBy(desc3(admissions.admittedAt)),
-    db.select().from(opdVisits).where(and3(eq5(opdVisits.ownerId, ownerId), eq5(opdVisits.patientId, patientId))).orderBy(asc3(opdVisits.visitAt)),
-    db.select().from(opdPatientItems).where(and3(eq5(opdPatientItems.ownerId, ownerId), eq5(opdPatientItems.patientId, patientId))).orderBy(asc3(opdPatientItems.createdAt)),
-    db.select().from(opdPackages).where(eq5(opdPackages.ownerId, ownerId)),
-    db.select().from(bills).where(and3(eq5(bills.ownerId, ownerId), eq5(bills.patientId, patientId))).orderBy(desc3(bills.issuedAt)),
-    db.select().from(receipts).where(and3(eq5(receipts.ownerId, ownerId), eq5(receipts.patientId, patientId))).orderBy(desc3(receipts.receivedAt)),
+    db.select().from(admissions).where(and4(eq6(admissions.ownerId, ownerId), eq6(admissions.patientId, patientId))).orderBy(desc3(admissions.admittedAt)),
+    db.select().from(opdVisits).where(and4(eq6(opdVisits.ownerId, ownerId), eq6(opdVisits.patientId, patientId))).orderBy(asc3(opdVisits.visitAt)),
+    db.select().from(opdPatientItems).where(and4(eq6(opdPatientItems.ownerId, ownerId), eq6(opdPatientItems.patientId, patientId))).orderBy(asc3(opdPatientItems.createdAt)),
+    db.select().from(opdPackages).where(eq6(opdPackages.ownerId, ownerId)),
+    db.select().from(bills).where(and4(eq6(bills.ownerId, ownerId), eq6(bills.patientId, patientId))).orderBy(desc3(bills.issuedAt)),
+    db.select().from(receipts).where(and4(eq6(receipts.ownerId, ownerId), eq6(receipts.patientId, patientId))).orderBy(desc3(receipts.receivedAt)),
     getSettings(ownerId)
   ]);
   const hasActiveAdmission = admRows.some((a) => a.status === "active");
@@ -4273,7 +4441,7 @@ async function getPatientDetail(ownerId, patientId) {
     hasAnyBill
   });
   if (patient.stage !== effectiveStage) {
-    await db.update(patients).set({ stage: effectiveStage, updatedAt: /* @__PURE__ */ new Date() }).where(and3(eq5(patients.id, patient.id), eq5(patients.ownerId, ownerId)));
+    await db.update(patients).set({ stage: effectiveStage, updatedAt: /* @__PURE__ */ new Date() }).where(and4(eq6(patients.id, patient.id), eq6(patients.ownerId, ownerId)));
   }
   const paidByBill = /* @__PURE__ */ new Map();
   for (const r of receiptRows) {
@@ -4466,11 +4634,11 @@ async function getPatientDetail(ownerId, patientId) {
 }
 async function getPackageReport(ownerId) {
   const [patientRows, pkgItemRows, pkgRows, opdRows, billRows] = await Promise.all([
-    db.select().from(patients).where(eq5(patients.ownerId, ownerId)),
-    db.select().from(opdPatientItems).where(and3(eq5(opdPatientItems.ownerId, ownerId), eq5(opdPatientItems.itemType, "package"))).orderBy(asc3(opdPatientItems.createdAt)),
-    db.select().from(opdPackages).where(eq5(opdPackages.ownerId, ownerId)),
-    db.select().from(opdVisits).where(and3(eq5(opdVisits.ownerId, ownerId))).orderBy(asc3(opdVisits.visitAt)),
-    db.select().from(bills).where(eq5(bills.ownerId, ownerId))
+    db.select().from(patients).where(eq6(patients.ownerId, ownerId)),
+    db.select().from(opdPatientItems).where(and4(eq6(opdPatientItems.ownerId, ownerId), eq6(opdPatientItems.itemType, "package"))).orderBy(asc3(opdPatientItems.createdAt)),
+    db.select().from(opdPackages).where(eq6(opdPackages.ownerId, ownerId)),
+    db.select().from(opdVisits).where(and4(eq6(opdVisits.ownerId, ownerId))).orderBy(asc3(opdVisits.visitAt)),
+    db.select().from(bills).where(eq6(bills.ownerId, ownerId))
   ]);
   const patientById = new Map(patientRows.map((p) => [p.id, p]));
   const pkgById = new Map(pkgRows.map((pkg) => [pkg.id, pkg]));
@@ -4608,29 +4776,29 @@ async function updatePatient(ownerId, patientId, input) {
   if (input.address !== void 0) patch.address = input.address;
   if (input.complaint !== void 0) patch.complaint = input.complaint;
   if (input.notes !== void 0) patch.notes = input.notes;
-  const [row] = await db.update(patients).set(patch).where(and3(eq5(patients.id, patientId), eq5(patients.ownerId, ownerId))).returning();
+  const [row] = await db.update(patients).set(patch).where(and4(eq6(patients.id, patientId), eq6(patients.ownerId, ownerId))).returning();
   return row ?? null;
 }
 async function deletePatient(ownerId, patientId) {
   return await runTx(async (tx) => {
-    const [patient] = await tx.select().from(patients).where(and3(eq5(patients.id, patientId), eq5(patients.ownerId, ownerId))).limit(1);
+    const [patient] = await tx.select().from(patients).where(and4(eq6(patients.id, patientId), eq6(patients.ownerId, ownerId))).limit(1);
     if (!patient) return null;
     const cleanName = patient.fullName.trim().toLowerCase();
     const cleanCode = patient.code.trim().toLowerCase();
     const [patientBills, patientReceipts, allProvisions, allSales] = await Promise.all([
-      tx.select({ id: bills.id }).from(bills).where(and3(eq5(bills.ownerId, ownerId), eq5(bills.patientId, patientId))),
-      tx.select({ id: receipts.id }).from(receipts).where(and3(eq5(receipts.ownerId, ownerId), eq5(receipts.patientId, patientId))),
+      tx.select({ id: bills.id }).from(bills).where(and4(eq6(bills.ownerId, ownerId), eq6(bills.patientId, patientId))),
+      tx.select({ id: receipts.id }).from(receipts).where(and4(eq6(receipts.ownerId, ownerId), eq6(receipts.patientId, patientId))),
       tx.select({
         id: provisionBills.id,
         patientId: provisionBills.patientId,
         customerCode: provisionBills.customerCode,
         customerName: provisionBills.customerName
-      }).from(provisionBills).where(eq5(provisionBills.ownerId, ownerId)),
+      }).from(provisionBills).where(eq6(provisionBills.ownerId, ownerId)),
       tx.select({
         id: salesBills.id,
         provisionBillId: salesBills.provisionBillId,
         customerName: salesBills.customerName
-      }).from(salesBills).where(eq5(salesBills.ownerId, ownerId))
+      }).from(salesBills).where(eq6(salesBills.ownerId, ownerId))
     ]);
     const matchingProvisionIds = new Set(
       allProvisions.filter(
@@ -4652,40 +4820,40 @@ async function deletePatient(ownerId, patientId) {
       await deleteEntryForWith(tx, ownerId, "sale_receipt", saleId);
     }
     if (matchingSaleIds.length > 0) {
-      await tx.delete(salesItems).where(and3(eq5(salesItems.ownerId, ownerId), inArray2(salesItems.salesId, matchingSaleIds)));
-      await tx.delete(salesBills).where(and3(eq5(salesBills.ownerId, ownerId), inArray2(salesBills.id, matchingSaleIds)));
+      await tx.delete(salesItems).where(and4(eq6(salesItems.ownerId, ownerId), inArray2(salesItems.salesId, matchingSaleIds)));
+      await tx.delete(salesBills).where(and4(eq6(salesBills.ownerId, ownerId), inArray2(salesBills.id, matchingSaleIds)));
     }
     if (provisionIdList.length > 0) {
       await tx.delete(provisionBillItems).where(
-        and3(
-          eq5(provisionBillItems.ownerId, ownerId),
+        and4(
+          eq6(provisionBillItems.ownerId, ownerId),
           inArray2(provisionBillItems.provisionBillId, provisionIdList)
         )
       );
       await tx.delete(provisionBills).where(
-        and3(
-          eq5(provisionBills.ownerId, ownerId),
+        and4(
+          eq6(provisionBills.ownerId, ownerId),
           inArray2(provisionBills.id, provisionIdList)
         )
       );
     }
-    await tx.delete(opdPatientItems).where(and3(eq5(opdPatientItems.ownerId, ownerId), eq5(opdPatientItems.patientId, patientId)));
-    const [deleted] = await tx.delete(patients).where(and3(eq5(patients.id, patientId), eq5(patients.ownerId, ownerId))).returning();
+    await tx.delete(opdPatientItems).where(and4(eq6(opdPatientItems.ownerId, ownerId), eq6(opdPatientItems.patientId, patientId)));
+    const [deleted] = await tx.delete(patients).where(and4(eq6(patients.id, patientId), eq6(patients.ownerId, ownerId))).returning();
     if (cleanName) {
-      const ownerLedgers = await tx.select({ id: ledgers.id, name: ledgers.name }).from(ledgers).where(eq5(ledgers.ownerId, ownerId));
+      const ownerLedgers = await tx.select({ id: ledgers.id, name: ledgers.name }).from(ledgers).where(eq6(ledgers.ownerId, ownerId));
       const partyLedger = ownerLedgers.find(
         (l) => l.name.trim().toLowerCase() === `customer - ${cleanName}` || l.name.trim().toLowerCase() === cleanName
       );
       if (partyLedger) {
         await deleteEntryForWith(tx, ownerId, "opening", partyLedger.id);
         const remainingLines = await tx.select({ id: journalLines.id }).from(journalLines).where(
-          and3(
-            eq5(journalLines.ownerId, ownerId),
-            eq5(journalLines.ledgerId, partyLedger.id)
+          and4(
+            eq6(journalLines.ownerId, ownerId),
+            eq6(journalLines.ledgerId, partyLedger.id)
           )
         ).limit(1);
         if (remainingLines.length === 0) {
-          await tx.delete(ledgers).where(and3(eq5(ledgers.id, partyLedger.id), eq5(ledgers.ownerId, ownerId)));
+          await tx.delete(ledgers).where(and4(eq6(ledgers.id, partyLedger.id), eq6(ledgers.ownerId, ownerId)));
         }
       }
     }
@@ -4693,7 +4861,7 @@ async function deletePatient(ownerId, patientId) {
   }, ownerId);
 }
 async function listOpdServices(ownerId) {
-  return db.select().from(opdServices).where(and3(eq5(opdServices.ownerId, ownerId), eq5(opdServices.isActive, true))).orderBy(asc3(opdServices.name));
+  return db.select().from(opdServices).where(and4(eq6(opdServices.ownerId, ownerId), eq6(opdServices.isActive, true))).orderBy(asc3(opdServices.name));
 }
 async function createOpdService(ownerId, input) {
   const cleanName = input.name.trim();
@@ -4716,18 +4884,18 @@ async function updateOpdService(ownerId, serviceId, input) {
   if (input.description !== void 0) patch.description = input.description;
   if (input.rate !== void 0) patch.rate = str2(Math.max(0, round2(input.rate)));
   if (Object.keys(patch).length === 0) {
-    const [existing] = await db.select().from(opdServices).where(and3(eq5(opdServices.id, serviceId), eq5(opdServices.ownerId, ownerId))).limit(1);
+    const [existing] = await db.select().from(opdServices).where(and4(eq6(opdServices.id, serviceId), eq6(opdServices.ownerId, ownerId))).limit(1);
     return existing ?? null;
   }
-  const [row] = await db.update(opdServices).set(patch).where(and3(eq5(opdServices.id, serviceId), eq5(opdServices.ownerId, ownerId))).returning();
+  const [row] = await db.update(opdServices).set(patch).where(and4(eq6(opdServices.id, serviceId), eq6(opdServices.ownerId, ownerId))).returning();
   return row ?? null;
 }
 async function deleteOpdService(ownerId, serviceId) {
-  const [row] = await db.update(opdServices).set({ isActive: false }).where(and3(eq5(opdServices.id, serviceId), eq5(opdServices.ownerId, ownerId))).returning();
+  const [row] = await db.update(opdServices).set({ isActive: false }).where(and4(eq6(opdServices.id, serviceId), eq6(opdServices.ownerId, ownerId))).returning();
   return row ?? null;
 }
 async function listOpdPackages(ownerId) {
-  return db.select().from(opdPackages).where(and3(eq5(opdPackages.ownerId, ownerId), eq5(opdPackages.isActive, true))).orderBy(asc3(opdPackages.sessionsIncluded), asc3(opdPackages.name));
+  return db.select().from(opdPackages).where(and4(eq6(opdPackages.ownerId, ownerId), eq6(opdPackages.isActive, true))).orderBy(asc3(opdPackages.sessionsIncluded), asc3(opdPackages.name));
 }
 async function createOpdPackage(ownerId, input) {
   const cleanName = input.name.trim();
@@ -4756,25 +4924,25 @@ async function updateOpdPackage(ownerId, packageId, input) {
     patch.price = str2(Math.max(0, round2(input.price)));
   }
   if (Object.keys(patch).length === 0) {
-    const [existing] = await db.select().from(opdPackages).where(and3(eq5(opdPackages.id, packageId), eq5(opdPackages.ownerId, ownerId))).limit(1);
+    const [existing] = await db.select().from(opdPackages).where(and4(eq6(opdPackages.id, packageId), eq6(opdPackages.ownerId, ownerId))).limit(1);
     return existing ?? null;
   }
-  const [row] = await db.update(opdPackages).set(patch).where(and3(eq5(opdPackages.id, packageId), eq5(opdPackages.ownerId, ownerId))).returning();
+  const [row] = await db.update(opdPackages).set(patch).where(and4(eq6(opdPackages.id, packageId), eq6(opdPackages.ownerId, ownerId))).returning();
   return row ?? null;
 }
 async function deleteOpdPackage(ownerId, packageId) {
   const [row] = await db.update(opdPackages).set({ isActive: false }).where(
-    and3(
-      eq5(opdPackages.id, packageId),
-      eq5(opdPackages.ownerId, ownerId),
-      eq5(opdPackages.isActive, true)
+    and4(
+      eq6(opdPackages.id, packageId),
+      eq6(opdPackages.ownerId, ownerId),
+      eq6(opdPackages.isActive, true)
     )
   ).returning();
   return row ?? null;
 }
 async function addOpdPatientItem(ownerId, input) {
   return await runTx(async (tx) => {
-    const [patient] = await tx.select().from(patients).where(and3(eq5(patients.id, input.patientId), eq5(patients.ownerId, ownerId))).for("update").limit(1);
+    const [patient] = await tx.select().from(patients).where(and4(eq6(patients.id, input.patientId), eq6(patients.ownerId, ownerId))).for("update").limit(1);
     if (!patient) return null;
     const qty = Math.max(1, Math.min(200, Math.floor(Number(input.quantity) || 1)));
     let itemName = "OPD Item";
@@ -4789,13 +4957,13 @@ async function addOpdPatientItem(ownerId, input) {
         patient.registeredAt,
         tx
       );
-      const [pkg] = await tx.select().from(opdPackages).where(and3(eq5(opdPackages.id, input.packageId), eq5(opdPackages.ownerId, ownerId))).limit(1);
+      const [pkg] = await tx.select().from(opdPackages).where(and4(eq6(opdPackages.id, input.packageId), eq6(opdPackages.ownerId, ownerId))).limit(1);
       if (!pkg) return null;
       itemName = `${pkg.name} (${pkg.sessionsIncluded}d)`;
       if (input.customUnitPrice === void 0) unitPrice = num2(pkg.price);
     } else {
       if (!input.serviceId) throw new Error("Select an OPD service.");
-      const [svc] = await tx.select().from(opdServices).where(and3(eq5(opdServices.id, input.serviceId), eq5(opdServices.ownerId, ownerId))).limit(1);
+      const [svc] = await tx.select().from(opdServices).where(and4(eq6(opdServices.id, input.serviceId), eq6(opdServices.ownerId, ownerId))).limit(1);
       if (!svc) return null;
       itemName = svc.name;
       if (input.customUnitPrice === void 0) unitPrice = num2(svc.rate);
@@ -4822,32 +4990,32 @@ async function listUnbilledOpdItems(ownerId, patientId) {
 }
 async function removeOpdPatientItem(ownerId, itemId) {
   return await runTx(async (tx) => {
-    const [target] = await tx.select().from(opdPatientItems).where(and3(eq5(opdPatientItems.id, itemId), eq5(opdPatientItems.ownerId, ownerId))).limit(1);
+    const [target] = await tx.select().from(opdPatientItems).where(and4(eq6(opdPatientItems.id, itemId), eq6(opdPatientItems.ownerId, ownerId))).limit(1);
     if (!target) return false;
     if (!target.billId) {
       await tx.delete(opdPatientItems).where(
-        and3(
-          eq5(opdPatientItems.ownerId, ownerId),
-          eq5(opdPatientItems.patientId, target.patientId),
-          eq5(opdPatientItems.itemName, target.itemName),
-          isNull2(opdPatientItems.billId)
+        and4(
+          eq6(opdPatientItems.ownerId, ownerId),
+          eq6(opdPatientItems.patientId, target.patientId),
+          eq6(opdPatientItems.itemName, target.itemName),
+          isNull3(opdPatientItems.billId)
         )
       );
       return true;
     }
-    const [row] = await tx.delete(opdPatientItems).where(and3(eq5(opdPatientItems.id, itemId), eq5(opdPatientItems.ownerId, ownerId))).returning();
+    const [row] = await tx.delete(opdPatientItems).where(and4(eq6(opdPatientItems.id, itemId), eq6(opdPatientItems.ownerId, ownerId))).returning();
     return Boolean(row);
   }, ownerId);
 }
 async function sendToOpd(ownerId, patientId, input) {
   return await runTx(async (tx) => {
-    const [patient] = await tx.select().from(patients).where(and3(eq5(patients.id, patientId), eq5(patients.ownerId, ownerId))).for("update").limit(1);
+    const [patient] = await tx.select().from(patients).where(and4(eq6(patients.id, patientId), eq6(patients.ownerId, ownerId))).for("update").limit(1);
     if (!patient) return null;
     const [activeAdm] = await tx.select({ id: admissions.id }).from(admissions).where(
-      and3(
-        eq5(admissions.ownerId, ownerId),
-        eq5(admissions.patientId, patientId),
-        eq5(admissions.status, "active")
+      and4(
+        eq6(admissions.ownerId, ownerId),
+        eq6(admissions.patientId, patientId),
+        eq6(admissions.status, "active")
       )
     ).limit(1);
     const currentStage = normalizeStage(patient.stage, Boolean(activeAdm));
@@ -4879,7 +5047,7 @@ async function sendToOpd(ownerId, patientId, input) {
     let packageSessions = input.sessionsPlanned ?? null;
     let selectedPkg;
     if (resolvedPackageId) {
-      const [pkg] = await tx.select().from(opdPackages).where(and3(eq5(opdPackages.id, resolvedPackageId), eq5(opdPackages.ownerId, ownerId))).limit(1);
+      const [pkg] = await tx.select().from(opdPackages).where(and4(eq6(opdPackages.id, resolvedPackageId), eq6(opdPackages.ownerId, ownerId))).limit(1);
       if (!pkg) {
         throw new Error("Selected OPD package was not found.");
       }
@@ -4892,9 +5060,9 @@ async function sendToOpd(ownerId, patientId, input) {
     if (input.serviceIds && input.serviceIds.length > 0) {
       const uniqueIds = [...new Set(input.serviceIds)];
       const svcRows = await tx.select().from(opdServices).where(
-        and3(
-          eq5(opdServices.ownerId, ownerId),
-          eq5(opdServices.isActive, true),
+        and4(
+          eq6(opdServices.ownerId, ownerId),
+          eq6(opdServices.isActive, true),
           inArray2(opdServices.id, uniqueIds)
         )
       );
@@ -4951,7 +5119,7 @@ async function sendToOpd(ownerId, patientId, input) {
       });
     }
     if (patient.stage !== nextStage) {
-      await tx.update(patients).set({ stage: nextStage, updatedAt: /* @__PURE__ */ new Date() }).where(and3(eq5(patients.id, patientId), eq5(patients.ownerId, ownerId)));
+      await tx.update(patients).set({ stage: nextStage, updatedAt: /* @__PURE__ */ new Date() }).where(and4(eq6(patients.id, patientId), eq6(patients.ownerId, ownerId)));
     }
     return {
       ...visit,
@@ -4966,7 +5134,7 @@ async function applyAdvanceReceiptsToBillWith(exec, ownerId, patientId, billId, 
   if (remainingToApply <= 0) {
     return { advanceApplied: 0, applied };
   }
-  const allPatientReceipts = await exec.select().from(receipts).where(and3(eq5(receipts.ownerId, ownerId), eq5(receipts.patientId, patientId))).orderBy(asc3(receipts.receivedAt), asc3(receipts.createdAt)).for("update");
+  const allPatientReceipts = await exec.select().from(receipts).where(and4(eq6(receipts.ownerId, ownerId), eq6(receipts.patientId, patientId))).orderBy(asc3(receipts.receivedAt), asc3(receipts.createdAt)).for("update");
   const unallocated = allPatientReceipts.filter((r) => !r.billId);
   for (let i = 0; i < unallocated.length && remainingToApply > 0; i++) {
     const adv = unallocated[i];
@@ -4979,10 +5147,10 @@ async function applyAdvanceReceiptsToBillWith(exec, ownerId, patientId, billId, 
         isAdvance: false,
         notes: adv.notes ? `${adv.notes} (applied to bill)` : "Advance applied to bill"
       }).where(
-        and3(
-          eq5(receipts.id, adv.id),
-          eq5(receipts.ownerId, ownerId),
-          isNull2(receipts.billId)
+        and4(
+          eq6(receipts.id, adv.id),
+          eq6(receipts.ownerId, ownerId),
+          isNull3(receipts.billId)
         )
       ).returning({ id: receipts.id });
       if (!claimed) continue;
@@ -5002,10 +5170,10 @@ async function applyAdvanceReceiptsToBillWith(exec, ownerId, patientId, billId, 
         amount: str2(usedPortion),
         notes: adv.notes ? `${adv.notes} (partial advance applied)` : "Partial advance applied"
       }).where(
-        and3(
-          eq5(receipts.id, adv.id),
-          eq5(receipts.ownerId, ownerId),
-          isNull2(receipts.billId)
+        and4(
+          eq6(receipts.id, adv.id),
+          eq6(receipts.ownerId, ownerId),
+          isNull3(receipts.billId)
         )
       ).returning({ id: receipts.id });
       if (!claimed) continue;
@@ -5037,7 +5205,7 @@ async function applyAdvanceReceiptsToBillWith(exec, ownerId, patientId, billId, 
 }
 async function createOpdBill(ownerId, input) {
   return await runTx(async (tx) => {
-    const [patient] = await tx.select().from(patients).where(and3(eq5(patients.id, input.patientId), eq5(patients.ownerId, ownerId))).for("update").limit(1);
+    const [patient] = await tx.select().from(patients).where(and4(eq6(patients.id, input.patientId), eq6(patients.ownerId, ownerId))).for("update").limit(1);
     if (!patient) return null;
     await assertPackageBillingAllowed(
       ownerId,
@@ -5046,14 +5214,14 @@ async function createOpdBill(ownerId, input) {
       tx
     );
     const [activeAdm] = await tx.select({ id: admissions.id }).from(admissions).where(
-      and3(
-        eq5(admissions.ownerId, ownerId),
-        eq5(admissions.patientId, input.patientId),
-        eq5(admissions.status, "active")
+      and4(
+        eq6(admissions.ownerId, ownerId),
+        eq6(admissions.patientId, input.patientId),
+        eq6(admissions.status, "active")
       )
     ).limit(1);
     const [visitRows, unbilledItems] = await Promise.all([
-      tx.select().from(opdVisits).where(and3(eq5(opdVisits.ownerId, ownerId), eq5(opdVisits.patientId, input.patientId))).orderBy(desc3(opdVisits.visitAt)),
+      tx.select().from(opdVisits).where(and4(eq6(opdVisits.ownerId, ownerId), eq6(opdVisits.patientId, input.patientId))).orderBy(desc3(opdVisits.visitAt)),
       listUnbilledOpdItemsWith(tx, ownerId, input.patientId)
     ]);
     const targetVisit = (input.opdVisitId ? visitRows.find((v) => v.id === input.opdVisitId) : void 0) ?? visitRows[0];
@@ -5102,7 +5270,7 @@ async function createOpdBill(ownerId, input) {
       discount
     });
     const billNo = await allocateNextBillNo(ownerId, tx);
-    const billId = crypto2.randomUUID();
+    const billId = crypto3.randomUUID();
     const issuedAt = (/* @__PURE__ */ new Date()).toISOString();
     const itemIds = unbilledItems.flatMap(
       (i) => "mergedIds" in i && Array.isArray(i.mergedIds) ? i.mergedIds : [i.id]
@@ -5131,15 +5299,15 @@ async function createOpdBill(ownerId, input) {
     }).returning();
     if (itemIds.length > 0) {
       await tx.update(opdPatientItems).set({ billId: insertedBill.id }).where(
-        and3(
-          eq5(opdPatientItems.ownerId, ownerId),
+        and4(
+          eq6(opdPatientItems.ownerId, ownerId),
           inArray2(opdPatientItems.id, itemIds),
-          isNull2(opdPatientItems.billId)
+          isNull3(opdPatientItems.billId)
         )
       );
     }
     if (shouldMoveToDischarged && patient.stage !== resultingStage) {
-      await tx.update(patients).set({ stage: resultingStage, updatedAt: /* @__PURE__ */ new Date() }).where(and3(eq5(patients.id, input.patientId), eq5(patients.ownerId, ownerId)));
+      await tx.update(patients).set({ stage: resultingStage, updatedAt: /* @__PURE__ */ new Date() }).where(and4(eq6(patients.id, input.patientId), eq6(patients.ownerId, ownerId)));
     }
     const adv = await applyAdvanceReceiptsToBillWith(
       tx,
@@ -5178,7 +5346,7 @@ async function createOpdBill(ownerId, input) {
 }
 async function admitToIpd(ownerId, patientId, input) {
   return await runTx(async (tx) => {
-    const [patient] = await tx.select().from(patients).where(and3(eq5(patients.id, patientId), eq5(patients.ownerId, ownerId))).for("update").limit(1);
+    const [patient] = await tx.select().from(patients).where(and4(eq6(patients.id, patientId), eq6(patients.ownerId, ownerId))).for("update").limit(1);
     if (!patient) return null;
     await assertNoActiveOpdPackageForAdmission(
       ownerId,
@@ -5187,10 +5355,10 @@ async function admitToIpd(ownerId, patientId, input) {
       tx
     );
     const existing = await tx.select().from(admissions).where(
-      and3(
-        eq5(admissions.ownerId, ownerId),
-        eq5(admissions.patientId, patientId),
-        eq5(admissions.status, "active")
+      and4(
+        eq6(admissions.ownerId, ownerId),
+        eq6(admissions.patientId, patientId),
+        eq6(admissions.status, "active")
       )
     ).for("update").limit(1);
     if (existing.length > 0) {
@@ -5214,13 +5382,13 @@ async function admitToIpd(ownerId, patientId, input) {
       admittingNotes: finalAdmittingNotes,
       status: "active"
     }).returning();
-    await tx.update(patients).set({ stage: "ipd", updatedAt: /* @__PURE__ */ new Date() }).where(and3(eq5(patients.id, patientId), eq5(patients.ownerId, ownerId)));
+    await tx.update(patients).set({ stage: "ipd", updatedAt: /* @__PURE__ */ new Date() }).where(and4(eq6(patients.id, patientId), eq6(patients.ownerId, ownerId)));
     return adm;
   }, ownerId);
 }
 async function dischargeAndBill(ownerId, patientId, input) {
   return await runTx(async (tx) => {
-    const [patient] = await tx.select().from(patients).where(and3(eq5(patients.id, patientId), eq5(patients.ownerId, ownerId))).for("update").limit(1);
+    const [patient] = await tx.select().from(patients).where(and4(eq6(patients.id, patientId), eq6(patients.ownerId, ownerId))).for("update").limit(1);
     if (!patient) return { error: "not_found" };
     await assertPackageBillingAllowed(
       ownerId,
@@ -5229,10 +5397,10 @@ async function dischargeAndBill(ownerId, patientId, input) {
       tx
     );
     const [adm] = await tx.select().from(admissions).where(
-      and3(
-        eq5(admissions.ownerId, ownerId),
-        eq5(admissions.patientId, patientId),
-        eq5(admissions.status, "active")
+      and4(
+        eq6(admissions.ownerId, ownerId),
+        eq6(admissions.patientId, patientId),
+        eq6(admissions.status, "active")
       )
     ).for("update").limit(1);
     const dischargedAt = input.dischargedAt || todayISO();
@@ -5247,10 +5415,10 @@ async function dischargeAndBill(ownerId, patientId, input) {
           )
         )
       }).where(
-        and3(
-          eq5(admissions.id, adm.id),
-          eq5(admissions.ownerId, ownerId),
-          eq5(admissions.status, "active")
+        and4(
+          eq6(admissions.id, adm.id),
+          eq6(admissions.ownerId, ownerId),
+          eq6(admissions.status, "active")
         )
       ).returning({ id: admissions.id });
       if (!closedAdm) {
@@ -5258,7 +5426,7 @@ async function dischargeAndBill(ownerId, patientId, input) {
       }
     }
     const [opdRows, unbilledItems] = await Promise.all([
-      tx.select().from(opdVisits).where(and3(eq5(opdVisits.ownerId, ownerId), eq5(opdVisits.patientId, patientId))),
+      tx.select().from(opdVisits).where(and4(eq6(opdVisits.ownerId, ownerId), eq6(opdVisits.patientId, patientId))),
       listUnbilledOpdItemsWith(tx, ownerId, patientId)
     ]);
     const unbilledItemsTotal = round2(
@@ -5303,7 +5471,7 @@ async function dischargeAndBill(ownerId, patientId, input) {
       discount
     });
     const billNo = await allocateNextBillNo(ownerId, tx);
-    const billId = crypto2.randomUUID();
+    const billId = crypto3.randomUUID();
     const issuedAt = (/* @__PURE__ */ new Date()).toISOString();
     const itemIds = unbilledItems.flatMap(
       (i) => "mergedIds" in i && Array.isArray(i.mergedIds) ? i.mergedIds : [i.id]
@@ -5329,14 +5497,14 @@ async function dischargeAndBill(ownerId, patientId, input) {
     }).returning();
     if (itemIds.length > 0) {
       await tx.update(opdPatientItems).set({ billId: insertedBill.id }).where(
-        and3(
-          eq5(opdPatientItems.ownerId, ownerId),
+        and4(
+          eq6(opdPatientItems.ownerId, ownerId),
           inArray2(opdPatientItems.id, itemIds),
-          isNull2(opdPatientItems.billId)
+          isNull3(opdPatientItems.billId)
         )
       );
     }
-    await tx.update(patients).set({ stage: "discharged", updatedAt: /* @__PURE__ */ new Date() }).where(and3(eq5(patients.id, patientId), eq5(patients.ownerId, ownerId)));
+    await tx.update(patients).set({ stage: "discharged", updatedAt: /* @__PURE__ */ new Date() }).where(and4(eq6(patients.id, patientId), eq6(patients.ownerId, ownerId)));
     const adv = await applyAdvanceReceiptsToBillWith(
       tx,
       ownerId,
@@ -5370,9 +5538,9 @@ async function dischargeAndBill(ownerId, patientId, input) {
 }
 async function listBills(ownerId) {
   const [rows, receiptRows, patientRows] = await Promise.all([
-    db.select().from(bills).where(eq5(bills.ownerId, ownerId)).orderBy(desc3(bills.issuedAt)),
-    db.select().from(receipts).where(eq5(receipts.ownerId, ownerId)),
-    db.select().from(patients).where(eq5(patients.ownerId, ownerId))
+    db.select().from(bills).where(eq6(bills.ownerId, ownerId)).orderBy(desc3(bills.issuedAt)),
+    db.select().from(receipts).where(eq6(receipts.ownerId, ownerId)),
+    db.select().from(patients).where(eq6(patients.ownerId, ownerId))
   ]);
   const byId = new Map(patientRows.map((p) => [p.id, p]));
   const paid = /* @__PURE__ */ new Map();
@@ -5401,13 +5569,13 @@ async function listBills(ownerId) {
   });
 }
 async function getBill(ownerId, billId) {
-  const [b] = await db.select().from(bills).where(and3(eq5(bills.id, billId), eq5(bills.ownerId, ownerId))).limit(1);
+  const [b] = await db.select().from(bills).where(and4(eq6(bills.id, billId), eq6(bills.ownerId, ownerId))).limit(1);
   if (!b) return null;
   const [[p], receiptRows, opdItemRows, opdVisitRows, s] = await Promise.all([
-    db.select().from(patients).where(and3(eq5(patients.id, b.patientId), eq5(patients.ownerId, ownerId))).limit(1),
-    db.select().from(receipts).where(and3(eq5(receipts.billId, billId), eq5(receipts.ownerId, ownerId))).orderBy(desc3(receipts.receivedAt)),
-    db.select().from(opdPatientItems).where(and3(eq5(opdPatientItems.billId, billId), eq5(opdPatientItems.ownerId, ownerId))).orderBy(asc3(opdPatientItems.createdAt)),
-    db.select().from(opdVisits).where(and3(eq5(opdVisits.patientId, b.patientId), eq5(opdVisits.ownerId, ownerId))).orderBy(desc3(opdVisits.visitAt)),
+    db.select().from(patients).where(and4(eq6(patients.id, b.patientId), eq6(patients.ownerId, ownerId))).limit(1),
+    db.select().from(receipts).where(and4(eq6(receipts.billId, billId), eq6(receipts.ownerId, ownerId))).orderBy(desc3(receipts.receivedAt)),
+    db.select().from(opdPatientItems).where(and4(eq6(opdPatientItems.billId, billId), eq6(opdPatientItems.ownerId, ownerId))).orderBy(asc3(opdPatientItems.createdAt)),
+    db.select().from(opdVisits).where(and4(eq6(opdVisits.patientId, b.patientId), eq6(opdVisits.ownerId, ownerId))).orderBy(desc3(opdVisits.visitAt)),
     getSettings(ownerId)
   ]);
   const paid = round2(receiptRows.reduce((sum, r) => sum + num2(r.amount), 0));
@@ -5493,9 +5661,9 @@ async function addReceipt(ownerId, input) {
     throw new Error("Receipt amount must be greater than zero.");
   }
   return await runTx(async (tx) => {
-    const [bill] = await tx.select().from(bills).where(and3(eq5(bills.id, input.billId), eq5(bills.ownerId, ownerId))).for("update").limit(1);
+    const [bill] = await tx.select().from(bills).where(and4(eq6(bills.id, input.billId), eq6(bills.ownerId, ownerId))).for("update").limit(1);
     if (!bill) return null;
-    const existingBillReceipts = await tx.select({ amount: receipts.amount }).from(receipts).where(and3(eq5(receipts.billId, bill.id), eq5(receipts.ownerId, ownerId)));
+    const existingBillReceipts = await tx.select({ amount: receipts.amount }).from(receipts).where(and4(eq6(receipts.billId, bill.id), eq6(receipts.ownerId, ownerId)));
     const totalBill = round2(num2(bill.total));
     const currentPaid = round2(existingBillReceipts.reduce((s, r) => s + num2(r.amount), 0));
     const remainingDue = dueOf(totalBill, currentPaid);
@@ -5516,7 +5684,7 @@ async function addReceipt(ownerId, input) {
       notes: input.notes ?? null,
       receivedAt: input.receivedAt ? new Date(input.receivedAt) : /* @__PURE__ */ new Date()
     }).returning();
-    const [p] = await tx.select({ fullName: patients.fullName }).from(patients).where(and3(eq5(patients.id, bill.patientId), eq5(patients.ownerId, ownerId))).limit(1);
+    const [p] = await tx.select({ fullName: patients.fullName }).from(patients).where(and4(eq6(patients.id, bill.patientId), eq6(patients.ownerId, ownerId))).limit(1);
     await postReceipt(
       ownerId,
       {
@@ -5538,7 +5706,7 @@ async function addAdvanceReceipt(ownerId, input) {
     throw new Error("Advance receipt amount must be greater than zero.");
   }
   return await runTx(async (tx) => {
-    const [patient] = await tx.select().from(patients).where(and3(eq5(patients.id, input.patientId), eq5(patients.ownerId, ownerId))).for("update").limit(1);
+    const [patient] = await tx.select().from(patients).where(and4(eq6(patients.id, input.patientId), eq6(patients.ownerId, ownerId))).for("update").limit(1);
     if (!patient) return null;
     const receiptNo = await allocateNextAdvanceReceiptNo(ownerId, tx);
     const receivedAtDate = input.receivedAt ? new Date(input.receivedAt) : /* @__PURE__ */ new Date();
@@ -5571,7 +5739,7 @@ async function addAdvanceReceipt(ownerId, input) {
 }
 async function removeReceipt(ownerId, receiptId) {
   return await runTx(async (tx) => {
-    const [row] = await tx.delete(receipts).where(and3(eq5(receipts.id, receiptId), eq5(receipts.ownerId, ownerId))).returning();
+    const [row] = await tx.delete(receipts).where(and4(eq6(receipts.id, receiptId), eq6(receipts.ownerId, ownerId))).returning();
     if (!row) return null;
     await deleteEntryForWith(tx, ownerId, "receipt", receiptId);
     return row;
@@ -5579,15 +5747,15 @@ async function removeReceipt(ownerId, receiptId) {
 }
 async function listExpenses(ownerId, from, to) {
   const fyWindow = await getActiveFyWindow(ownerId);
-  const clauses = [eq5(expenses.ownerId, ownerId)];
+  const clauses = [eq6(expenses.ownerId, ownerId)];
   const effectiveFrom = from && from > fyWindow.startDateAd ? from : fyWindow.startDateAd;
-  clauses.push(sql3`${expenses.spentAt} >= ${effectiveFrom}`);
+  clauses.push(sql4`${expenses.spentAt} >= ${effectiveFrom}`);
   if (to) {
-    clauses.push(sql3`${expenses.spentAt} <= ${to}`);
+    clauses.push(sql4`${expenses.spentAt} <= ${to}`);
   } else if (fyWindow.endDateAd) {
-    clauses.push(sql3`${expenses.spentAt} < ${fyWindow.endDateAd}`);
+    clauses.push(sql4`${expenses.spentAt} < ${fyWindow.endDateAd}`);
   }
-  const rows = await db.select().from(expenses).where(and3(...clauses)).orderBy(desc3(expenses.spentAt), desc3(expenses.createdAt));
+  const rows = await db.select().from(expenses).where(and4(...clauses)).orderBy(desc3(expenses.spentAt), desc3(expenses.createdAt));
   return rows.map((e) => ({
     id: e.id,
     spentAt: e.spentAt,
@@ -5633,7 +5801,7 @@ async function createExpense(ownerId, input) {
 }
 async function removeExpense(ownerId, id) {
   return await runTx(async (tx) => {
-    const [row] = await tx.delete(expenses).where(and3(eq5(expenses.id, id), eq5(expenses.ownerId, ownerId))).returning();
+    const [row] = await tx.delete(expenses).where(and4(eq6(expenses.id, id), eq6(expenses.ownerId, ownerId))).returning();
     if (!row) return null;
     await deleteEntryForWith(tx, ownerId, "expense", id);
     return row;
@@ -5642,20 +5810,20 @@ async function removeExpense(ownerId, id) {
 async function removeAllExpenses(ownerId, opts) {
   const fyWindow = opts?.allFiscalYears ? null : await getActiveFyWindow(ownerId);
   return await runTx(async (tx) => {
-    const clauses = [eq5(expenses.ownerId, ownerId)];
+    const clauses = [eq6(expenses.ownerId, ownerId)];
     if (fyWindow) {
       const effectiveFrom = opts?.from && opts.from > fyWindow.startDateAd ? opts.from : fyWindow.startDateAd;
-      clauses.push(sql3`${expenses.spentAt} >= ${effectiveFrom}`);
+      clauses.push(sql4`${expenses.spentAt} >= ${effectiveFrom}`);
       if (opts?.to) {
-        clauses.push(sql3`${expenses.spentAt} <= ${opts.to}`);
+        clauses.push(sql4`${expenses.spentAt} <= ${opts.to}`);
       } else if (fyWindow.endDateAd) {
-        clauses.push(sql3`${expenses.spentAt} < ${fyWindow.endDateAd}`);
+        clauses.push(sql4`${expenses.spentAt} < ${fyWindow.endDateAd}`);
       }
     } else {
-      if (opts?.from) clauses.push(sql3`${expenses.spentAt} >= ${opts.from}`);
-      if (opts?.to) clauses.push(sql3`${expenses.spentAt} <= ${opts.to}`);
+      if (opts?.from) clauses.push(sql4`${expenses.spentAt} >= ${opts.from}`);
+      if (opts?.to) clauses.push(sql4`${expenses.spentAt} <= ${opts.to}`);
     }
-    const deletedRows = await tx.delete(expenses).where(and3(...clauses)).returning({ id: expenses.id, amount: expenses.amount });
+    const deletedRows = await tx.delete(expenses).where(and4(...clauses)).returning({ id: expenses.id, amount: expenses.amount });
     for (const row of deletedRows) {
       await deleteEntryForWith(tx, ownerId, "expense", row.id);
     }
@@ -5671,9 +5839,9 @@ async function removeAllExpenses(ownerId, opts) {
 var monthKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 async function accountingSummary(ownerId) {
   const [receiptRowsAll, expenseRowsAll, billRowsAll, fyWindow] = await Promise.all([
-    db.select().from(receipts).where(eq5(receipts.ownerId, ownerId)).orderBy(asc3(receipts.receivedAt)),
-    db.select().from(expenses).where(eq5(expenses.ownerId, ownerId)).orderBy(asc3(expenses.spentAt)),
-    db.select().from(bills).where(eq5(bills.ownerId, ownerId)),
+    db.select().from(receipts).where(eq6(receipts.ownerId, ownerId)).orderBy(asc3(receipts.receivedAt)),
+    db.select().from(expenses).where(eq6(expenses.ownerId, ownerId)).orderBy(asc3(expenses.spentAt)),
+    db.select().from(bills).where(eq6(bills.ownerId, ownerId)),
     getActiveFyWindow(ownerId)
   ]);
   const receiptRows = receiptRowsAll.filter(
@@ -5741,11 +5909,11 @@ async function accountingSummary(ownerId) {
 }
 async function getClinicReport(ownerId, period = "all") {
   const [billRowsAll, receiptRowsAll, admRows, patientRows, opdItemRows, fyWindow] = await Promise.all([
-    db.select().from(bills).where(eq5(bills.ownerId, ownerId)),
-    db.select().from(receipts).where(eq5(receipts.ownerId, ownerId)),
-    db.select().from(admissions).where(eq5(admissions.ownerId, ownerId)),
-    db.select().from(patients).where(eq5(patients.ownerId, ownerId)),
-    db.select().from(opdPatientItems).where(eq5(opdPatientItems.ownerId, ownerId)),
+    db.select().from(bills).where(eq6(bills.ownerId, ownerId)),
+    db.select().from(receipts).where(eq6(receipts.ownerId, ownerId)),
+    db.select().from(admissions).where(eq6(admissions.ownerId, ownerId)),
+    db.select().from(patients).where(eq6(patients.ownerId, ownerId)),
+    db.select().from(opdPatientItems).where(eq6(opdPatientItems.ownerId, ownerId)),
     getActiveFyWindow(ownerId)
   ]);
   const billRows = billRowsAll.filter(
@@ -5890,7 +6058,7 @@ async function getClinicReport(ownerId, period = "all") {
   };
 }
 async function allocateNextTradeItemSku(ownerId, runner) {
-  const rows = await runner.select({ sku: tradeItems.sku }).from(tradeItems).where(eq5(tradeItems.ownerId, ownerId));
+  const rows = await runner.select({ sku: tradeItems.sku }).from(tradeItems).where(eq6(tradeItems.ownerId, ownerId));
   return allocateNextFormattedCode(
     rows.map((r) => r.sku),
     "ITM",
@@ -5898,7 +6066,7 @@ async function allocateNextTradeItemSku(ownerId, runner) {
   );
 }
 async function allocateNextPurchaseNo(ownerId, runner) {
-  const rows = await runner.select({ purchaseNo: purchaseBills.purchaseNo }).from(purchaseBills).where(eq5(purchaseBills.ownerId, ownerId));
+  const rows = await runner.select({ purchaseNo: purchaseBills.purchaseNo }).from(purchaseBills).where(eq6(purchaseBills.ownerId, ownerId));
   return allocateNextFormattedCode(
     rows.map((r) => r.purchaseNo),
     "PUR",
@@ -5906,7 +6074,7 @@ async function allocateNextPurchaseNo(ownerId, runner) {
   );
 }
 async function allocateNextSalesNo(ownerId, runner, reservedNumbers) {
-  const rows = await runner.select({ salesNo: salesBills.salesNo }).from(salesBills).where(eq5(salesBills.ownerId, ownerId));
+  const rows = await runner.select({ salesNo: salesBills.salesNo }).from(salesBills).where(eq6(salesBills.ownerId, ownerId));
   return allocateNextFormattedCode(
     rows.map((r) => r.salesNo),
     "SAL",
@@ -5915,7 +6083,7 @@ async function allocateNextSalesNo(ownerId, runner, reservedNumbers) {
   );
 }
 async function allocateNextProvisionNo(ownerId, runner) {
-  const rows = await runner.select({ provisionNo: provisionBills.provisionNo }).from(provisionBills).where(eq5(provisionBills.ownerId, ownerId));
+  const rows = await runner.select({ provisionNo: provisionBills.provisionNo }).from(provisionBills).where(eq6(provisionBills.ownerId, ownerId));
   return allocateNextFormattedCode(
     rows.map((r) => r.provisionNo),
     "PRV",
@@ -5960,7 +6128,7 @@ function formatTradeItemRow(r) {
   };
 }
 async function selectTradeItemsSafe(runner, ownerId, extraWhere) {
-  const baseWhere = extraWhere ? and3(eq5(tradeItems.ownerId, ownerId), eq5(tradeItems.isActive, true), extraWhere) : and3(eq5(tradeItems.ownerId, ownerId), eq5(tradeItems.isActive, true));
+  const baseWhere = extraWhere ? and4(eq6(tradeItems.ownerId, ownerId), eq6(tradeItems.isActive, true), extraWhere) : and4(eq6(tradeItems.ownerId, ownerId), eq6(tradeItems.isActive, true));
   try {
     return await runner.select().from(tradeItems).where(baseWhere).orderBy(asc3(tradeItems.name));
   } catch (err) {
@@ -6041,7 +6209,7 @@ async function updateTradeItem(ownerId, itemId, input) {
       salePrice: tradeItems.salePrice,
       stockQty: tradeItems.stockQty,
       isActive: tradeItems.isActive
-    }).from(tradeItems).where(and3(eq5(tradeItems.id, trimmedId), eq5(tradeItems.ownerId, ownerId))).for("update").limit(1);
+    }).from(tradeItems).where(and4(eq6(tradeItems.id, trimmedId), eq6(tradeItems.ownerId, ownerId))).for("update").limit(1);
     if (!existing) return null;
     const patch = { updatedAt: /* @__PURE__ */ new Date() };
     let hasFieldChange = false;
@@ -6106,7 +6274,7 @@ async function updateTradeItem(ownerId, itemId, input) {
       return formatTradeItemRow(existing);
     }
     try {
-      const [row] = await tx.update(tradeItems).set(patch).where(and3(eq5(tradeItems.id, trimmedId), eq5(tradeItems.ownerId, ownerId))).returning();
+      const [row] = await tx.update(tradeItems).set(patch).where(and4(eq6(tradeItems.id, trimmedId), eq6(tradeItems.ownerId, ownerId))).returning();
       return row ? formatTradeItemRow(row) : null;
     } catch (err) {
       if (!isMissingColumnError(err)) throw err;
@@ -6116,7 +6284,7 @@ async function updateTradeItem(ownerId, itemId, input) {
       if (typeof patch.purchasePrice === "string") corePatch.purchasePrice = patch.purchasePrice;
       if (typeof patch.salePrice === "string") corePatch.salePrice = patch.salePrice;
       if (typeof patch.stockQty === "number") corePatch.stockQty = patch.stockQty;
-      const [row] = await tx.update(tradeItems).set(corePatch).where(and3(eq5(tradeItems.id, trimmedId), eq5(tradeItems.ownerId, ownerId))).returning({
+      const [row] = await tx.update(tradeItems).set(corePatch).where(and4(eq6(tradeItems.id, trimmedId), eq6(tradeItems.ownerId, ownerId))).returning({
         id: tradeItems.id,
         ownerId: tradeItems.ownerId,
         sku: tradeItems.sku,
@@ -6157,7 +6325,7 @@ async function createPurchaseBill(ownerId, input) {
   if (!input.items || input.items.length === 0) {
     throw new Error("Add at least one item to the purchase bill.");
   }
-  const purchaseId = crypto2.randomUUID();
+  const purchaseId = crypto3.randomUUID();
   const purchasedAt = input.purchasedAt || todayISO();
   const paymentMethod = input.paymentMethod ?? "cash";
   const discount = Math.max(0, round2(input.discount ?? 0));
@@ -6190,7 +6358,7 @@ async function createPurchaseBill(ownerId, input) {
       await tx.update(tradeItems).set({
         purchasePrice: str2(line.unitCost),
         updatedAt: /* @__PURE__ */ new Date()
-      }).where(and3(eq5(tradeItems.id, line.itemId), eq5(tradeItems.ownerId, ownerId)));
+      }).where(and4(eq6(tradeItems.id, line.itemId), eq6(tradeItems.ownerId, ownerId)));
     }
     const generatedPurchaseNo = await allocateNextPurchaseNo(ownerId, tx);
     const sub = round2(lines.reduce((s, l) => s + l.lineTotal, 0));
@@ -6262,9 +6430,9 @@ async function updatePurchaseBillWithStock(ownerId, input) {
     throw new Error("Purchase bill ID is required.");
   }
   return await runTx(async (tx) => {
-    const [existing] = await tx.select().from(purchaseBills).where(and3(eq5(purchaseBills.id, targetId), eq5(purchaseBills.ownerId, ownerId))).for("update").limit(1);
+    const [existing] = await tx.select().from(purchaseBills).where(and4(eq6(purchaseBills.id, targetId), eq6(purchaseBills.ownerId, ownerId))).for("update").limit(1);
     if (!existing) return null;
-    const existingItems = await tx.select().from(purchaseItems).where(and3(eq5(purchaseItems.purchaseId, targetId), eq5(purchaseItems.ownerId, ownerId)));
+    const existingItems = await tx.select().from(purchaseItems).where(and4(eq6(purchaseItems.purchaseId, targetId), eq6(purchaseItems.ownerId, ownerId)));
     let subtotal = round2(num2(existing.subtotal));
     let normalizedLines = existingItems.map((it) => ({
       id: it.id,
@@ -6314,7 +6482,7 @@ async function updatePurchaseBillWithStock(ownerId, input) {
         const itemName = catalogItem?.name ?? oldMatch?.itemName ?? "Item";
         const unit = catalogItem?.unit ?? oldMatch?.unit ?? "pcs";
         return {
-          id: crypto2.randomUUID(),
+          id: crypto3.randomUUID(),
           itemId: line.itemId,
           itemName,
           unit,
@@ -6328,9 +6496,9 @@ async function updatePurchaseBillWithStock(ownerId, input) {
         await tx.update(tradeItems).set({
           purchasePrice: str2(line.unitCost),
           updatedAt: /* @__PURE__ */ new Date()
-        }).where(and3(eq5(tradeItems.id, line.itemId), eq5(tradeItems.ownerId, ownerId)));
+        }).where(and4(eq6(tradeItems.id, line.itemId), eq6(tradeItems.ownerId, ownerId)));
       }
-      await tx.delete(purchaseItems).where(and3(eq5(purchaseItems.purchaseId, targetId), eq5(purchaseItems.ownerId, ownerId)));
+      await tx.delete(purchaseItems).where(and4(eq6(purchaseItems.purchaseId, targetId), eq6(purchaseItems.ownerId, ownerId)));
       await tx.insert(purchaseItems).values(
         normalizedLines.map((l) => ({
           id: l.id,
@@ -6370,7 +6538,7 @@ async function updatePurchaseBillWithStock(ownerId, input) {
       discount: str2(nextDiscount),
       total: str2(nextTotal),
       notes: nextNotes
-    }).where(and3(eq5(purchaseBills.id, targetId), eq5(purchaseBills.ownerId, ownerId))).returning();
+    }).where(and4(eq6(purchaseBills.id, targetId), eq6(purchaseBills.ownerId, ownerId))).returning();
     if (!updated) return null;
     await deleteEntryForWith(tx, ownerId, "purchase", targetId);
     await postPurchase(
@@ -6408,9 +6576,9 @@ async function deletePurchaseBillWithStock(ownerId, purchaseId) {
     throw new Error("Purchase bill ID is required.");
   }
   return await runTx(async (tx) => {
-    const [existing] = await tx.select().from(purchaseBills).where(and3(eq5(purchaseBills.id, targetId), eq5(purchaseBills.ownerId, ownerId))).for("update").limit(1);
+    const [existing] = await tx.select().from(purchaseBills).where(and4(eq6(purchaseBills.id, targetId), eq6(purchaseBills.ownerId, ownerId))).for("update").limit(1);
     if (!existing) return null;
-    const lineRows = await tx.select().from(purchaseItems).where(and3(eq5(purchaseItems.purchaseId, targetId), eq5(purchaseItems.ownerId, ownerId)));
+    const lineRows = await tx.select().from(purchaseItems).where(and4(eq6(purchaseItems.purchaseId, targetId), eq6(purchaseItems.ownerId, ownerId)));
     const deductQtyByItem = /* @__PURE__ */ new Map();
     for (const line of lineRows) {
       if (!line.itemId) continue;
@@ -6424,8 +6592,8 @@ async function deletePurchaseBillWithStock(ownerId, purchaseId) {
         enforceNonNegativeOnDeduct: true
       });
     }
-    await tx.delete(purchaseItems).where(and3(eq5(purchaseItems.purchaseId, targetId), eq5(purchaseItems.ownerId, ownerId)));
-    const [deleted] = await tx.delete(purchaseBills).where(and3(eq5(purchaseBills.id, targetId), eq5(purchaseBills.ownerId, ownerId))).returning();
+    await tx.delete(purchaseItems).where(and4(eq6(purchaseItems.purchaseId, targetId), eq6(purchaseItems.ownerId, ownerId)));
+    const [deleted] = await tx.delete(purchaseBills).where(and4(eq6(purchaseBills.id, targetId), eq6(purchaseBills.ownerId, ownerId))).returning();
     if (!deleted) return null;
     await deleteEntryForWith(tx, ownerId, "purchase", targetId);
     return deleted;
@@ -6433,8 +6601,8 @@ async function deletePurchaseBillWithStock(ownerId, purchaseId) {
 }
 async function listPurchaseBills(ownerId) {
   const [billsRows, itemRows] = await Promise.all([
-    db.select().from(purchaseBills).where(eq5(purchaseBills.ownerId, ownerId)).orderBy(desc3(purchaseBills.purchasedAt), desc3(purchaseBills.createdAt)),
-    db.select().from(purchaseItems).where(eq5(purchaseItems.ownerId, ownerId))
+    db.select().from(purchaseBills).where(eq6(purchaseBills.ownerId, ownerId)).orderBy(desc3(purchaseBills.purchasedAt), desc3(purchaseBills.createdAt)),
+    db.select().from(purchaseItems).where(eq6(purchaseItems.ownerId, ownerId))
   ]);
   const itemsByPurchase = /* @__PURE__ */ new Map();
   for (const it of itemRows) {
@@ -6472,7 +6640,7 @@ async function createSalesBill(ownerId, input) {
     throw new Error("Add at least one item to issue a customer bill.");
   }
   const shouldDeductStock = input.deductStock ?? true;
-  const salesId = crypto2.randomUUID();
+  const salesId = crypto3.randomUUID();
   const soldAt = input.soldAt || todayISO();
   const paymentMethod = input.paymentMethod ?? "cash";
   const discount = Math.max(0, round2(input.discount ?? 0));
@@ -6582,7 +6750,7 @@ async function createProvisionBill(ownerId, input) {
   if (!input.items || input.items.length === 0) {
     throw new Error("Add at least one item to transfer to a provision bill.");
   }
-  const provisionId = crypto2.randomUUID();
+  const provisionId = crypto3.randomUUID();
   const provisionedAt = input.provisionedAt || todayISO();
   const paymentMethod = input.paymentMethod ?? "cash";
   const discount = Math.max(0, round2(input.discount ?? 0));
@@ -6608,16 +6776,16 @@ async function createProvisionBill(ownerId, input) {
     let resolvedAdmissionId = input.admissionId ?? null;
     let resolvedCustomerCode = input.customerCode?.trim() || null;
     if (resolvedPatientId) {
-      const [p] = await tx.select().from(patients).where(and3(eq5(patients.id, resolvedPatientId), eq5(patients.ownerId, ownerId))).limit(1);
+      const [p] = await tx.select().from(patients).where(and4(eq6(patients.id, resolvedPatientId), eq6(patients.ownerId, ownerId))).limit(1);
       if (p && !resolvedCustomerCode) {
         resolvedCustomerCode = p.code;
       }
       if (!resolvedAdmissionId) {
         const [activeAdm] = await tx.select({ id: admissions.id }).from(admissions).where(
-          and3(
-            eq5(admissions.ownerId, ownerId),
-            eq5(admissions.patientId, resolvedPatientId),
-            eq5(admissions.status, "active")
+          and4(
+            eq6(admissions.ownerId, ownerId),
+            eq6(admissions.patientId, resolvedPatientId),
+            eq6(admissions.status, "active")
           )
         ).limit(1);
         if (activeAdm) resolvedAdmissionId = activeAdm.id;
@@ -6693,7 +6861,7 @@ async function updateProvisionBillWithStock(ownerId, input) {
     throw new Error("Provision bill ID is required.");
   }
   return await runTx(async (tx) => {
-    const [existing] = await tx.select().from(provisionBills).where(and3(eq5(provisionBills.id, targetId), eq5(provisionBills.ownerId, ownerId))).for("update").limit(1);
+    const [existing] = await tx.select().from(provisionBills).where(and4(eq6(provisionBills.id, targetId), eq6(provisionBills.ownerId, ownerId))).for("update").limit(1);
     if (!existing) return null;
     if (existing.status === "issued" || existing.issuedSalesBillId) {
       throw new Error(
@@ -6701,9 +6869,9 @@ async function updateProvisionBillWithStock(ownerId, input) {
       );
     }
     const existingItems = await tx.select().from(provisionBillItems).where(
-      and3(
-        eq5(provisionBillItems.provisionBillId, targetId),
-        eq5(provisionBillItems.ownerId, ownerId)
+      and4(
+        eq6(provisionBillItems.provisionBillId, targetId),
+        eq6(provisionBillItems.ownerId, ownerId)
       )
     );
     let subtotal = round2(num2(existing.subtotal));
@@ -6755,7 +6923,7 @@ async function updateProvisionBillWithStock(ownerId, input) {
         const itemName = catalogItem?.name ?? oldMatch?.itemName ?? "Item";
         const unit = catalogItem?.unit ?? oldMatch?.unit ?? "pcs";
         return {
-          id: crypto2.randomUUID(),
+          id: crypto3.randomUUID(),
           itemId: line.itemId,
           itemName,
           unit,
@@ -6765,9 +6933,9 @@ async function updateProvisionBillWithStock(ownerId, input) {
         };
       });
       await tx.delete(provisionBillItems).where(
-        and3(
-          eq5(provisionBillItems.provisionBillId, targetId),
-          eq5(provisionBillItems.ownerId, ownerId)
+        and4(
+          eq6(provisionBillItems.provisionBillId, targetId),
+          eq6(provisionBillItems.ownerId, ownerId)
         )
       );
       await tx.insert(provisionBillItems).values(
@@ -6808,7 +6976,7 @@ async function updateProvisionBillWithStock(ownerId, input) {
       total: str2(nextTotal),
       notes: nextNotes,
       updatedAt: /* @__PURE__ */ new Date()
-    }).where(and3(eq5(provisionBills.id, targetId), eq5(provisionBills.ownerId, ownerId))).returning();
+    }).where(and4(eq6(provisionBills.id, targetId), eq6(provisionBills.ownerId, ownerId))).returning();
     if (!updated) return null;
     return {
       id: updated.id,
@@ -6837,7 +7005,7 @@ async function deleteProvisionBillWithStock(ownerId, provisionBillId) {
     throw new Error("Provision bill ID is required.");
   }
   return await runTx(async (tx) => {
-    const [existing] = await tx.select().from(provisionBills).where(and3(eq5(provisionBills.id, targetId), eq5(provisionBills.ownerId, ownerId))).for("update").limit(1);
+    const [existing] = await tx.select().from(provisionBills).where(and4(eq6(provisionBills.id, targetId), eq6(provisionBills.ownerId, ownerId))).for("update").limit(1);
     if (!existing) return null;
     if (existing.status === "issued" || existing.issuedSalesBillId) {
       throw new Error(
@@ -6845,9 +7013,9 @@ async function deleteProvisionBillWithStock(ownerId, provisionBillId) {
       );
     }
     const lineRows = await tx.select().from(provisionBillItems).where(
-      and3(
-        eq5(provisionBillItems.provisionBillId, targetId),
-        eq5(provisionBillItems.ownerId, ownerId)
+      and4(
+        eq6(provisionBillItems.provisionBillId, targetId),
+        eq6(provisionBillItems.ownerId, ownerId)
       )
     );
     const restoreQtyByItem = /* @__PURE__ */ new Map();
@@ -6859,12 +7027,12 @@ async function deleteProvisionBillWithStock(ownerId, provisionBillId) {
       }
     }
     await tx.delete(provisionBillItems).where(
-      and3(
-        eq5(provisionBillItems.provisionBillId, targetId),
-        eq5(provisionBillItems.ownerId, ownerId)
+      and4(
+        eq6(provisionBillItems.provisionBillId, targetId),
+        eq6(provisionBillItems.ownerId, ownerId)
       )
     );
-    const [deleted] = await tx.delete(provisionBills).where(and3(eq5(provisionBills.id, targetId), eq5(provisionBills.ownerId, ownerId))).returning();
+    const [deleted] = await tx.delete(provisionBills).where(and4(eq6(provisionBills.id, targetId), eq6(provisionBills.ownerId, ownerId))).returning();
     if (!deleted) return null;
     if (restoreQtyByItem.size > 0) {
       await lockCatalogAndAdjustStockWith(tx, ownerId, restoreQtyByItem, {
@@ -6878,15 +7046,15 @@ async function listProvisionBills(ownerId, opts) {
   const isStaff = opts?.role === "staff";
   const [rows, itemRows] = await Promise.all([
     db.select().from(provisionBills).where(
-      and3(
-        eq5(provisionBills.ownerId, ownerId),
+      and4(
+        eq6(provisionBills.ownerId, ownerId),
         ...isStaff ? [
-          eq5(provisionBills.status, "open"),
-          isNull2(provisionBills.issuedSalesBillId)
+          eq6(provisionBills.status, "open"),
+          isNull3(provisionBills.issuedSalesBillId)
         ] : []
       )
     ).orderBy(desc3(provisionBills.provisionedAt), desc3(provisionBills.createdAt)),
-    db.select().from(provisionBillItems).where(eq5(provisionBillItems.ownerId, ownerId))
+    db.select().from(provisionBillItems).where(eq6(provisionBillItems.ownerId, ownerId))
   ]);
   const visibleIds = new Set(rows.map((r) => r.id));
   const itemsByProvision = /* @__PURE__ */ new Map();
@@ -6931,10 +7099,10 @@ async function listProvisionBills(ownerId, opts) {
   });
 }
 async function issueSalesBillFromProvision(ownerId, input) {
-  const salesId = crypto2.randomUUID();
+  const salesId = crypto3.randomUUID();
   const soldAt = input.soldAt || todayISO();
   return await runTx(async (tx) => {
-    const [prov] = await tx.select().from(provisionBills).where(and3(eq5(provisionBills.id, input.provisionBillId), eq5(provisionBills.ownerId, ownerId))).for("update").limit(1);
+    const [prov] = await tx.select().from(provisionBills).where(and4(eq6(provisionBills.id, input.provisionBillId), eq6(provisionBills.ownerId, ownerId))).for("update").limit(1);
     if (!prov) {
       throw new Error("Provision bill not found.");
     }
@@ -6942,9 +7110,9 @@ async function issueSalesBillFromProvision(ownerId, input) {
       throw new Error("Sales bill has already been issued for this provision bill.");
     }
     const provItems = await tx.select().from(provisionBillItems).where(
-      and3(
-        eq5(provisionBillItems.provisionBillId, prov.id),
-        eq5(provisionBillItems.ownerId, ownerId)
+      and4(
+        eq6(provisionBillItems.provisionBillId, prov.id),
+        eq6(provisionBillItems.ownerId, ownerId)
       )
     );
     const normalizedLines = provItems.map((it) => {
@@ -7004,10 +7172,10 @@ async function issueSalesBillFromProvision(ownerId, input) {
       issuedAt: /* @__PURE__ */ new Date(),
       updatedAt: /* @__PURE__ */ new Date()
     }).where(
-      and3(
-        eq5(provisionBills.id, prov.id),
-        eq5(provisionBills.ownerId, ownerId),
-        eq5(provisionBills.status, "open")
+      and4(
+        eq6(provisionBills.id, prov.id),
+        eq6(provisionBills.ownerId, ownerId),
+        eq6(provisionBills.status, "open")
       )
     ).returning({ id: provisionBills.id });
     if (!updatedProv) {
@@ -7071,14 +7239,14 @@ async function consolidateBill(ownerId, input) {
   if (uniqueIds.length === 0) {
     throw new Error("Select at least one open provision bill to consolidate.");
   }
-  const salesId = crypto2.randomUUID();
+  const salesId = crypto3.randomUUID();
   const soldAt = input.soldAt || todayISO();
   return await runTx(async (tx) => {
     const [provs, allProvItems] = await Promise.all([
-      tx.select().from(provisionBills).where(and3(eq5(provisionBills.ownerId, ownerId), inArray2(provisionBills.id, uniqueIds))).for("update"),
+      tx.select().from(provisionBills).where(and4(eq6(provisionBills.ownerId, ownerId), inArray2(provisionBills.id, uniqueIds))).for("update"),
       tx.select().from(provisionBillItems).where(
-        and3(
-          eq5(provisionBillItems.ownerId, ownerId),
+        and4(
+          eq6(provisionBillItems.ownerId, ownerId),
           inArray2(provisionBillItems.provisionBillId, uniqueIds)
         )
       )
@@ -7180,10 +7348,10 @@ async function consolidateBill(ownerId, input) {
       issuedAt: /* @__PURE__ */ new Date(),
       updatedAt: /* @__PURE__ */ new Date()
     }).where(
-      and3(
-        eq5(provisionBills.ownerId, ownerId),
+      and4(
+        eq6(provisionBills.ownerId, ownerId),
         inArray2(provisionBills.id, uniqueIds),
-        eq5(provisionBills.status, "open")
+        eq6(provisionBills.status, "open")
       )
     ).returning({ id: provisionBills.id });
     if (updatedProvs.length !== uniqueIds.length) {
@@ -7228,8 +7396,8 @@ async function consolidateBill(ownerId, input) {
 var consolidateProvisionBills = consolidateBill;
 async function listSalesBills(ownerId) {
   const [billsRows, itemRows] = await Promise.all([
-    db.select().from(salesBills).where(eq5(salesBills.ownerId, ownerId)).orderBy(desc3(salesBills.soldAt), desc3(salesBills.createdAt)),
-    db.select().from(salesItems).where(eq5(salesItems.ownerId, ownerId))
+    db.select().from(salesBills).where(eq6(salesBills.ownerId, ownerId)).orderBy(desc3(salesBills.soldAt), desc3(salesBills.createdAt)),
+    db.select().from(salesItems).where(eq6(salesItems.ownerId, ownerId))
   ]);
   const itemsBySale = /* @__PURE__ */ new Map();
   for (const it of itemRows) {
@@ -7270,9 +7438,9 @@ async function deleteSalesBill(ownerId, salesId) {
   if (!trimmedId) return null;
   return await runTx(async (tx) => {
     const [sale] = await tx.select().from(salesBills).where(
-      and3(
-        eq5(salesBills.ownerId, ownerId),
-        or2(eq5(salesBills.id, trimmedId), eq5(salesBills.salesNo, trimmedId))
+      and4(
+        eq6(salesBills.ownerId, ownerId),
+        or2(eq6(salesBills.id, trimmedId), eq6(salesBills.salesNo, trimmedId))
       )
     ).for("update").limit(1);
     if (!sale) return null;
@@ -7287,7 +7455,7 @@ async function deleteSalesBill(ownerId, salesId) {
     await deleteEntryForWith(tx, ownerId, "sale_receipt", sale.id);
     const restoreQtyByItem = /* @__PURE__ */ new Map();
     if (shouldRestoreStock) {
-      const saleLineItems = await tx.select().from(salesItems).where(and3(eq5(salesItems.salesId, sale.id), eq5(salesItems.ownerId, ownerId)));
+      const saleLineItems = await tx.select().from(salesItems).where(and4(eq6(salesItems.salesId, sale.id), eq6(salesItems.ownerId, ownerId)));
       for (const item of saleLineItems) {
         if (!item.itemId) continue;
         const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
@@ -7296,8 +7464,8 @@ async function deleteSalesBill(ownerId, salesId) {
         }
       }
     }
-    await tx.delete(salesItems).where(and3(eq5(salesItems.salesId, sale.id), eq5(salesItems.ownerId, ownerId)));
-    const [deletedSale] = await tx.delete(salesBills).where(and3(eq5(salesBills.id, sale.id), eq5(salesBills.ownerId, ownerId))).returning();
+    await tx.delete(salesItems).where(and4(eq6(salesItems.salesId, sale.id), eq6(salesItems.ownerId, ownerId)));
+    const [deletedSale] = await tx.delete(salesBills).where(and4(eq6(salesBills.id, sale.id), eq6(salesBills.ownerId, ownerId))).returning();
     if (linkedProvisionIds.length > 0) {
       await tx.update(provisionBills).set({
         status: "open",
@@ -7305,8 +7473,8 @@ async function deleteSalesBill(ownerId, salesId) {
         issuedAt: null,
         updatedAt: /* @__PURE__ */ new Date()
       }).where(
-        and3(
-          eq5(provisionBills.ownerId, ownerId),
+        and4(
+          eq6(provisionBills.ownerId, ownerId),
           inArray2(provisionBills.id, linkedProvisionIds)
         )
       );
@@ -7322,11 +7490,11 @@ async function deleteSalesBill(ownerId, salesId) {
 async function getDashboard(ownerId) {
   const [rows, admRows, opdVisitRows, opdItemRows, billRows, receiptsToday] = await Promise.all([
     listPatients(ownerId),
-    db.select().from(admissions).where(eq5(admissions.ownerId, ownerId)),
-    db.select().from(opdVisits).where(eq5(opdVisits.ownerId, ownerId)),
-    db.select().from(opdPatientItems).where(eq5(opdPatientItems.ownerId, ownerId)),
-    db.select().from(bills).where(eq5(bills.ownerId, ownerId)),
-    db.select().from(receipts).where(eq5(receipts.ownerId, ownerId))
+    db.select().from(admissions).where(eq6(admissions.ownerId, ownerId)),
+    db.select().from(opdVisits).where(eq6(opdVisits.ownerId, ownerId)),
+    db.select().from(opdPatientItems).where(eq6(opdPatientItems.ownerId, ownerId)),
+    db.select().from(bills).where(eq6(bills.ownerId, ownerId)),
+    db.select().from(receipts).where(eq6(receipts.ownerId, ownerId))
   ]);
   const today = todayISO();
   const bucket = (stage) => rows.filter((r) => r.stage === stage);
@@ -8298,21 +8466,21 @@ async function resolveUniqueUsername(explicitUsername, email) {
   }
   for (let attempt = 0; attempt < 10; attempt++) {
     const candidate = attempt === 0 ? baseUsername : `${baseUsername.slice(0, 25)}_${Math.floor(100 + Math.random() * 900)}`;
-    const [existing] = await db.select({ id: users.id }).from(users).where(eq6(users.username, candidate)).limit(1);
+    const [existing] = await db.select({ id: users.id }).from(users).where(eq7(users.username, candidate)).limit(1);
     if (!existing) {
       return candidate;
     }
   }
-  return `${baseUsername.slice(0, 20)}_${crypto3.randomBytes(2).toString("hex")}`;
+  return `${baseUsername.slice(0, 20)}_${crypto4.randomBytes(2).toString("hex")}`;
 }
 async function assertNotLastOwner(userId, nextRole) {
   if (nextRole === void 0 || nextRole === "owner") return;
-  const [target] = await db.select({ id: users.id, role: users.role }).from(users).where(eq6(users.id, userId)).limit(1);
+  const [target] = await db.select({ id: users.id, role: users.role }).from(users).where(eq7(users.id, userId)).limit(1);
   if (!target) {
     throw new TRPCError3({ code: "NOT_FOUND", message: "User not found." });
   }
   if (target.role === "owner") {
-    const owners = await db.select({ id: users.id }).from(users).where(eq6(users.role, "owner"));
+    const owners = await db.select({ id: users.id }).from(users).where(eq7(users.role, "owner"));
     if (owners.length <= 1) {
       throw new TRPCError3({
         code: "BAD_REQUEST",
@@ -8394,6 +8562,23 @@ var authRouter = router({
       throw e;
     }
   }),
+  requestPasswordReset: publicProcedure.input(z.object({ email: z.string().trim().email().max(254) })).mutation(async ({ input }) => {
+    await requestOwnerPasswordReset(input.email);
+    return { message: genericRequestMessage };
+  }),
+  resetPassword: publicProcedure.input(
+    z.object({
+      email: z.string().trim().email().max(254),
+      code: z.string().regex(/^\d{6}$/, "Enter the 6-digit code."),
+      newPassword: z.string().min(6, "Use at least 6 characters")
+    })
+  ).mutation(async ({ input }) => {
+    const reset = await resetOwnerPassword(input.email, input.code, input.newPassword);
+    if (!reset) {
+      throw new TRPCError3({ code: "BAD_REQUEST", message: invalidCodeMessage });
+    }
+    return { ok: true };
+  }),
   createUser: ownerProcedure.input(
     z.object({
       username: usernameSchema.optional().or(z.literal("")),
@@ -8438,7 +8623,7 @@ var authRouter = router({
       });
     }
     await assertNotLastOwner(input.userId, input.role);
-    const [updated] = await db.update(users).set({ role: input.role }).where(eq6(users.id, input.userId)).returning({
+    const [updated] = await db.update(users).set({ role: input.role }).where(eq7(users.id, input.userId)).returning({
       id: users.id,
       username: users.username,
       name: users.name,
@@ -8475,10 +8660,10 @@ var authRouter = router({
     if (normalizedEmail !== void 0) patch.email = normalizedEmail;
     if (input.role !== void 0) patch.role = input.role;
     if (input.newPassword !== void 0) {
-      patch.passwordHash = await bcryptHash2(input.newPassword, 10);
+      patch.passwordHash = await bcryptHash3(input.newPassword, 10);
     }
     try {
-      const [updated] = await db.update(users).set(patch).where(eq6(users.id, input.userId)).returning({
+      const [updated] = await db.update(users).set(patch).where(eq7(users.id, input.userId)).returning({
         id: users.id,
         username: users.username,
         name: users.name,
@@ -8510,7 +8695,7 @@ var authRouter = router({
     }
     await assertNotLastOwner(input.userId, "staff");
     try {
-      await db.delete(users).where(eq6(users.id, input.userId));
+      await db.delete(users).where(eq7(users.id, input.userId));
       return { ok: true, id: input.userId };
     } catch (e) {
       if (e instanceof Error && /foreign key|constraint/i.test(e.message)) {
@@ -8542,7 +8727,7 @@ var authRouter = router({
       newPassword: z.string().min(6, "Use at least 6 characters")
     })
   ).mutation(async ({ ctx, input }) => {
-    const [row] = await db.select().from(users).where(eq6(users.id, ctx.user.id)).limit(1);
+    const [row] = await db.select().from(users).where(eq7(users.id, ctx.user.id)).limit(1);
     if (!row?.passwordHash) {
       throw new TRPCError3({
         code: "BAD_REQUEST",
@@ -8562,8 +8747,8 @@ var authRouter = router({
         message: "Choose a password different from the current one."
       });
     }
-    const passwordHash = await bcryptHash2(input.newPassword, 10);
-    await db.update(users).set({ passwordHash }).where(eq6(users.id, ctx.user.id));
+    const passwordHash = await bcryptHash3(input.newPassword, 10);
+    await db.update(users).set({ passwordHash }).where(eq7(users.id, ctx.user.id));
     return { ok: true };
   })
 });
@@ -10296,7 +10481,7 @@ function sanitizeBasename(name) {
 }
 var filesRouter = router({
   uploadUrl: activeMemberProcedure.input(z.object({ name: z.string().min(1), contentType: z.string().min(1) })).mutation(async ({ ctx, input }) => {
-    const key = `${crypto3.randomUUID()}-${sanitizeBasename(input.name)}`;
+    const key = `${crypto4.randomUUID()}-${sanitizeBasename(input.name)}`;
     try {
       const { uploadUrl, publicPath } = await storagePutUrl(key, input.contentType, {
         ownerId: ctx.clinicOwnerId

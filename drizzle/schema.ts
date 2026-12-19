@@ -34,6 +34,17 @@ export const users = pgTable(
   ],
 );
 
+export const passwordResetCodes = pgTable("password_reset_codes", {
+  ownerId: uuid("owner_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  codeHash: text("code_hash").notNull(),
+  requestedAt: timestamp("requested_at", { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  failedAttempts: integer("failed_attempts").notNull().default(0),
+  consumedBy: text("consumed_by"),
+});
+
 // SYSTEM TABLE — managed by the scaffold, written by server/_core/storage.ts.
 export const files = pgTable(
   "files",

@@ -15,3 +15,7 @@ routers thin — one procedure → one service call.
 
 Secrets (external API keys) come from env injected by the platform — never
 hardcode them. Do not edit anything under `server/_core/`.
+
+Owner password recovery sends through Resend's HTTP API using `outboundFetch`
+because the platform email endpoint is not wired in this project. Configure
+`RESEND_API_KEY` and a verified `RESEND_FROM_EMAIL` sender for delivery.

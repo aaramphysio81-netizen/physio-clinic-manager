@@ -35,6 +35,8 @@ sales, purchase, accounting, and fiscal-year management.
    DB_POOL_MAX=5
    PORT=3000
    API_PORT=3001
+   RESEND_API_KEY=re_...
+   RESEND_FROM_EMAIL="Clinic Manager <recovery@your-verified-domain.com>"
    ```
 
 3. Apply database migrations:
@@ -48,6 +50,14 @@ sales, purchase, accounting, and fiscal-year management.
    ```powershell
    pnpm dev
    ```
+
+## Owner password recovery
+
+Forgot-password codes are sent through Resend. Create a Resend API key and
+verify the sender domain, then configure `RESEND_API_KEY` as a secret and
+`RESEND_FROM_EMAIL` as the verified sender in the deployment environment.
+For local development, set both in `.env`. Recovery codes expire after 10
+minutes and allow up to five attempts.
 
 ## Verification
 

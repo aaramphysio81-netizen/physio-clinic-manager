@@ -36,6 +36,13 @@
       "when": 1796395723122,
       "tag": "0004_parched_roulette",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797700697619,
+      "tag": "0005_owner_password_reset_codes",
+      "breakpoints": true
     }
   ]
 }
