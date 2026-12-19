@@ -509,7 +509,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </span>
             ) : null}
 
-            {isViewer && activeUser && (
+            {activeUser && (
               <Button
                 type="button"
                 variant="ghost"
