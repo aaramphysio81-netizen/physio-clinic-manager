@@ -497,9 +497,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <span className="block truncate font-display text-sm leading-tight font-bold tracking-tight">
                   {clinicName}
                 </span>
-                <span className="hidden truncate text-[10px] leading-tight font-medium text-muted-foreground sm:block">
-                  Local Workspace
-                </span>
+                {greetingName && (
+                  <span
+                    title={`Signed in as ${greetingName}`}
+                    className="block max-w-[180px] truncate text-[10px] leading-tight font-medium text-muted-foreground"
+                  >
+                    {greetingName}
+                  </span>
+                )}
               </span>
             </Link>
 
@@ -514,15 +519,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <LocalSyncToolbar />
               </div>
             )}
-
-            {greetingName ? (
-              <span
-                title={`Signed in as ${greetingName}`}
-                className="inline-flex max-w-[84px] items-center truncate rounded-lg border border-border/80 bg-secondary/40 px-2 py-1 text-[10px] font-medium text-muted-foreground sm:max-w-[150px] sm:px-2.5 sm:text-[11px] lg:max-w-[180px]"
-              >
-                {greetingName}
-              </span>
-            ) : null}
 
             {activeUser && (
               <Button
