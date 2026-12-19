@@ -40,7 +40,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       logout: async () => {
         await requestStorageAccessIfEmbedded();
         await logoutM.mutateAsync();
-        await utils.auth.me.invalidate();
+        utils.auth.me.setData(undefined, null);
       },
     }),
     [me.data, me.isLoading, loginM, signupM, logoutM, utils],

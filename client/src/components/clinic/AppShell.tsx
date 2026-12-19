@@ -298,6 +298,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [locationValue, navigate] = useLocation();
   const path = getCleanPath(locationValue);
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
   const clinicName = settings.data?.clinicName?.trim() || "Physio Clinic";
 
   const historyStackRef = useRef<string[]>(
@@ -437,9 +439,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     : LEFT_NAV_GROUPS;
 
   const onLogout = useCallback(async () => {
-    await logout();
-    navigate("/login");
-  }, [logout, navigate]);
+    if (isLoggingOut) return;
+    setIsLoggingOut(true);
+    setLogoutError(null);
+    try {
+      await logout();
+      navigate("/login");
+    } catch {
+      setLogoutError("Could not sign out. Check your connection and try again.");
+    } finally {
+      setIsLoggingOut(false);
+    }
+  }, [isLoggingOut, logout, navigate]);
 
   const handleSelectNav = useCallback(
     (next: NavTabId, href: string) => {
@@ -498,7 +509,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            {!isViewer && <LocalSyncToolbar />}
+            {!isViewer && (
+              <div className="hidden sm:block">
+                <LocalSyncToolbar />
+              </div>
+            )}
 
             {greetingName ? (
               <span
@@ -513,13 +528,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Button
                 type="button"
                 variant="ghost"
-                size="icon"
+                size="sm"
                 onClick={onLogout}
+                disabled={isLoggingOut}
                 aria-label="Sign out"
                 title="Sign out"
-                className="size-8 sm:hidden"
+                className="h-10 gap-2 px-3 sm:hidden"
               >
-                <LogOut className="size-3.5" />
+                {isLoggingOut ? (
+                  <Loader2 className="size-4 animate-spin" />
+                ) : (
+                  <LogOut className="size-4" />
+                )}
+                <span>{isLoggingOut ? "Signing out..." : "Logout"}</span>
               </Button>
             )}
 
@@ -545,10 +566,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   variant="ghost"
                   size="sm"
                   onClick={onLogout}
+                  disabled={isLoggingOut}
                   title="Sign out"
                   className="h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
-                  <LogOut className="size-3.5" />
+                  {isLoggingOut ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <LogOut className="size-3.5" />
+                  )}
                   <span className="hidden xl:inline">Sign out</span>
                 </Button>
               )}
@@ -556,6 +582,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </div>
       </header>
+
+      {logoutError && (
+        <p
+          role="alert"
+          className="mx-auto max-w-7xl px-3 pt-2 text-sm text-destructive sm:px-5"
+        >
+          {logoutError}
+        </p>
+      )}
 
       <div className="mx-auto flex w-full max-w-7xl flex-col sm:flex-row sm:items-start">
         <aside
