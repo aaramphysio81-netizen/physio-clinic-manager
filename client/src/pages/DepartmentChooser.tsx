@@ -8,6 +8,7 @@ import {
   Stethoscope,
 } from "lucide-react";
 import { trpc } from "@/_core/trpc";
+import { useAuth } from "@/_core/useAuth";
 import { useDepartment, type Department } from "@/components/clinic/department";
 
 /**
@@ -17,6 +18,7 @@ import { useDepartment, type Department } from "@/components/clinic/department";
  * switcher changes it at any time without coming back through here.
  */
 export default function DepartmentChooser() {
+  const { user } = useAuth();
   const [, navigate] = useLocation();
   const { setDepartment } = useDepartment();
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
@@ -98,6 +100,10 @@ export default function DepartmentChooser() {
       iconTone: "bg-accent text-accent-foreground",
     },
   ];
+  const visibleCards =
+    user?.role?.trim().toLowerCase() === "viewer"
+      ? cards.filter((card) => card.id === "clinic" || card.id === "accounting")
+      : cards;
 
   return (
     <main className="relative mx-auto flex min-h-screen w-full max-w-5xl flex-col justify-center px-4 py-10 sm:px-8">
@@ -113,7 +119,7 @@ export default function DepartmentChooser() {
       </div>
 
       <div className="grid gap-3.5 sm:grid-cols-2 sm:gap-5">
-        {cards.map((c) => {
+        {visibleCards.map((c) => {
           const Icon = c.icon;
           return (
             <button
