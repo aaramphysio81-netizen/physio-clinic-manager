@@ -9,7 +9,7 @@ import { requestStorageAccessIfEmbedded } from "./storage-access";
 interface AuthContextValue {
   user: SessionUser | null;
   isLoading: boolean;
-  login: (email: string, password: string) => Promise<void>;
+  login: (identifier: string, password: string) => Promise<void>;
   signup: (email: string, password: string, name?: string) => Promise<void>;
   logout: () => Promise<void>;
 }
@@ -27,9 +27,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     () => ({
       user: me.data ?? null,
       isLoading: me.isLoading,
-      login: async (email, password) => {
+      login: async (identifier, password) => {
         await requestStorageAccessIfEmbedded();
-        await loginM.mutateAsync({ email, password });
+        await loginM.mutateAsync({ username: identifier, password });
         await utils.auth.me.invalidate();
       },
       signup: async (email, password, name) => {
