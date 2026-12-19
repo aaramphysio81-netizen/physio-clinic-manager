@@ -14,6 +14,7 @@ export type PackageCompletionStatus =
 export type EvaluatedPackage = {
   key: string;
   name: string;
+  lastVisitAt: string | null;
   totalDays: number;
   daysCompleted: number;
   daysRemaining: number;
@@ -239,6 +240,7 @@ export function evaluateOpdPackageCompletion(params?: {
       return {
         key: String(pkg.id ?? pkg.packageId ?? `${name}-${idx}`),
         name,
+        lastVisitAt: toDateOnly(startDate),
         totalDays,
         daysCompleted,
         daysRemaining,

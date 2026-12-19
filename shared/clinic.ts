@@ -396,9 +396,12 @@ export function formatNepaliDate(
 }
 
 /** Formats any date across the clinic in Nepali Calendar (BS), e.g. `20 Mangsir 2083`. */
-export function formatDate(value: string | Date | null | undefined): string {
+export function formatDate(value: unknown): string {
   if (!value) return "—";
-  return formatNepaliDate(value);
+  if (typeof value === "string" || value instanceof Date) {
+    return formatNepaliDate(value);
+  }
+  return "—";
 }
 
 /** Formats date + time in Nepali Calendar (BS), e.g. `20 Mangsir 2083 · 09:55`. */

@@ -54,6 +54,7 @@ __export(schema_exports, {
   salesBills: () => salesBills,
   salesItems: () => salesItems,
   settings: () => settings,
+  stockAdjustments: () => stockAdjustments,
   tradeItems: () => tradeItems,
   users: () => users
 });
@@ -331,9 +332,11 @@ var tradeItems = pgTable(
     name: text("name").notNull(),
     unit: text("unit").notNull().default("pcs"),
     // pcs | box | pack | bottle | set
+    openingStock: integer("opening_stock").notNull().default(0),
     purchasePrice: numeric("purchase_price", { precision: 12, scale: 2 }).notNull().default("0"),
     salePrice: numeric("sale_price", { precision: 12, scale: 2 }).notNull().default("0"),
     stockQty: integer("stock_qty").notNull().default(0),
+    lowStockThreshold: integer("low_stock_threshold").notNull().default(5),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
@@ -484,6 +487,28 @@ var provisionBillItems = pgTable(
     index("provision_bill_items_provision_idx").on(t2.provisionBillId)
   ]
 );
+var stockAdjustments = pgTable(
+  "stock_adjustments",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    adjustmentType: text("adjustment_type").notNull(),
+    // 'drawings' | 'sample' | 'closing_nrv'
+    itemId: uuid("item_id").references(() => tradeItems.id, { onDelete: "set null" }),
+    itemName: text("item_name").notNull(),
+    quantity: integer("quantity").notNull().default(0),
+    costRate: numeric("cost_rate", { precision: 12, scale: 2 }).notNull().default("0"),
+    nrvRate: numeric("nrv_rate", { precision: 12, scale: 2 }),
+    amount: numeric("amount", { precision: 12, scale: 2 }).notNull().default("0"),
+    adjustedAt: date("adjusted_at", { mode: "string" }).notNull(),
+    notes: text("notes"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (t2) => [
+    index("stock_adjustments_owner_idx").on(t2.ownerId),
+    index("stock_adjustments_owner_date_idx").on(t2.ownerId, t2.adjustedAt)
+  ]
+);
 var ledgers = pgTable(
   "ledgers",
   {
@@ -516,7 +541,7 @@ var journalEntries = pgTable(
     entryDate: date("entry_date", { mode: "string" }).notNull(),
     description: text("description").notNull(),
     sourceType: text("source_type").notNull(),
-    // invoice | receipt | expense | liability | transfer | opening | purchase | sale
+    // invoice | receipt | expense | liability | transfer | opening | purchase | sale | stock_adjustment
     sourceId: text("source_id").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
   },
@@ -747,9 +772,7 @@ var t = initTRPC.context().create({
     const underlying = error.cause ?? error;
     console.error("[trpc] unhandled error", underlying);
     const { stack: _stack, ...data } = shape.data;
-    const isProduction = process.env.NODE_ENV === "production";
-    const detail = !isProduction && underlying instanceof Error && underlying.message ? `${OPAQUE_SERVER_ERROR} (${underlying.message})` : OPAQUE_SERVER_ERROR;
-    return { ...shape, message: detail, data };
+    return { ...shape, message: OPAQUE_SERVER_ERROR, data };
   }
 });
 var router = t.router;
@@ -900,10 +923,20 @@ function normalizeEmail(email) {
 }
 function isEmailUniqueViolation(err, normalizedEmail) {
   if (!normalizedEmail || !isUniqueViolation(err)) return false;
-  const detail = String(
-    err?.detail ?? err?.cause?.detail ?? err?.message ?? ""
-  ).toLowerCase();
-  return detail.includes("email") || detail.includes(normalizedEmail);
+  const seen = /* @__PURE__ */ new Set();
+  for (let current = err; current && typeof current === "object" && !seen.has(current); ) {
+    seen.add(current);
+    const record = current;
+    const parts = [record.detail, record.constraint, record.message].filter((value) => typeof value === "string").join(" ").toLowerCase();
+    const paramsIncludeEmail = Array.isArray(record.params) && record.params.some(
+      (value) => typeof value === "string" && value.toLowerCase() === normalizedEmail
+    );
+    if (parts.includes("email") || parts.includes(normalizedEmail) || paramsIncludeEmail) {
+      return true;
+    }
+    current = record.cause;
+  }
+  return false;
 }
 async function runInTransaction(fn) {
   const txFn = db.transaction;
@@ -1013,7 +1046,7 @@ async function registerLocalUser(username, password, name, email) {
   if (!cleanUsername) {
     throw new AuthError("Username is required.");
   }
-  const normalizedEmail = email ? normalizeEmail(email) : null;
+  const normalizedEmail = email ? normalizeEmail(email) : cleanUsername.includes("@") ? cleanUsername : null;
   const passwordHash = await bcryptHash(password, 10);
   return await runInTransaction(async (txDb) => {
     const [{ value }] = await txDb.select({ value: count() }).from(users);
@@ -1033,7 +1066,7 @@ async function registerLocalUser(username, password, name, email) {
       return toSessionUser(row);
     } catch (e) {
       if (isEmailUniqueViolation(e, normalizedEmail)) {
-        throw new EmailTakenError("That email is already taken.");
+        throw new EmailTakenError("That email is already registered.");
       }
       if (isUniqueViolation(e)) {
         throw new UsernameTakenError("That username is already taken.");
@@ -1214,6 +1247,8 @@ __export(db_exports, {
   deleteOpdPackage: () => deleteOpdPackage,
   deleteOpdService: () => deleteOpdService,
   deletePatient: () => deletePatient,
+  deleteProvisionBillWithStock: () => deleteProvisionBillWithStock,
+  deletePurchaseBillWithStock: () => deletePurchaseBillWithStock,
   deleteSalesBill: () => deleteSalesBill,
   deleteVoucherById: () => deleteVoucherById2,
   dischargeAndBill: () => dischargeAndBill,
@@ -1242,6 +1277,7 @@ __export(db_exports, {
   listTradeItems: () => listTradeItems,
   listUnbilledOpdItems: () => listUnbilledOpdItems,
   previewFiscalYearRollover: () => previewFiscalYearRollover,
+  removeAllExpenses: () => removeAllExpenses,
   removeExpense: () => removeExpense,
   removeOpdPatientItem: () => removeOpdPatientItem,
   removeReceipt: () => removeReceipt,
@@ -1254,7 +1290,10 @@ __export(db_exports, {
   updateOpdPackage: () => updateOpdPackage,
   updateOpdService: () => updateOpdService,
   updatePatient: () => updatePatient,
-  updateTradeItem: () => updateTradeItem
+  updateProvisionBillWithStock: () => updateProvisionBillWithStock,
+  updatePurchaseBillWithStock: () => updatePurchaseBillWithStock,
+  updateTradeItem: () => updateTradeItem,
+  updateTradeItemStock: () => updateTradeItemStock
 });
 import crypto2 from "node:crypto";
 import { and as and3, asc as asc3, desc as desc3, eq as eq5, ilike, inArray as inArray2, isNull as isNull2, or as or2, sql as sql3 } from "drizzle-orm";
@@ -1366,6 +1405,32 @@ function computeInclusivePackageDays({
 }
 
 // server/ledger.ts
+var ledger_exports = {};
+__export(ledger_exports, {
+  accountingOverview: () => accountingOverview,
+  computeActualClosingStock: () => computeActualClosingStock,
+  createLedger: () => createLedger,
+  createLiability: () => createLiability,
+  deleteAllVouchersInBooks: () => deleteAllVouchersInBooks,
+  deleteVoucherById: () => deleteVoucherById,
+  ensureChart: () => ensureChart,
+  formatAdvanceLabel: () => formatAdvanceLabel,
+  journal: () => journal,
+  ledgerBalances: () => ledgerBalances,
+  ledgerStatement: () => ledgerStatement,
+  listLedgers: () => listLedgers,
+  postEntry: () => postEntry,
+  postExpense: () => postExpense,
+  postInvoice: () => postInvoice,
+  postPurchase: () => postPurchase,
+  postReceipt: () => postReceipt,
+  postSale: () => postSale,
+  recordSalePayment: () => recordSalePayment,
+  settleLiability: () => settleLiability,
+  syncBooks: () => syncBooks,
+  transferCashBank: () => transferCashBank,
+  trialBalance: () => trialBalance
+});
 import crypto from "node:crypto";
 import { and as and2, asc as asc2, desc as desc2, eq as eq4, inArray, sql as sql2 } from "drizzle-orm";
 
@@ -1377,10 +1442,13 @@ function round22(n) {
 function isDebitNormal(type) {
   const normalized = (type ?? "").trim().toLowerCase();
   if (!normalized) return true;
+  if (normalized.includes("prepaid") || normalized.includes("advance") || normalized.includes("receivable") || normalized.includes("debtor") || normalized.includes("stock") || normalized.includes("inventory") || normalized.includes("cash") || normalized.includes("bank")) {
+    return true;
+  }
   if (normalized.includes("liab") || normalized.includes("payable") || normalized.includes("loan") || normalized.includes("creditor") || normalized.includes("equity") || normalized.includes("capital") || normalized.includes("reserve") || normalized.includes("retained") || normalized.includes("income") || normalized.includes("revenue") || normalized.includes("sales")) {
     return false;
   }
-  return normalized === "asset" || normalized === "expense" || normalized.includes("asset") || normalized.includes("cash") || normalized.includes("bank") || normalized.includes("receivable") || normalized.includes("debtor") || normalized.includes("stock") || normalized.includes("inventory") || normalized.includes("expense") || normalized.includes("cost") || normalized.includes("purchase");
+  return normalized === "asset" || normalized === "expense" || normalized.includes("asset") || normalized.includes("expense") || normalized.includes("cost") || normalized.includes("purchase");
 }
 function signedBalance(type, debit, credit) {
   const d = Number.isFinite(Number(debit)) ? Number(debit) : 0;
@@ -1393,7 +1461,8 @@ var DEFAULT_CHART = [
   { code: "2000", name: "Accounts Payable", type: "liability", group: "payable", isCashBank: false, isSystem: true },
   { code: "3000", name: "Owner's Equity", type: "equity", group: "equity", isCashBank: false, isSystem: true },
   { code: "4000", name: "Patient Revenue", type: "income", group: "revenue", isCashBank: false, isSystem: true },
-  { code: "5000", name: "Clinic Expenses", type: "expense", group: "expense", isCashBank: false, isSystem: true }
+  { code: "5000", name: "Clinic Expenses", type: "expense", group: "expense", isCashBank: false, isSystem: true },
+  { code: "5010", name: "Purchases", type: "expense", group: "purchase", isCashBank: false, isSystem: true }
 ];
 var CASH_CODE = "1000";
 var BANK_CODE = "1010";
@@ -1430,12 +1499,73 @@ function accountForPaidFrom(paidFrom) {
   return BANK_METHODS.has(normalized) ? BANK_CODE : CASH_CODE;
 }
 function trialTotals(rows) {
-  const debit = round22(rows.reduce((s, r) => s + (Number.isFinite(Number(r.debit)) ? Number(r.debit) : 0), 0));
-  const credit = round22(rows.reduce((s, r) => s + (Number.isFinite(Number(r.credit)) ? Number(r.credit) : 0), 0));
+  const debit = round22(
+    rows.reduce((s, r) => s + (Number.isFinite(Number(r.debit)) ? Number(r.debit) : 0), 0)
+  );
+  const credit = round22(
+    rows.reduce((s, r) => s + (Number.isFinite(Number(r.credit)) ? Number(r.credit) : 0), 0)
+  );
   return { debit, credit, balanced: Math.abs(debit - credit) < 5e-3 };
+}
+function nonNegNum(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+function calculateActualClosingStock(inputs) {
+  let totalClosingQty = 0;
+  let totalClosingValue = 0;
+  const items = inputs.map((row) => {
+    const openingQty = nonNegNum(row.openingQty, 0);
+    const fallbackRate = nonNegNum(row.fallbackUnitCost, 0);
+    const openingRate = row.openingUnitCost !== void 0 && row.openingUnitCost !== null ? nonNegNum(row.openingUnitCost, fallbackRate) : fallbackRate;
+    const openingCost = round22(openingQty * openingRate);
+    const purchasedQty = nonNegNum(row.purchasedQty, 0);
+    const purchasedCost = round22(nonNegNum(row.purchasedCost, 0));
+    const soldQty = nonNegNum(row.soldQty, 0);
+    const totalInQty = openingQty + purchasedQty;
+    const totalInCost = round22(openingCost + purchasedCost);
+    const rawUnitCost = totalInQty > 0 && totalInCost > 0 ? totalInCost / totalInQty : fallbackRate;
+    const avgUnitCost = round22(rawUnitCost);
+    const closingQty = Math.max(0, round22(totalInQty - soldQty));
+    const closingValue = round22(closingQty * rawUnitCost);
+    totalClosingQty = round22(totalClosingQty + closingQty);
+    totalClosingValue = round22(totalClosingValue + closingValue);
+    return {
+      itemId: row.itemId,
+      name: row.name ?? row.itemId,
+      unit: row.unit ?? "pcs",
+      openingQty,
+      purchasedQty,
+      soldQty,
+      closingQty,
+      avgUnitCost,
+      closingValue
+    };
+  });
+  return {
+    totalClosingQty,
+    totalClosingValue,
+    items
+  };
 }
 
 // server/ledger.ts
+var PURCHASE_LEDGER_CODE = "5100";
+function extractPgError(err) {
+  const rec = err && typeof err === "object" ? err : {};
+  const cause = rec.cause && typeof rec.cause === "object" ? rec.cause : {};
+  return {
+    code: String(rec.code ?? cause.code ?? ""),
+    constraint: String(rec.constraint ?? cause.constraint ?? ""),
+    detail: String(rec.detail ?? cause.detail ?? "")
+  };
+}
+function isUniqueViolation2(err) {
+  const { code } = extractPgError(err);
+  if (code === "23505") return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /duplicate key value violates unique constraint/i.test(msg);
+}
 async function withLedgerTx(exec, fn) {
   if (exec) return await fn(exec);
   const dbWithTx = db;
@@ -1458,19 +1588,51 @@ var normalizePartyName = (raw, fallback) => {
   const cleaned = String(raw ?? "").trim().replace(/\s+/g, " ");
   return cleaned || fallback;
 };
-var toLocalDateISO = (value) => {
+var parseDatePartsUTC = (value) => {
   if (!value) return null;
   if (typeof value === "string") {
     const trimmed = value.trim();
-    const dateOnlyMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})$/);
-    if (dateOnlyMatch) return dateOnlyMatch[1];
+    const dateOnlyMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (dateOnlyMatch) {
+      const y = Number(dateOnlyMatch[1]);
+      const m = Number(dateOnlyMatch[2]);
+      const d = Number(dateOnlyMatch[3]);
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return { y, m, d };
+      }
+      return null;
+    }
+    const isoPrefix = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[T\s]/);
+    if (isoPrefix) {
+      const y = Number(isoPrefix[1]);
+      const m = Number(isoPrefix[2]);
+      const d = Number(isoPrefix[3]);
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return { y, m, d };
+      }
+    }
   }
   const parsed = value instanceof Date ? value : new Date(String(value));
   if (Number.isNaN(parsed.getTime())) return null;
-  const y = parsed.getFullYear();
-  const m = String(parsed.getMonth() + 1).padStart(2, "0");
-  const d = String(parsed.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+  return {
+    y: parsed.getFullYear(),
+    m: parsed.getMonth() + 1,
+    d: parsed.getDate()
+  };
+};
+var toLocalDateISO = (value) => {
+  const parts = parseDatePartsUTC(value);
+  if (!parts) return null;
+  return `${String(parts.y).padStart(4, "0")}-${String(parts.m).padStart(2, "0")}-${String(parts.d).padStart(2, "0")}`;
+};
+var dateISOToDisplayTimestamp = (dateIso) => {
+  const clean = toLocalDateISO(dateIso) ?? todayISO();
+  return `${clean}T00:00:00`;
+};
+var toSortTimestamp = (value) => {
+  const parts = parseDatePartsUTC(value);
+  if (!parts) return 0;
+  return Date.UTC(parts.y, parts.m - 1, parts.d, 0, 0, 0, 0);
 };
 function formatAdvanceLabel(description) {
   return description.replace(/^Advance Receipt(?:\s+\S+)?\s+[—-]\s+/i, "Advance \u2014 ");
@@ -1524,6 +1686,110 @@ async function allocateNextSalesReceiptNo(ownerId, reservedNumbers, exec) {
   reservedNumbers?.add(nextNum);
   return `REC-${String(nextNum).padStart(4, "0")}`;
 }
+async function ensurePurchaseLedger(runner, ownerId, existingLedgers) {
+  const pool = existingLedgers ?? await runner.select().from(ledgers).where(eq4(ledgers.ownerId, ownerId));
+  const matched = pool.find((l) => l.code === PURCHASE_LEDGER_CODE) ?? pool.find((l) => l.group === "purchase" || /^purchases?$/i.test(l.name.trim()));
+  if (matched) return matched;
+  const used = new Set(pool.map((l) => l.code));
+  let code = PURCHASE_LEDGER_CODE;
+  if (used.has(code)) {
+    let n = 5101;
+    while (used.has(String(n))) n += 1;
+    code = String(n);
+  }
+  const [created] = await runner.insert(ledgers).values({
+    ownerId,
+    code,
+    name: "Purchases",
+    type: "expense",
+    group: "purchase",
+    isCashBank: false,
+    isSystem: true,
+    notes: "Trading and stock purchase ledger"
+  }).onConflictDoNothing().returning();
+  const resolved = created ?? (await runner.select().from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.code, code))).limit(1))[0];
+  if (resolved && existingLedgers && !existingLedgers.some((item) => item.id === resolved.id)) {
+    existingLedgers.push(resolved);
+  }
+  return resolved;
+}
+async function computeActualClosingStock(ownerId, opts, tx) {
+  const runner = tx ?? db;
+  const [itemRows, pBills, pItems, sBills, sItems, openProvisions, provItems] = await Promise.all([
+    runner.select().from(tradeItems).where(eq4(tradeItems.ownerId, ownerId)),
+    runner.select().from(purchaseBills).where(eq4(purchaseBills.ownerId, ownerId)),
+    runner.select().from(purchaseItems).where(eq4(purchaseItems.ownerId, ownerId)),
+    runner.select().from(salesBills).where(eq4(salesBills.ownerId, ownerId)),
+    runner.select().from(salesItems).where(eq4(salesItems.ownerId, ownerId)),
+    runner.select().from(provisionBills).where(and2(eq4(provisionBills.ownerId, ownerId), eq4(provisionBills.status, "open"))),
+    runner.select().from(provisionBillItems).where(eq4(provisionBillItems.ownerId, ownerId))
+  ]);
+  const cleanStart = opts?.startDate ? toLocalDateISO(opts.startDate) : null;
+  const cleanAsOf = opts?.asOfDate ? toLocalDateISO(opts.asOfDate) : null;
+  const inDateWindow = (isoDate2) => {
+    if (!isoDate2) return true;
+    if (cleanStart && isoDate2 < cleanStart) return false;
+    if (cleanAsOf && isoDate2 > cleanAsOf) return false;
+    return true;
+  };
+  const validPurchaseIds = new Set(
+    pBills.filter((b) => inDateWindow(toLocalDateISO(b.purchasedAt))).map((b) => b.id)
+  );
+  const validSaleIds = new Set(
+    sBills.filter((b) => inDateWindow(toLocalDateISO(b.soldAt))).map((b) => b.id)
+  );
+  const purchasedMap = /* @__PURE__ */ new Map();
+  for (const pi of pItems) {
+    if (!pi.itemId || !validPurchaseIds.has(pi.purchaseId)) continue;
+    const qty = Math.max(0, num(pi.quantity));
+    const unitCost = Math.max(0, num(pi.unitCost));
+    const rawLineTotal = num(pi.lineTotal);
+    const lineCost = round2(rawLineTotal > 0 ? rawLineTotal : qty * unitCost);
+    const cur = purchasedMap.get(pi.itemId) ?? { qty: 0, cost: 0 };
+    cur.qty = round2(cur.qty + qty);
+    cur.cost = round2(cur.cost + lineCost);
+    purchasedMap.set(pi.itemId, cur);
+  }
+  const soldMap = /* @__PURE__ */ new Map();
+  for (const si of sItems) {
+    if (!si.itemId || !validSaleIds.has(si.salesId)) continue;
+    const qty = Math.max(0, num(si.quantity));
+    soldMap.set(si.itemId, round2((soldMap.get(si.itemId) ?? 0) + qty));
+  }
+  for (const prov of openProvisions) {
+    const provDate = toLocalDateISO(prov.provisionedAt);
+    if (!inDateWindow(provDate)) continue;
+    const lines = provItems.filter((line) => line.provisionBillId === prov.id);
+    for (const line of lines) {
+      const itemId = String(line.itemId ?? line.id ?? "");
+      if (!itemId) continue;
+      const qty = Math.max(0, num(line.quantity));
+      if (qty > 0) {
+        soldMap.set(itemId, round2((soldMap.get(itemId) ?? 0) + qty));
+      }
+    }
+  }
+  const movementInputs = itemRows.map((it) => {
+    const rec = it;
+    const rawOpening = Number(rec.openingStock ?? rec.opening_stock ?? 0);
+    const openingQty = Number.isFinite(rawOpening) && rawOpening > 0 ? rawOpening : 0;
+    const baseBuyRate = Math.max(0, num(it.purchasePrice));
+    const p = purchasedMap.get(it.id) ?? { qty: 0, cost: 0 };
+    const soldQty = soldMap.get(it.id) ?? 0;
+    return {
+      itemId: it.id,
+      name: it.name,
+      unit: it.unit,
+      openingQty,
+      openingUnitCost: baseBuyRate,
+      fallbackUnitCost: baseBuyRate,
+      purchasedQty: p.qty,
+      purchasedCost: p.cost,
+      soldQty
+    };
+  });
+  return calculateActualClosingStock(movementInputs);
+}
 async function deleteVoucherById(ownerId, entryId, tx) {
   const cleanId = entryId.trim();
   if (!cleanId) {
@@ -1562,8 +1828,8 @@ async function deleteVoucherById(ownerId, entryId, tx) {
       const qtyByItem = /* @__PURE__ */ new Map();
       for (const l of pLines) {
         if (!l.itemId) continue;
-        const q = Math.max(0, Math.floor(num(l.quantity)));
-        if (q > 0) qtyByItem.set(l.itemId, (qtyByItem.get(l.itemId) ?? 0) + q);
+        const q = round2(Math.max(0, num(l.quantity)));
+        if (q > 0) qtyByItem.set(l.itemId, round2((qtyByItem.get(l.itemId) ?? 0) + q));
       }
       const itemIds = [...qtyByItem.keys()];
       const catalog = itemIds.length > 0 ? await d.select({ id: tradeItems.id, stockQty: tradeItems.stockQty }).from(tradeItems).where(and2(eq4(tradeItems.ownerId, ownerId), inArray(tradeItems.id, itemIds))) : [];
@@ -1575,7 +1841,7 @@ async function deleteVoucherById(ownerId, entryId, tx) {
       for (const [itemId, q] of qtyByItem.entries()) {
         const cur = stockById.get(itemId);
         if (cur !== void 0) {
-          await d.update(tradeItems).set({ stockQty: Math.max(0, cur - q), updatedAt: /* @__PURE__ */ new Date() }).where(and2(eq4(tradeItems.id, itemId), eq4(tradeItems.ownerId, ownerId)));
+          await d.update(tradeItems).set({ stockQty: round2(Math.max(0, cur - q)), updatedAt: /* @__PURE__ */ new Date() }).where(and2(eq4(tradeItems.id, itemId), eq4(tradeItems.ownerId, ownerId)));
         }
       }
     } else if (entry.sourceType === "sale" && entry.sourceId) {
@@ -1584,8 +1850,8 @@ async function deleteVoucherById(ownerId, entryId, tx) {
       const restoreByItem = /* @__PURE__ */ new Map();
       for (const l of sLines) {
         if (!l.itemId) continue;
-        const q = Math.max(0, Math.floor(num(l.quantity)));
-        if (q > 0) restoreByItem.set(l.itemId, (restoreByItem.get(l.itemId) ?? 0) + q);
+        const q = round2(Math.max(0, num(l.quantity)));
+        if (q > 0) restoreByItem.set(l.itemId, round2((restoreByItem.get(l.itemId) ?? 0) + q));
       }
       const itemIds = [...restoreByItem.keys()];
       const catalog = itemIds.length > 0 ? await d.select({ id: tradeItems.id, stockQty: tradeItems.stockQty }).from(tradeItems).where(and2(eq4(tradeItems.ownerId, ownerId), inArray(tradeItems.id, itemIds))) : [];
@@ -1609,13 +1875,13 @@ async function deleteVoucherById(ownerId, entryId, tx) {
         for (const [itemId, q] of restoreByItem.entries()) {
           const cur = stockById.get(itemId);
           if (cur !== void 0) {
-            await d.update(tradeItems).set({ stockQty: cur + q, updatedAt: /* @__PURE__ */ new Date() }).where(and2(eq4(tradeItems.id, itemId), eq4(tradeItems.ownerId, ownerId)));
+            await d.update(tradeItems).set({ stockQty: round2(cur + q), updatedAt: /* @__PURE__ */ new Date() }).where(and2(eq4(tradeItems.id, itemId), eq4(tradeItems.ownerId, ownerId)));
           }
         }
       }
     } else if (entry.sourceType === "sale_receipt" && entry.sourceId) {
       const saleId = entry.sourceId.split(":")[0]?.trim();
-      if (saleId) {
+      if (saleId && voucherAmount > 0) {
         const [sale] = await d.select({ id: salesBills.id, total: salesBills.total, paidAmount: salesBills.paidAmount }).from(salesBills).where(and2(eq4(salesBills.id, saleId), eq4(salesBills.ownerId, ownerId))).limit(1);
         if (sale) {
           const currentPaid = round2(Math.max(0, num(sale.paidAmount)));
@@ -1645,6 +1911,7 @@ async function deleteAllVouchersInBooks(ownerId, tx) {
 async function ensureChart(ownerId, tx) {
   const runner = tx ?? db;
   await runner.insert(ledgers).values(DEFAULT_CHART.map((a) => ({ ownerId, ...a }))).onConflictDoNothing();
+  await ensurePurchaseLedger(runner, ownerId);
 }
 async function listLedgers(ownerId, tx) {
   await ensureChart(ownerId, tx);
@@ -1682,68 +1949,109 @@ function contraCodeForAccount(account) {
   if (account === "bank") return accountForPaidFrom("bank");
   return EQUITY_CODE;
 }
+function cacheLedgerRecord(cache, rec) {
+  if (!cache) return;
+  const clean = rec.name.trim().replace(/\s+/g, " ").toLowerCase();
+  cache.set(clean, rec);
+  cache.set(clean.replace(/^customer\s*-\s*/i, ""), rec);
+  cache.set(clean.replace(/^supplier\s*-\s*/i, ""), rec);
+}
+async function resolvePartyLedgerInternal(d, ownerId, partyName, ctx) {
+  const cleanName = normalizePartyName(partyName, "Customer");
+  const prefixedName = `Customer - ${cleanName}`;
+  const prefixedTarget = prefixedName.toLowerCase();
+  const plainTarget = cleanName.toLowerCase();
+  if (ctx?.cache?.has(prefixedTarget)) {
+    return ctx.cache.get(prefixedTarget);
+  }
+  if (ctx?.cache?.has(plainTarget)) {
+    return ctx.cache.get(plainTarget);
+  }
+  const ledgerPool = ctx?.allLedgers ?? await d.select().from(ledgers).where(eq4(ledgers.ownerId, ownerId));
+  const matched = ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget) ?? ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget);
+  if (matched) {
+    cacheLedgerRecord(ctx?.cache, matched);
+    return matched;
+  }
+  const used = ctx?.usedCodes ?? new Set(ledgerPool.map((r) => r.code));
+  let n = 1001;
+  while (used.has(String(n))) n += 1;
+  const code = String(n);
+  used.add(code);
+  const [created] = await d.insert(ledgers).values({
+    ownerId,
+    code,
+    name: prefixedName,
+    type: "asset",
+    group: "customer",
+    isCashBank: false,
+    isSystem: false,
+    notes: `Customer/patient ledger for ${cleanName}`
+  }).onConflictDoNothing().returning();
+  const resolved = created ?? (await d.select().from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.code, code))).limit(1))[0] ?? (await d.select().from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.name, prefixedName))).limit(1))[0] ?? ledgerPool[0];
+  if (resolved) {
+    if (ctx?.allLedgers && !ctx.allLedgers.some((item) => item.id === resolved.id)) {
+      ctx.allLedgers.push(resolved);
+    }
+    cacheLedgerRecord(ctx?.cache, resolved);
+  }
+  return resolved;
+}
+async function resolveSupplierLedgerInternal(d, ownerId, supplierName, ctx) {
+  const cleanName = normalizePartyName(supplierName, "Supplier");
+  const prefixedName = `Supplier - ${cleanName}`;
+  const prefixedTarget = prefixedName.toLowerCase();
+  const plainTarget = cleanName.toLowerCase();
+  if (ctx?.cache?.has(prefixedTarget)) {
+    return ctx.cache.get(prefixedTarget);
+  }
+  if (ctx?.cache?.has(plainTarget)) {
+    return ctx.cache.get(plainTarget);
+  }
+  const ledgerPool = ctx?.allLedgers ?? await d.select().from(ledgers).where(eq4(ledgers.ownerId, ownerId));
+  const matched = ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget) ?? ledgerPool.find(
+    (l) => l.type === "liability" && l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget
+  );
+  if (matched) {
+    cacheLedgerRecord(ctx?.cache, matched);
+    return matched;
+  }
+  const used = ctx?.usedCodes ?? new Set(ledgerPool.map((r) => r.code));
+  let n = 2001;
+  while (used.has(String(n))) n += 1;
+  const code = String(n);
+  used.add(code);
+  const [created] = await d.insert(ledgers).values({
+    ownerId,
+    code,
+    name: prefixedName,
+    type: "liability",
+    group: "supplier",
+    isCashBank: false,
+    isSystem: false,
+    notes: `Supplier payable ledger for ${cleanName}`
+  }).onConflictDoNothing().returning();
+  const resolved = created ?? (await d.select().from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.code, code))).limit(1))[0] ?? (await d.select().from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.name, prefixedName))).limit(1))[0] ?? ledgerPool[0];
+  if (resolved) {
+    if (ctx?.allLedgers && !ctx.allLedgers.some((item) => item.id === resolved.id)) {
+      ctx.allLedgers.push(resolved);
+    }
+    cacheLedgerRecord(ctx?.cache, resolved);
+  }
+  return resolved;
+}
 async function ensurePartyLedger(ownerId, partyName, tx) {
   return await withLedgerTx(tx, async (d) => {
     await acquireOwnerLock(d, ownerId);
     await ensureChart(ownerId, d);
-    const cleanName = normalizePartyName(partyName, "Customer");
-    const prefixedTarget = `customer - ${cleanName}`.toLowerCase();
-    const plainTarget = cleanName.toLowerCase();
-    const existing = await d.select().from(ledgers).where(eq4(ledgers.ownerId, ownerId));
-    const matched = existing.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget) ?? existing.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget);
-    if (matched) {
-      return matched;
-    }
-    const used = new Set(existing.map((r) => r.code));
-    let n = 1001;
-    while (used.has(String(n))) n += 1;
-    const code = String(n);
-    const [created] = await d.insert(ledgers).values({
-      ownerId,
-      code,
-      name: `Customer - ${cleanName}`,
-      type: "asset",
-      group: "customer",
-      isCashBank: false,
-      isSystem: false,
-      notes: `Customer/patient ledger for ${cleanName}`
-    }).onConflictDoNothing().returning();
-    if (created) return created;
-    const [refetched] = await d.select().from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.code, code))).limit(1);
-    return refetched ?? existing[0];
+    return await resolvePartyLedgerInternal(d, ownerId, partyName);
   });
 }
 async function ensureSupplierLedger(ownerId, supplierName, tx) {
   return await withLedgerTx(tx, async (d) => {
     await acquireOwnerLock(d, ownerId);
     await ensureChart(ownerId, d);
-    const cleanName = normalizePartyName(supplierName, "Supplier");
-    const prefixedTarget = `supplier - ${cleanName}`.toLowerCase();
-    const plainTarget = cleanName.toLowerCase();
-    const existing = await d.select().from(ledgers).where(eq4(ledgers.ownerId, ownerId));
-    const matched = existing.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget) ?? existing.find(
-      (l) => l.type === "liability" && l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget
-    );
-    if (matched) {
-      return matched;
-    }
-    const used = new Set(existing.map((r) => r.code));
-    let n = 2001;
-    while (used.has(String(n))) n += 1;
-    const code = String(n);
-    const [created] = await d.insert(ledgers).values({
-      ownerId,
-      code,
-      name: `Supplier - ${cleanName}`,
-      type: "liability",
-      group: "supplier",
-      isCashBank: false,
-      isSystem: false,
-      notes: `Supplier payable ledger for ${cleanName}`
-    }).onConflictDoNothing().returning();
-    if (created) return created;
-    const [refetched] = await d.select().from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.code, code))).limit(1);
-    return refetched ?? existing[0];
+    return await resolveSupplierLedgerInternal(d, ownerId, supplierName);
   });
 }
 async function createLedger(ownerId, input, tx) {
@@ -1838,29 +2146,56 @@ async function postEntry(ownerId, input, tx) {
     for (const c of codes) {
       if (!byCode.has(c)) throw new Error(`Ledger ${c} is missing from the chart of accounts.`);
     }
-    const entryNo = await allocateNextJournalEntryNo(ownerId, d);
     const entryId = crypto.randomUUID();
     const safeDate = toLocalDateISO(input.entryDate) ?? todayISO();
-    await d.insert(journalEntries).values({
-      id: entryId,
-      ownerId,
-      entryNo,
-      entryDate: safeDate,
-      description: input.description,
-      sourceType: input.sourceType,
-      sourceId: input.sourceId
-    });
+    let insertedEntryId = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const entryNo = await allocateNextJournalEntryNo(ownerId, d);
+      try {
+        const [inserted] = await d.insert(journalEntries).values({
+          id: entryId,
+          ownerId,
+          entryNo,
+          entryDate: safeDate,
+          description: input.description,
+          sourceType: input.sourceType,
+          sourceId: input.sourceId
+        }).onConflictDoNothing().returning({ id: journalEntries.id });
+        if (inserted) {
+          insertedEntryId = inserted.id;
+          break;
+        }
+        const raceExisting = await d.select({ id: journalEntries.id }).from(journalEntries).where(
+          and2(
+            eq4(journalEntries.ownerId, ownerId),
+            eq4(journalEntries.sourceType, input.sourceType),
+            eq4(journalEntries.sourceId, input.sourceId)
+          )
+        ).limit(1);
+        if (raceExisting.length > 0) {
+          return raceExisting[0].id;
+        }
+      } catch (err) {
+        if (isUniqueViolation2(err) && attempt < 4) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!insertedEntryId) {
+      return null;
+    }
     await d.insert(journalLines).values(
       lines.map((l) => ({
         ownerId,
-        entryId,
+        entryId: insertedEntryId,
         ledgerId: byCode.get(l.code),
         debit: str(l.debit),
         credit: str(l.credit),
         memo: l.memo ?? null
       }))
     );
-    return entryId;
+    return insertedEntryId;
   });
 }
 async function replaceJournalEntryForSource(ownerId, sourceType, sourceId, tx) {
@@ -2009,6 +2344,7 @@ async function postPurchase(ownerId, purchase, tx) {
     } else {
       creditCode = accountForPaidFrom(purchase.paymentMethod);
     }
+    const purchaseLedger = await ensurePurchaseLedger(d, ownerId);
     return postEntry(
       ownerId,
       {
@@ -2017,7 +2353,7 @@ async function postPurchase(ownerId, purchase, tx) {
         sourceType: "purchase",
         sourceId: purchase.id,
         lines: [
-          { code: EXPENSE_CODE, debit: amount, memo: `Purchase ${purchase.purchaseNo}` },
+          { code: purchaseLedger.code, debit: amount, memo: `Purchase ${purchase.purchaseNo}` },
           { code: creditCode, credit: amount, memo: purchase.supplierName }
         ]
       },
@@ -2137,26 +2473,38 @@ async function recordSalePayment(ownerId, input, tx) {
     if (!byCode.has(customerLedger.code)) {
       throw new Error(`Ledger ${customerLedger.code} is missing from the chart of accounts.`);
     }
-    const entryNo = await allocateNextJournalEntryNo(ownerId, d);
     const receiptNo = await allocateNextSalesReceiptNo(ownerId, void 0, d);
     const entryDate = toLocalDateISO(input.paidAt) ?? todayISO();
     const paymentEventId = `${sale.id}:${crypto.randomUUID()}`;
     const entryId = crypto.randomUUID();
     const cleanNotes = input.notes?.trim();
     const description = `Receipt ${receiptNo} (${sale.salesNo}) \u2014 ${sale.customerName}${cleanNotes ? `: ${cleanNotes}` : ""}`;
-    await d.insert(journalEntries).values({
-      id: entryId,
-      ownerId,
-      entryNo,
-      entryDate,
-      description,
-      sourceType: "sale_receipt",
-      sourceId: paymentEventId
-    });
+    let insertedEntryId = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const entryNo = await allocateNextJournalEntryNo(ownerId, d);
+      try {
+        const [inserted] = await d.insert(journalEntries).values({
+          id: entryId,
+          ownerId,
+          entryNo,
+          entryDate,
+          description,
+          sourceType: "sale_receipt",
+          sourceId: paymentEventId
+        }).returning({ id: journalEntries.id });
+        insertedEntryId = inserted?.id ?? entryId;
+        break;
+      } catch (err) {
+        if (isUniqueViolation2(err) && attempt < 4) {
+          continue;
+        }
+        throw err;
+      }
+    }
     await d.insert(journalLines).values([
       {
         ownerId,
-        entryId,
+        entryId: insertedEntryId,
         ledgerId: byCode.get(methodCode),
         debit: str(appliedAmount),
         credit: str(0),
@@ -2164,7 +2512,7 @@ async function recordSalePayment(ownerId, input, tx) {
       },
       {
         ownerId,
-        entryId,
+        entryId: insertedEntryId,
         ledgerId: byCode.get(customerLedger.code),
         debit: str(0),
         credit: str(appliedAmount),
@@ -2175,7 +2523,7 @@ async function recordSalePayment(ownerId, input, tx) {
       id: sale.id,
       salesNo: sale.salesNo,
       receiptNo,
-      entryId,
+      entryId: insertedEntryId,
       total,
       paidAmount: nextPaid,
       dueAmount: nextDue
@@ -2186,7 +2534,7 @@ async function createLiability(ownerId, input, tx) {
   return await withLedgerTx(tx, async (d) => {
     await acquireOwnerLock(d, ownerId);
     await ensureChart(ownerId, d);
-    const existing = await d.select({ code: ledgers.code }).from(ledgers).where(and2(eq4(ledgers.ownerId, ownerId), eq4(ledgers.type, "liability")));
+    const existing = await d.select({ code: ledgers.code }).from(ledgers).where(eq4(ledgers.ownerId, ownerId));
     const used = new Set(existing.map((r) => r.code));
     let n = 2001;
     while (used.has(String(n))) n += 1;
@@ -2293,6 +2641,7 @@ async function transferCashBank(ownerId, input, tx) {
   });
 }
 async function syncBooks(ownerId, tx) {
+  const errors = [];
   await withLedgerTx(tx, async (d) => {
     await acquireOwnerLock(d, ownerId);
     await ensureChart(ownerId, d);
@@ -2320,6 +2669,7 @@ async function syncBooks(ownerId, tx) {
       }).from(journalEntries).where(eq4(journalEntries.ownerId, ownerId)),
       d.select({ id: patients.id, fullName: patients.fullName }).from(patients).where(eq4(patients.ownerId, ownerId))
     ]);
+    const purchaseLedger = await ensurePurchaseLedger(d, ownerId, allLedgers);
     const entryIds = existingEntries.map((e) => e.id);
     const existingLines = entryIds.length > 0 ? await d.select({
       entryId: journalLines.entryId,
@@ -2354,80 +2704,22 @@ async function syncBooks(ownerId, tx) {
       list.push({ id: e.id, description: e.description });
       entriesBySource.set(key, list);
     }
-    const partyLedgerCache = /* @__PURE__ */ new Map();
-    const getOrCreatePartyLedger = async (partyName) => {
-      const cleanName = normalizePartyName(partyName, "Customer");
-      const prefixedTarget = `customer - ${cleanName}`.toLowerCase();
-      const plainTarget = cleanName.toLowerCase();
-      const cached = partyLedgerCache.get(prefixedTarget);
-      if (cached) return cached;
-      const matched = allLedgers.find(
-        (l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget
-      ) ?? allLedgers.find(
-        (l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget
-      );
-      if (matched) {
-        partyLedgerCache.set(prefixedTarget, matched);
-        return matched;
-      }
-      let n = 1001;
-      while (usedCodes.has(String(n))) n += 1;
-      const code = String(n);
-      usedCodes.add(code);
-      const [created] = await d.insert(ledgers).values({
-        ownerId,
-        code,
-        name: `Customer - ${cleanName}`,
-        type: "asset",
-        group: "customer",
-        isCashBank: false,
-        isSystem: false,
-        notes: `Customer/patient ledger for ${cleanName}`
-      }).onConflictDoNothing().returning();
-      const resolved = created ?? allLedgers.find((l) => l.code === code) ?? allLedgers[0];
-      if (resolved) {
-        allLedgers.push(resolved);
-        partyLedgerCache.set(prefixedTarget, resolved);
-      }
-      return resolved;
+    const partyCtx = {
+      allLedgers,
+      usedCodes,
+      cache: /* @__PURE__ */ new Map()
     };
-    const supplierLedgerCache = /* @__PURE__ */ new Map();
-    const getOrCreateSupplierLedger = async (supplierName) => {
-      const cleanName = normalizePartyName(supplierName, "Supplier");
-      const prefixedTarget = `supplier - ${cleanName}`.toLowerCase();
-      const plainTarget = cleanName.toLowerCase();
-      const cached = supplierLedgerCache.get(prefixedTarget);
-      if (cached) return cached;
-      const matched = allLedgers.find(
-        (l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget
-      ) ?? allLedgers.find(
-        (l) => l.type === "liability" && l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget
-      );
-      if (matched) {
-        supplierLedgerCache.set(prefixedTarget, matched);
-        return matched;
-      }
-      let n = 2001;
-      while (usedCodes.has(String(n))) n += 1;
-      const code = String(n);
-      usedCodes.add(code);
-      const [created] = await d.insert(ledgers).values({
-        ownerId,
-        code,
-        name: `Supplier - ${cleanName}`,
-        type: "liability",
-        group: "supplier",
-        isCashBank: false,
-        isSystem: false,
-        notes: `Supplier payable ledger for ${cleanName}`
-      }).onConflictDoNothing().returning();
-      const resolved = created ?? allLedgers.find((l) => l.code === code) ?? allLedgers[0];
-      if (resolved) {
-        allLedgers.push(resolved);
-        supplierLedgerCache.set(prefixedTarget, resolved);
-      }
-      return resolved;
+    const supplierCtx = {
+      allLedgers,
+      usedCodes,
+      cache: /* @__PURE__ */ new Map()
     };
+    for (const l of allLedgers) {
+      cacheLedgerRecord(partyCtx.cache, l);
+      cacheLedgerRecord(supplierCtx.cache, l);
+    }
+    const getOrCreatePartyLedger = (partyName) => resolvePartyLedgerInternal(d, ownerId, partyName, partyCtx);
+    const getOrCreateSupplierLedger = (supplierName) => resolveSupplierLedgerInternal(d, ownerId, supplierName, supplierCtx);
     const entryTargetsParty = async (sourceType, sourceId, partyLedgerId) => {
       const eList = entriesBySource.get(`${sourceType}:${sourceId}`);
       if (!eList || eList.length === 0) return false;
@@ -2459,7 +2751,9 @@ async function syncBooks(ownerId, tx) {
           d
         );
       } catch (err) {
-        console.error(`[syncBooks] skipped invoice ${b.id}:`, err);
+        const msg = `invoice ${b.id}: ${err instanceof Error ? err.message : String(err)}`;
+        errors.push(msg);
+        console.error(`[syncBooks] skipped ${msg}`);
       }
     }
     for (const r of receiptRows) {
@@ -2482,12 +2776,19 @@ async function syncBooks(ownerId, tx) {
           d
         );
       } catch (err) {
-        console.error(`[syncBooks] skipped receipt ${r.id}:`, err);
+        const msg = `receipt ${r.id}: ${err instanceof Error ? err.message : String(err)}`;
+        errors.push(msg);
+        console.error(`[syncBooks] skipped ${msg}`);
       }
     }
     for (const e of expenseRows) {
       if (entriesBySource.has(`expense:${e.id}`)) continue;
-      if (e.paidFrom === "credit") continue;
+      const expRec = e;
+      const liabilityLedgerId = typeof expRec.liabilityLedgerId === "string" ? expRec.liabilityLedgerId : typeof expRec.liability_ledger_id === "string" ? expRec.liability_ledger_id : null;
+      if (e.paidFrom === "credit" && !liabilityLedgerId) {
+        errors.push(`expense ${e.id}: credit expense missing liability ledger`);
+        continue;
+      }
       try {
         await postExpense(
           ownerId,
@@ -2497,21 +2798,25 @@ async function syncBooks(ownerId, tx) {
             category: e.category,
             description: e.description,
             spentAt: toLocalDateISO(e.spentAt) ?? todayISO(),
-            paidFrom: e.paidFrom ?? "cash"
+            paidFrom: e.paidFrom ?? "cash",
+            liabilityLedgerId
           },
           d
         );
       } catch (err) {
-        console.error(`[syncBooks] skipped expense ${e.id}:`, err);
+        const msg = `expense ${e.id}: ${err instanceof Error ? err.message : String(err)}`;
+        errors.push(msg);
+        console.error(`[syncBooks] skipped ${msg}`);
       }
     }
     for (const p of purchaseRows) {
       try {
+        const eList = entriesBySource.get(`purchase:${p.id}`) ?? [];
+        const hasPurchaseLedgerLine = Boolean(purchaseLedger) && eList.some((item) => ledgersInEntry.get(item.id)?.has(purchaseLedger.id));
         if (p.paymentMethod === "credit") {
           const supplierLedger = await getOrCreateSupplierLedger(p.supplierName);
-          const eList = entriesBySource.get(`purchase:${p.id}`) ?? [];
           const hasSupplierLine = Boolean(supplierLedger) && eList.some((item) => ledgersInEntry.get(item.id)?.has(supplierLedger.id));
-          if (hasSupplierLine) continue;
+          if (hasSupplierLine && hasPurchaseLedgerLine) continue;
           if (eList.length > 0) {
             await replaceJournalEntryForSource(ownerId, "purchase", p.id, d);
             entriesBySource.delete(`purchase:${p.id}`);
@@ -2531,6 +2836,10 @@ async function syncBooks(ownerId, tx) {
           );
           continue;
         }
+        if (eList.length > 0 && !hasPurchaseLedgerLine) {
+          await replaceJournalEntryForSource(ownerId, "purchase", p.id, d);
+          entriesBySource.delete(`purchase:${p.id}`);
+        }
         if (entriesBySource.has(`purchase:${p.id}`)) continue;
         await postPurchase(
           ownerId,
@@ -2545,7 +2854,9 @@ async function syncBooks(ownerId, tx) {
           d
         );
       } catch (err) {
-        console.error(`[syncBooks] skipped purchase ${p.id}:`, err);
+        const msg = `purchase ${p.id}: ${err instanceof Error ? err.message : String(err)}`;
+        errors.push(msg);
+        console.error(`[syncBooks] skipped ${msg}`);
       }
     }
     for (const s of saleRows) {
@@ -2577,7 +2888,9 @@ async function syncBooks(ownerId, tx) {
           d
         );
       } catch (err) {
-        console.error(`[syncBooks] skipped sale ${s.id}:`, err);
+        const msg = `sale ${s.id}: ${err instanceof Error ? err.message : String(err)}`;
+        errors.push(msg);
+        console.error(`[syncBooks] skipped ${msg}`);
       }
     }
     const legacyAr = allLedgers.find(
@@ -2590,9 +2903,12 @@ async function syncBooks(ownerId, tx) {
       }
     }
   });
+  return { ok: errors.length === 0, errors };
 }
-async function ledgerBalances(ownerId, tx) {
-  await syncBooks(ownerId, tx);
+async function ledgerBalances(ownerId, tx, opts) {
+  if (!opts?.skipSync) {
+    await syncBooks(ownerId, tx);
+  }
   const runner = tx ?? db;
   const rows = await runner.select({
     id: ledgers.id,
@@ -2623,8 +2939,8 @@ async function ledgerBalances(ownerId, tx) {
     };
   });
 }
-async function trialBalance(ownerId, tx) {
-  const rows = await ledgerBalances(ownerId, tx);
+async function trialBalance(ownerId, tx, opts) {
+  const rows = await ledgerBalances(ownerId, tx, opts);
   const trial = rows.map((r) => ({
     ledgerId: r.id,
     code: r.code,
@@ -2732,10 +3048,19 @@ async function ledgerStatement(ownerId, ledgerId, tx) {
     balance: running
   };
 }
-async function accountingOverview(ownerId, tx) {
+async function accountingOverview(ownerId, tx, opts) {
   const runner = tx ?? db;
-  const [balances, billRows, saleRowsRaw, receiptRows, expenseRows, purchaseRows, patientRows] = await Promise.all([
-    ledgerBalances(ownerId, tx),
+  const [
+    balances,
+    billRows,
+    saleRowsRaw,
+    receiptRows,
+    expenseRows,
+    purchaseRows,
+    patientRows,
+    actualClosingStock
+  ] = await Promise.all([
+    ledgerBalances(ownerId, tx, opts),
     runner.select().from(bills).where(eq4(bills.ownerId, ownerId)).orderBy(desc2(bills.issuedAt)),
     runner.select().from(salesBills).where(eq4(salesBills.ownerId, ownerId)).orderBy(desc2(salesBills.soldAt)),
     runner.select().from(receipts).where(eq4(receipts.ownerId, ownerId)),
@@ -2746,7 +3071,8 @@ async function accountingOverview(ownerId, tx) {
       fullName: patients.fullName,
       code: patients.code,
       phone: patients.phone
-    }).from(patients).where(eq4(patients.ownerId, ownerId))
+    }).from(patients).where(eq4(patients.ownerId, ownerId)),
+    computeActualClosingStock(ownerId, void 0, tx)
   ]);
   const patientById = new Map(patientRows.map((p) => [p.id, p]));
   const paidByBill = /* @__PURE__ */ new Map();
@@ -2759,7 +3085,7 @@ async function accountingOverview(ownerId, tx) {
     const p = patientById.get(b.patientId);
     const paid = round2(paidByBill.get(b.id) ?? 0);
     const total = round2(num(b.total));
-    const issuedIso = b.issuedAt ? new Date(b.issuedAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
+    const dateIso = toLocalDateISO(b.issuedAt) ?? todayISO();
     return {
       id: b.id,
       billNo: b.billNo,
@@ -2767,7 +3093,8 @@ async function accountingOverview(ownerId, tx) {
       patientName: p?.fullName ?? "Unknown patient",
       patientCode: p?.code ?? "\u2014",
       phone: p?.phone ?? null,
-      issuedAt: Number.isNaN(new Date(issuedIso).getTime()) ? (/* @__PURE__ */ new Date()).toISOString() : issuedIso,
+      issuedAt: dateISOToDisplayTimestamp(dateIso),
+      sortTs: toSortTimestamp(b.issuedAt),
       total,
       paid,
       due: dueOf(total, paid)
@@ -2777,8 +3104,6 @@ async function accountingOverview(ownerId, tx) {
     const total = round2(num(s.total));
     const paid = round2(Math.min(total, num(s.paidAmount)));
     const dateIso = toLocalDateISO(s.soldAt) ?? todayISO();
-    const parsedSoldAt = /* @__PURE__ */ new Date(`${dateIso}T00:00:00`);
-    const issuedAt = Number.isNaN(parsedSoldAt.getTime()) ? (/* @__PURE__ */ new Date()).toISOString() : parsedSoldAt.toISOString();
     return {
       id: s.id,
       billNo: s.salesNo,
@@ -2786,15 +3111,14 @@ async function accountingOverview(ownerId, tx) {
       patientName: normalizePartyName(s.customerName, "Customer"),
       patientCode: "SALE",
       phone: s.customerPhone ?? null,
-      issuedAt,
+      issuedAt: dateISOToDisplayTimestamp(dateIso),
+      sortTs: toSortTimestamp(s.soldAt),
       total,
       paid,
       due: dueOf(total, paid)
     };
   });
-  const salesRows = [...clinicSalesRows, ...tradeSalesRows].sort(
-    (a, b) => new Date(b.issuedAt).getTime() - new Date(a.issuedAt).getTime()
-  );
+  const salesRows = [...clinicSalesRows, ...tradeSalesRows].sort((a, b) => b.sortTs - a.sortTs).map(({ sortTs: _sortTs, ...rest }) => rest);
   const sales = round2(salesRows.reduce((s, r) => s + r.total, 0));
   const dueByParty = /* @__PURE__ */ new Map();
   for (const r of salesRows) {
@@ -2838,16 +3162,33 @@ async function accountingOverview(ownerId, tx) {
   const supplierBillsTotal = round2(
     purchaseRows.reduce((s, p) => s + round2(num(p.total)), 0)
   );
-  const unpaidSupplierBills = purchaseRows.filter((p) => {
-    if (p.paymentMethod !== "credit") return false;
+  const remainingBalanceBySupplierLedgerId = /* @__PURE__ */ new Map();
+  for (const b of balances) {
+    if (b.type === "liability" && b.balance > 5e-3) {
+      remainingBalanceBySupplierLedgerId.set(b.id, round2(b.balance));
+    }
+  }
+  const creditPurchasesChronological = [...purchaseRows].filter((p) => p.paymentMethod === "credit").sort((a, b) => toSortTimestamp(a.purchasedAt) - toSortTimestamp(b.purchasedAt));
+  let suppliersDue = 0;
+  let unpaidSupplierBillCount = 0;
+  for (const p of creditPurchasesChronological) {
+    const billTotal = round2(num(p.total));
+    if (billTotal <= 0) continue;
     const cleanName = normalizePartyName(p.supplierName, "Supplier").toLowerCase();
     const matchedLedger = supplierLedgersByName.get(`supplier - ${cleanName}`) ?? supplierLedgersByName.get(cleanName);
-    if (!matchedLedger) return true;
-    return matchedLedger.balance > 5e-3;
-  });
-  const suppliersDue = round2(
-    unpaidSupplierBills.reduce((s, p) => s + round2(num(p.total)), 0)
-  );
+    if (!matchedLedger) {
+      suppliersDue = round2(suppliersDue + billTotal);
+      unpaidSupplierBillCount += 1;
+      continue;
+    }
+    const rem = remainingBalanceBySupplierLedgerId.get(matchedLedger.id) ?? 0;
+    if (rem > 5e-3) {
+      const allocatedDue = round2(Math.min(billTotal, rem));
+      suppliersDue = round2(suppliersDue + allocatedDue);
+      remainingBalanceBySupplierLedgerId.set(matchedLedger.id, round2(rem - allocatedDue));
+      unpaidSupplierBillCount += 1;
+    }
+  }
   const payableRows = balances.filter((b) => b.type === "liability").map((b) => ({
     ledgerId: b.id,
     code: b.code,
@@ -2920,8 +3261,11 @@ async function accountingOverview(ownerId, tx) {
       totalPayable,
       suppliersTotal: supplierBillsTotal,
       suppliersDue,
-      cashBankBalance
+      cashBankBalance,
+      closingStockValue: actualClosingStock.totalClosingValue,
+      closingStockQty: actualClosingStock.totalClosingQty
     },
+    actualClosingStock,
     salesRows,
     receivableRows,
     expenseList,
@@ -2929,7 +3273,7 @@ async function accountingOverview(ownerId, tx) {
     suppliersSummary: {
       totalAmount: supplierBillsTotal,
       dueAmount: suppliersDue,
-      unpaidCount: unpaidSupplierBills.length,
+      unpaidCount: unpaidSupplierBillCount,
       billCount: purchaseRows.length
     },
     cashBankLedgers: cashBankLedgers.map((b) => ({
@@ -2949,7 +3293,7 @@ async function accountingOverview(ownerId, tx) {
       expenses: expenseList.length,
       liabilities: payableRows.length,
       suppliers: purchaseRows.length,
-      unpaidSuppliers: unpaidSupplierBills.length,
+      unpaidSuppliers: unpaidSupplierBillCount,
       movements: cashBankMovements.length
     }
   };
@@ -2967,6 +3311,14 @@ function normalizeStage(rawStage, hasActiveAdmission, opts) {
     return candidate;
   }
   return "registered";
+}
+function isMissingColumnError(err) {
+  if (!err || typeof err !== "object") return false;
+  const e = err;
+  const code = String(e.code ?? e.cause?.code ?? "");
+  if (code === "42703") return true;
+  const msg = String(e.message ?? e.cause?.message ?? "").toLowerCase();
+  return msg.includes("column") && msg.includes("does not exist");
 }
 async function assertNotAdmittedForOpdPackage(ownerId, patientId, currentStage, runner = db) {
   const [activeAdm] = await runner.select({ id: admissions.id }).from(admissions).where(
@@ -3017,7 +3369,24 @@ async function runTx(fn, ownerId) {
   return await fn(db);
 }
 async function lockCatalogAndAdjustStockWith(tx, ownerId, deltasByItemId, opts) {
-  const catalog = await tx.select().from(tradeItems).where(and3(eq5(tradeItems.ownerId, ownerId), eq5(tradeItems.isActive, true))).for("update");
+  const targetIds = [...deltasByItemId.keys()];
+  const catalog = targetIds.length > 0 ? await tx.select({
+    id: tradeItems.id,
+    ownerId: tradeItems.ownerId,
+    sku: tradeItems.sku,
+    name: tradeItems.name,
+    unit: tradeItems.unit,
+    purchasePrice: tradeItems.purchasePrice,
+    salePrice: tradeItems.salePrice,
+    stockQty: tradeItems.stockQty,
+    isActive: tradeItems.isActive
+  }).from(tradeItems).where(
+    and3(
+      eq5(tradeItems.ownerId, ownerId),
+      eq5(tradeItems.isActive, true),
+      inArray2(tradeItems.id, targetIds)
+    )
+  ).for("update") : [];
   const itemById = new Map(catalog.map((c) => [c.id, c]));
   for (const [itemId, delta] of deltasByItemId.entries()) {
     const current = itemById.get(itemId);
@@ -3052,9 +3421,10 @@ async function lockCatalogAndAdjustStockWith(tx, ownerId, deltasByItemId, opts) 
         stockQty: sql3`${tradeItems.stockQty} + ${delta}`,
         updatedAt: /* @__PURE__ */ new Date()
       }).where(and3(eq5(tradeItems.id, itemId), eq5(tradeItems.ownerId, ownerId))).returning({ stockQty: tradeItems.stockQty });
-      if (updated) {
-        itemById.set(itemId, { ...current, stockQty: updated.stockQty });
+      if (!updated) {
+        throw new Error(`Failed to update stock for "${current.name}".`);
       }
+      itemById.set(itemId, { ...current, stockQty: updated.stockQty });
     }
   }
   return itemById;
@@ -3818,14 +4188,18 @@ async function listPatients(ownerId, opts = {}) {
   const paid = /* @__PURE__ */ new Map();
   const lastBill = /* @__PURE__ */ new Map();
   for (const b of billRows) {
-    billed.set(b.patientId, (billed.get(b.patientId) ?? 0) + num2(b.total));
+    billed.set(b.patientId, round2((billed.get(b.patientId) ?? 0) + num2(b.total)));
     const at = toDateInput(b.issuedAt)?.getTime() ?? 0;
     const prev = lastBill.get(b.patientId);
     if (!prev || at > prev.at) lastBill.set(b.patientId, { id: b.id, at });
   }
-  for (const r of receiptRows) paid.set(r.patientId, (paid.get(r.patientId) ?? 0) + num2(r.amount));
+  for (const r of receiptRows) {
+    paid.set(r.patientId, round2((paid.get(r.patientId) ?? 0) + num2(r.amount)));
+  }
   const opd = /* @__PURE__ */ new Map();
-  for (const v of opdRows) opd.set(v.patientId, (opd.get(v.patientId) ?? 0) + num2(v.fee));
+  for (const v of opdRows) {
+    opd.set(v.patientId, round2((opd.get(v.patientId) ?? 0) + num2(v.fee)));
+  }
   const today = todayISO();
   const mapped = rows.map((p) => {
     const adm = admByPatient.get(p.id);
@@ -3890,6 +4264,9 @@ async function getPatientDetail(ownerId, patientId) {
   const hasUnbilledOpd = opdItemRows.some((item) => !item.billId);
   const hasOpdBill = billRows.some((b) => b.billType === "opd");
   const hasAnyBill = billRows.some((b) => num2(b.total) > 0);
+  const hasAnyOpdOrPackageBill = billRows.some(
+    (b) => b.billType === "opd" || num2(b.packageTotal) > 0 || num2(b.total) > 0
+  );
   const effectiveStage = normalizeStage(patient.stage, hasActiveAdmission, {
     hasUnbilledOpd,
     hasOpdBill,
@@ -3901,7 +4278,7 @@ async function getPatientDetail(ownerId, patientId) {
   const paidByBill = /* @__PURE__ */ new Map();
   for (const r of receiptRows) {
     if (r.billId) {
-      paidByBill.set(r.billId, (paidByBill.get(r.billId) ?? 0) + num2(r.amount));
+      paidByBill.set(r.billId, round2((paidByBill.get(r.billId) ?? 0) + num2(r.amount)));
     }
   }
   const pkgById = new Map(pkgRows.map((pkg) => [pkg.id, pkg]));
@@ -3937,11 +4314,21 @@ async function getPatientDetail(ownerId, patientId) {
         packageName: baseName,
         totalDays: itemDays,
         visitIds: [],
-        createdAt: item.createdAt
+        createdAt: item.createdAt,
+        billedItemIds: item.billId ? [item.billId] : [],
+        hasBilledItem: Boolean(item.billId)
       };
       groupedPackages.set(key, entry);
-    } else if (num2(item.unitPrice) > 0) {
-      entry.totalDays += itemDays;
+    } else {
+      if (num2(item.unitPrice) > 0) {
+        entry.totalDays += itemDays;
+      }
+      if (item.billId) {
+        entry.hasBilledItem = true;
+        if (!entry.billedItemIds.includes(item.billId)) {
+          entry.billedItemIds.push(item.billId);
+        }
+      }
     }
     if (item.opdVisitId) {
       packageByVisitId.set(item.opdVisitId, {
@@ -3961,12 +4348,14 @@ async function getPatientDetail(ownerId, patientId) {
     });
     const firstVisit = sortedVisitIds.length > 0 ? visitById.get(sortedVisitIds[0]) : opdRows[0];
     const startDate = firstVisit?.visitAt ?? entry.createdAt ?? patient.registeredAt ?? todayStr;
-    const { daysCompleted, daysRemaining, isCompleted } = computeInclusivePackageDays({
+    const { daysCompleted, daysRemaining, isCompleted: daysCompletedFlag } = computeInclusivePackageDays({
       totalDays: entry.totalDays,
       baseCompleted: sortedVisitIds.length > 0 ? 1 : 0,
       startDate,
       todayStr
     });
+    const hasBillIssued = entry.hasBilledItem || hasAnyOpdOrPackageBill;
+    const isFullyCompleted = daysCompletedFlag && hasBillIssued;
     const visits = sortedVisitIds.map((vid, idx) => {
       const visit = visitById.get(vid);
       const visitIso = visit ? toIsoOrNow(visit.visitAt) : (/* @__PURE__ */ new Date()).toISOString();
@@ -3987,7 +4376,10 @@ async function getPatientDetail(ownerId, patientId) {
       totalDays: entry.totalDays,
       daysCompleted,
       daysRemaining,
-      isCompleted,
+      isCompleted: isFullyCompleted,
+      daysCompletedFlag,
+      hasBillIssued,
+      billId: entry.billedItemIds[0] ?? null,
       visits
     };
   });
@@ -4073,17 +4465,21 @@ async function getPatientDetail(ownerId, patientId) {
   };
 }
 async function getPackageReport(ownerId) {
-  const [patientRows, pkgItemRows, pkgRows, opdRows] = await Promise.all([
+  const [patientRows, pkgItemRows, pkgRows, opdRows, billRows] = await Promise.all([
     db.select().from(patients).where(eq5(patients.ownerId, ownerId)),
     db.select().from(opdPatientItems).where(and3(eq5(opdPatientItems.ownerId, ownerId), eq5(opdPatientItems.itemType, "package"))).orderBy(asc3(opdPatientItems.createdAt)),
     db.select().from(opdPackages).where(eq5(opdPackages.ownerId, ownerId)),
-    db.select().from(opdVisits).where(and3(eq5(opdVisits.ownerId, ownerId))).orderBy(asc3(opdVisits.visitAt))
+    db.select().from(opdVisits).where(and3(eq5(opdVisits.ownerId, ownerId))).orderBy(asc3(opdVisits.visitAt)),
+    db.select().from(bills).where(eq5(bills.ownerId, ownerId))
   ]);
   const patientById = new Map(patientRows.map((p) => [p.id, p]));
   const pkgById = new Map(pkgRows.map((pkg) => [pkg.id, pkg]));
   const visitById = new Map(opdRows.map((v) => [v.id, v]));
   const visitsByPatient = /* @__PURE__ */ new Map();
   const todayStr = todayISO();
+  const patientsWithOpdOrPackageBill = new Set(
+    billRows.filter((b) => b.billType === "opd" || num2(b.packageTotal) > 0 || num2(b.total) > 0).map((b) => b.patientId)
+  );
   for (const v of opdRows) {
     const list = visitsByPatient.get(v.patientId) ?? [];
     list.push(v);
@@ -4110,11 +4506,21 @@ async function getPackageReport(ownerId) {
         packageName: baseName,
         totalDays: itemDays,
         visitIds: [],
-        createdAt: item.createdAt
+        createdAt: item.createdAt,
+        billedItemIds: item.billId ? [item.billId] : [],
+        hasBilledItem: Boolean(item.billId)
       };
       grouped.set(key, entry);
-    } else if (num2(item.unitPrice) > 0) {
-      entry.totalDays += itemDays;
+    } else {
+      if (num2(item.unitPrice) > 0) {
+        entry.totalDays += itemDays;
+      }
+      if (item.billId) {
+        entry.hasBilledItem = true;
+        if (!entry.billedItemIds.includes(item.billId)) {
+          entry.billedItemIds.push(item.billId);
+        }
+      }
     }
     if (item.opdVisitId && !entry.visitIds.includes(item.opdVisitId)) {
       entry.visitIds.push(item.opdVisitId);
@@ -4130,12 +4536,14 @@ async function getPackageReport(ownerId) {
     });
     const firstVisit = sortedVisitIds.length > 0 ? visitById.get(sortedVisitIds[0]) : patientVisits[0];
     const startDate = firstVisit?.visitAt ?? entry.createdAt ?? patient.registeredAt ?? todayStr;
-    const { daysCompleted, daysRemaining, status } = computeInclusivePackageDays({
+    const { daysCompleted, daysRemaining, status: computedStatus } = computeInclusivePackageDays({
       totalDays: entry.totalDays,
       baseCompleted: sortedVisitIds.length > 0 ? 1 : 0,
       startDate,
       todayStr
     });
+    const hasBillIssued = entry.hasBilledItem || patientsWithOpdOrPackageBill.has(entry.patientId);
+    const status = computedStatus === "completed" && hasBillIssued ? "completed" : computedStatus === "completed" && !hasBillIssued ? "expiring" : computedStatus;
     let lastVisitAt = null;
     if (sortedVisitIds.length > 0) {
       const lastVid = sortedVisitIds[sortedVisitIds.length - 1];
@@ -4155,6 +4563,8 @@ async function getPackageReport(ownerId) {
       daysCompleted,
       daysRemaining,
       status,
+      hasBillIssued,
+      billId: entry.billedItemIds[0] ?? null,
       lastVisitAt
     };
   });
@@ -4498,7 +4908,7 @@ async function sendToOpd(ownerId, patientId, input) {
       }
     }
     const servicesTotal = round2(
-      selectedServices.reduce((sum, entry) => sum + num2(entry.svc.rate) * entry.qty, 0)
+      selectedServices.reduce((sum, entry) => sum + round2(num2(entry.svc.rate) * entry.qty), 0)
     );
     const totalVisitCharge = round2(packageCharge + servicesTotal);
     const nextStage = isIpdContext ? "ipd" : "opd";
@@ -4560,7 +4970,7 @@ async function applyAdvanceReceiptsToBillWith(exec, ownerId, patientId, billId, 
   const unallocated = allPatientReceipts.filter((r) => !r.billId);
   for (let i = 0; i < unallocated.length && remainingToApply > 0; i++) {
     const adv = unallocated[i];
-    const advAmt = num2(adv.amount);
+    const advAmt = round2(num2(adv.amount));
     if (advAmt <= 0) continue;
     const recLabel = adv.receiptNo || `REC-${String(i + 1).padStart(3, "0")}`;
     if (advAmt <= remainingToApply) {
@@ -4579,12 +4989,12 @@ async function applyAdvanceReceiptsToBillWith(exec, ownerId, patientId, billId, 
       applied.push({
         id: adv.id,
         receiptNo: recLabel,
-        amount: round2(advAmt),
+        amount: advAmt,
         method: adv.method
       });
       remainingToApply = round2(remainingToApply - advAmt);
     } else {
-      const usedPortion = round2(remainingToApply);
+      const usedPortion = remainingToApply;
       const leftoverPortion = round2(advAmt - usedPortion);
       const [claimed] = await exec.update(receipts).set({
         billId,
@@ -4968,7 +5378,7 @@ async function listBills(ownerId) {
   const paid = /* @__PURE__ */ new Map();
   for (const r of receiptRows) {
     if (r.billId) {
-      paid.set(r.billId, (paid.get(r.billId) ?? 0) + num2(r.amount));
+      paid.set(r.billId, round2((paid.get(r.billId) ?? 0) + num2(r.amount)));
     }
   }
   return rows.map((b) => {
@@ -5229,6 +5639,35 @@ async function removeExpense(ownerId, id) {
     return row;
   }, ownerId);
 }
+async function removeAllExpenses(ownerId, opts) {
+  const fyWindow = opts?.allFiscalYears ? null : await getActiveFyWindow(ownerId);
+  return await runTx(async (tx) => {
+    const clauses = [eq5(expenses.ownerId, ownerId)];
+    if (fyWindow) {
+      const effectiveFrom = opts?.from && opts.from > fyWindow.startDateAd ? opts.from : fyWindow.startDateAd;
+      clauses.push(sql3`${expenses.spentAt} >= ${effectiveFrom}`);
+      if (opts?.to) {
+        clauses.push(sql3`${expenses.spentAt} <= ${opts.to}`);
+      } else if (fyWindow.endDateAd) {
+        clauses.push(sql3`${expenses.spentAt} < ${fyWindow.endDateAd}`);
+      }
+    } else {
+      if (opts?.from) clauses.push(sql3`${expenses.spentAt} >= ${opts.from}`);
+      if (opts?.to) clauses.push(sql3`${expenses.spentAt} <= ${opts.to}`);
+    }
+    const deletedRows = await tx.delete(expenses).where(and3(...clauses)).returning({ id: expenses.id, amount: expenses.amount });
+    for (const row of deletedRows) {
+      await deleteEntryForWith(tx, ownerId, "expense", row.id);
+    }
+    const totalRemoved = round2(deletedRows.reduce((sum, r) => sum + num2(r.amount), 0));
+    return {
+      ok: true,
+      deletedCount: deletedRows.length,
+      deletedIds: deletedRows.map((r) => r.id),
+      totalRemoved
+    };
+  }, ownerId);
+}
 var monthKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 async function accountingSummary(ownerId) {
   const [receiptRowsAll, expenseRowsAll, billRowsAll, fyWindow] = await Promise.all([
@@ -5253,7 +5692,7 @@ async function accountingSummary(ownerId) {
   const totalAllReceipts = round2(receiptRowsAll.reduce((s, r) => s + num2(r.amount), 0));
   const byCategoryMap = /* @__PURE__ */ new Map();
   for (const e of expenseRows) {
-    byCategoryMap.set(e.category, (byCategoryMap.get(e.category) ?? 0) + num2(e.amount));
+    byCategoryMap.set(e.category, round2((byCategoryMap.get(e.category) ?? 0) + num2(e.amount)));
   }
   const byCategory = [...byCategoryMap.entries()].map(([category, total]) => ({ category, total: round2(total) })).sort((a, b) => b.total - a.total);
   const monthly = [];
@@ -5483,17 +5922,67 @@ async function allocateNextProvisionNo(ownerId, runner) {
     4
   );
 }
+function parseFiniteNumber(value) {
+  if (value === void 0 || value === null || value === "") return void 0;
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+function readStoredOpeningStock(row, fallbackStock) {
+  const raw = row.openingStock ?? row.opening_stock;
+  const parsed = parseFiniteNumber(raw);
+  if (parsed !== void 0 && Number.isFinite(parsed) && parsed >= 0) {
+    return Math.max(0, Math.floor(parsed));
+  }
+  return Math.max(0, Math.floor(fallbackStock));
+}
+function formatTradeItemRow(r) {
+  const stockQty = Math.max(0, Math.floor(num2(r.stockQty)));
+  const openingStock = readStoredOpeningStock(r, stockQty);
+  const rawThreshold = r.lowStockThreshold ?? r.low_stock_threshold ?? r.reorderLevel;
+  const parsedThreshold = parseFiniteNumber(rawThreshold);
+  const lowStockThreshold = parsedThreshold !== void 0 && Number.isFinite(parsedThreshold) && parsedThreshold >= 0 ? Math.max(0, Math.floor(parsedThreshold)) : 0;
+  const buyRate = num2(r.purchasePrice ?? r.purchase_price ?? 0);
+  const sellPrice = num2(r.salePrice ?? r.sale_price ?? 0);
+  return {
+    id: String(r.id ?? ""),
+    sku: r.sku ?? null,
+    name: String(r.name ?? ""),
+    unit: String(r.unit ?? "pcs"),
+    openingStock,
+    purchasePrice: buyRate,
+    buyRate,
+    salePrice: sellPrice,
+    sellPrice,
+    stockQty,
+    currentStock: stockQty,
+    lowStockThreshold,
+    notes: typeof r.notes === "string" ? r.notes : null
+  };
+}
+async function selectTradeItemsSafe(runner, ownerId, extraWhere) {
+  const baseWhere = extraWhere ? and3(eq5(tradeItems.ownerId, ownerId), eq5(tradeItems.isActive, true), extraWhere) : and3(eq5(tradeItems.ownerId, ownerId), eq5(tradeItems.isActive, true));
+  try {
+    return await runner.select().from(tradeItems).where(baseWhere).orderBy(asc3(tradeItems.name));
+  } catch (err) {
+    if (!isMissingColumnError(err)) throw err;
+    return await runner.select({
+      id: tradeItems.id,
+      ownerId: tradeItems.ownerId,
+      sku: tradeItems.sku,
+      name: tradeItems.name,
+      unit: tradeItems.unit,
+      purchasePrice: tradeItems.purchasePrice,
+      salePrice: tradeItems.salePrice,
+      stockQty: tradeItems.stockQty,
+      isActive: tradeItems.isActive,
+      createdAt: tradeItems.createdAt,
+      updatedAt: tradeItems.updatedAt
+    }).from(tradeItems).where(baseWhere).orderBy(asc3(tradeItems.name));
+  }
+}
 async function listTradeItems(ownerId) {
-  const rows = await db.select().from(tradeItems).where(and3(eq5(tradeItems.ownerId, ownerId), eq5(tradeItems.isActive, true))).orderBy(asc3(tradeItems.name));
-  return rows.map((r) => ({
-    id: r.id,
-    sku: r.sku,
-    name: r.name,
-    unit: r.unit,
-    purchasePrice: num2(r.purchasePrice),
-    salePrice: num2(r.salePrice),
-    stockQty: r.stockQty
-  }));
+  const rows = await selectTradeItemsSafe(db, ownerId);
+  return rows.map(formatTradeItemRow);
 }
 async function createTradeItem(ownerId, input) {
   const cleanName = input.name.trim();
@@ -5501,7 +5990,7 @@ async function createTradeItem(ownerId, input) {
   const openingStock = Math.max(0, Math.floor(Number(input.openingStock ?? 0) || 0));
   return await runTx(async (tx) => {
     const sku = input.sku?.trim() || await allocateNextTradeItemSku(ownerId, tx);
-    const [row] = await tx.insert(tradeItems).values({
+    const baseValues = {
       ownerId,
       sku,
       name: cleanName,
@@ -5510,31 +5999,157 @@ async function createTradeItem(ownerId, input) {
       salePrice: str2(Math.max(0, round2(input.salePrice))),
       stockQty: openingStock,
       isActive: true
-    }).returning();
-    return {
-      id: row.id,
-      sku: row.sku,
-      name: row.name,
-      unit: row.unit,
-      purchasePrice: num2(row.purchasePrice),
-      salePrice: num2(row.salePrice),
-      stockQty: row.stockQty
     };
+    try {
+      const [row] = await tx.insert(tradeItems).values({
+        ...baseValues,
+        openingStock
+      }).returning();
+      return formatTradeItemRow(row);
+    } catch (err) {
+      if (!isMissingColumnError(err)) throw err;
+      const [row] = await tx.insert(tradeItems).values(baseValues).returning({
+        id: tradeItems.id,
+        ownerId: tradeItems.ownerId,
+        sku: tradeItems.sku,
+        name: tradeItems.name,
+        unit: tradeItems.unit,
+        purchasePrice: tradeItems.purchasePrice,
+        salePrice: tradeItems.salePrice,
+        stockQty: tradeItems.stockQty,
+        isActive: tradeItems.isActive,
+        createdAt: tradeItems.createdAt,
+        updatedAt: tradeItems.updatedAt
+      });
+      return formatTradeItemRow(row);
+    }
   }, ownerId);
 }
 async function updateTradeItem(ownerId, itemId, input) {
-  const patch = { updatedAt: /* @__PURE__ */ new Date() };
-  if (input.name !== void 0) {
-    const cleanName = input.name.trim();
-    if (!cleanName) throw new Error("Item name cannot be empty.");
-    patch.name = cleanName;
+  const trimmedId = String(itemId ?? "").trim();
+  if (!trimmedId) {
+    throw new Error("Item ID is required.");
   }
-  if (input.unit !== void 0) patch.unit = input.unit.trim() || "pcs";
-  if (input.purchasePrice !== void 0)
-    patch.purchasePrice = str2(Math.max(0, round2(input.purchasePrice)));
-  if (input.salePrice !== void 0) patch.salePrice = str2(Math.max(0, round2(input.salePrice)));
-  const [row] = await db.update(tradeItems).set(patch).where(and3(eq5(tradeItems.id, itemId), eq5(tradeItems.ownerId, ownerId))).returning();
-  return row ?? null;
+  return await runTx(async (tx) => {
+    const [existing] = await tx.select({
+      id: tradeItems.id,
+      ownerId: tradeItems.ownerId,
+      sku: tradeItems.sku,
+      name: tradeItems.name,
+      unit: tradeItems.unit,
+      purchasePrice: tradeItems.purchasePrice,
+      salePrice: tradeItems.salePrice,
+      stockQty: tradeItems.stockQty,
+      isActive: tradeItems.isActive
+    }).from(tradeItems).where(and3(eq5(tradeItems.id, trimmedId), eq5(tradeItems.ownerId, ownerId))).for("update").limit(1);
+    if (!existing) return null;
+    const patch = { updatedAt: /* @__PURE__ */ new Date() };
+    let hasFieldChange = false;
+    if (input.name !== void 0) {
+      const cleanName = String(input.name).trim();
+      if (!cleanName) throw new Error("Item name cannot be empty.");
+      patch.name = cleanName;
+      hasFieldChange = true;
+    }
+    if (input.unit !== void 0) {
+      patch.unit = String(input.unit).trim() || "pcs";
+      hasFieldChange = true;
+    }
+    const rawBuyRate = input.purchasePrice !== void 0 ? input.purchasePrice : input.buyRate;
+    if (rawBuyRate !== void 0) {
+      const parsedBuy = parseFiniteNumber(rawBuyRate);
+      if (parsedBuy === void 0 || !Number.isFinite(parsedBuy) || parsedBuy < 0) {
+        throw new Error("Enter a valid non-negative purchase rate.");
+      }
+      patch.purchasePrice = str2(Math.max(0, round2(parsedBuy)));
+      hasFieldChange = true;
+    }
+    const rawSalePrice = input.salePrice !== void 0 ? input.salePrice : input.sellPrice;
+    if (rawSalePrice !== void 0) {
+      const parsedSale = parseFiniteNumber(rawSalePrice);
+      if (parsedSale === void 0 || !Number.isFinite(parsedSale) || parsedSale < 0) {
+        throw new Error("Enter a valid non-negative sale price.");
+      }
+      patch.salePrice = str2(Math.max(0, round2(parsedSale)));
+      hasFieldChange = true;
+    }
+    if (input.openingStock !== void 0) {
+      const parsedOpening = parseFiniteNumber(input.openingStock);
+      if (parsedOpening === void 0 || !Number.isFinite(parsedOpening) || parsedOpening < 0) {
+        throw new Error("Enter a valid non-negative opening stock quantity.");
+      }
+      patch.openingStock = Math.max(0, Math.floor(parsedOpening));
+      hasFieldChange = true;
+    }
+    const rawStock = input.currentStock !== void 0 ? input.currentStock : input.stockQty !== void 0 ? input.stockQty : input.stock;
+    if (rawStock !== void 0) {
+      const parsedStock = parseFiniteNumber(rawStock);
+      if (parsedStock === void 0 || !Number.isFinite(parsedStock) || parsedStock < 0) {
+        throw new Error("Enter a valid non-negative stock quantity.");
+      }
+      patch.stockQty = Math.max(0, Math.floor(parsedStock));
+      hasFieldChange = true;
+    }
+    if (input.lowStockThreshold !== void 0) {
+      const parsedThreshold = parseFiniteNumber(input.lowStockThreshold);
+      if (parsedThreshold === void 0 || !Number.isFinite(parsedThreshold) || parsedThreshold < 0) {
+        throw new Error("Enter a valid non-negative low stock threshold.");
+      }
+      patch.lowStockThreshold = Math.max(0, Math.floor(parsedThreshold));
+      hasFieldChange = true;
+    }
+    if (input.notes !== void 0) {
+      patch.notes = input.notes;
+      hasFieldChange = true;
+    }
+    if (!hasFieldChange) {
+      return formatTradeItemRow(existing);
+    }
+    try {
+      const [row] = await tx.update(tradeItems).set(patch).where(and3(eq5(tradeItems.id, trimmedId), eq5(tradeItems.ownerId, ownerId))).returning();
+      return row ? formatTradeItemRow(row) : null;
+    } catch (err) {
+      if (!isMissingColumnError(err)) throw err;
+      const corePatch = { updatedAt: /* @__PURE__ */ new Date() };
+      if (typeof patch.name === "string") corePatch.name = patch.name;
+      if (typeof patch.unit === "string") corePatch.unit = patch.unit;
+      if (typeof patch.purchasePrice === "string") corePatch.purchasePrice = patch.purchasePrice;
+      if (typeof patch.salePrice === "string") corePatch.salePrice = patch.salePrice;
+      if (typeof patch.stockQty === "number") corePatch.stockQty = patch.stockQty;
+      const [row] = await tx.update(tradeItems).set(corePatch).where(and3(eq5(tradeItems.id, trimmedId), eq5(tradeItems.ownerId, ownerId))).returning({
+        id: tradeItems.id,
+        ownerId: tradeItems.ownerId,
+        sku: tradeItems.sku,
+        name: tradeItems.name,
+        unit: tradeItems.unit,
+        purchasePrice: tradeItems.purchasePrice,
+        salePrice: tradeItems.salePrice,
+        stockQty: tradeItems.stockQty,
+        isActive: tradeItems.isActive
+      });
+      if (!row) return null;
+      return formatTradeItemRow({
+        ...row,
+        openingStock: patch.openingStock ?? row.stockQty,
+        lowStockThreshold: patch.lowStockThreshold ?? 0,
+        notes: patch.notes ?? null
+      });
+    }
+  }, ownerId);
+}
+async function updateTradeItemStock(ownerId, itemId, input) {
+  const rawStock = input.currentStock !== void 0 ? input.currentStock : input.stockQty !== void 0 ? input.stockQty : input.stock;
+  const parsedStock = parseFiniteNumber(rawStock);
+  if (parsedStock === void 0 || !Number.isFinite(parsedStock) || parsedStock < 0) {
+    throw new Error("Enter a valid non-negative stock quantity.");
+  }
+  return await updateTradeItem(ownerId, itemId, {
+    currentStock: Math.floor(parsedStock),
+    openingStock: input.openingStock,
+    lowStockThreshold: input.lowStockThreshold,
+    purchasePrice: input.buyRate !== void 0 ? input.buyRate : input.purchasePrice,
+    notes: input.notes
+  });
 }
 async function createPurchaseBill(ownerId, input) {
   const supplierName = input.supplierName.trim();
@@ -5579,6 +6194,9 @@ async function createPurchaseBill(ownerId, input) {
     }
     const generatedPurchaseNo = await allocateNextPurchaseNo(ownerId, tx);
     const sub = round2(lines.reduce((s, l) => s + l.lineTotal, 0));
+    if (discount > sub) {
+      throw new Error("Discount cannot exceed purchase subtotal.");
+    }
     const tot = Math.max(0, round2(sub - discount));
     await tx.insert(purchaseBills).values({
       id: purchaseId,
@@ -5637,6 +6255,181 @@ async function createPurchaseBill(ownerId, input) {
     total,
     items: normalizedLines
   };
+}
+async function updatePurchaseBillWithStock(ownerId, input) {
+  const targetId = String(input.purchaseId ?? "").trim();
+  if (!targetId) {
+    throw new Error("Purchase bill ID is required.");
+  }
+  return await runTx(async (tx) => {
+    const [existing] = await tx.select().from(purchaseBills).where(and3(eq5(purchaseBills.id, targetId), eq5(purchaseBills.ownerId, ownerId))).for("update").limit(1);
+    if (!existing) return null;
+    const existingItems = await tx.select().from(purchaseItems).where(and3(eq5(purchaseItems.purchaseId, targetId), eq5(purchaseItems.ownerId, ownerId)));
+    let subtotal = round2(num2(existing.subtotal));
+    let normalizedLines = existingItems.map((it) => ({
+      id: it.id,
+      itemId: it.itemId,
+      itemName: it.itemName,
+      unit: it.unit,
+      quantity: it.quantity,
+      unitCost: num2(it.unitCost),
+      lineTotal: num2(it.lineTotal)
+    }));
+    if (input.items) {
+      if (input.items.length === 0) {
+        throw new Error("Add at least one item to the purchase bill.");
+      }
+      const oldQtyByItem = /* @__PURE__ */ new Map();
+      for (const oldItem of existingItems) {
+        if (!oldItem.itemId) continue;
+        const qty = Math.max(0, Math.floor(Number(oldItem.quantity) || 0));
+        if (qty > 0) {
+          oldQtyByItem.set(oldItem.itemId, (oldQtyByItem.get(oldItem.itemId) ?? 0) + qty);
+        }
+      }
+      const newQtyByItem = /* @__PURE__ */ new Map();
+      const rawLines = [];
+      for (const line of input.items) {
+        const qty = Math.floor(Number(line.quantity) || 0);
+        const unitCost = round2(Number(line.unitCost) || 0);
+        if (qty <= 0) throw new Error("Purchase item quantity must be at least 1.");
+        if (unitCost < 0) throw new Error("Unit cost cannot be negative.");
+        rawLines.push({ itemId: line.itemId, quantity: qty, unitCost });
+        newQtyByItem.set(line.itemId, (newQtyByItem.get(line.itemId) ?? 0) + qty);
+      }
+      const allItemIds = /* @__PURE__ */ new Set([...oldQtyByItem.keys(), ...newQtyByItem.keys()]);
+      const deltasByItem = /* @__PURE__ */ new Map();
+      for (const itemId of allItemIds) {
+        const delta = (newQtyByItem.get(itemId) ?? 0) - (oldQtyByItem.get(itemId) ?? 0);
+        if (delta !== 0) {
+          deltasByItem.set(itemId, delta);
+        }
+      }
+      const itemById = await lockCatalogAndAdjustStockWith(tx, ownerId, deltasByItem, {
+        enforceNonNegativeOnDeduct: true
+      });
+      normalizedLines = rawLines.map((line) => {
+        const catalogItem = itemById.get(line.itemId);
+        const oldMatch = existingItems.find((e) => e.itemId === line.itemId);
+        const itemName = catalogItem?.name ?? oldMatch?.itemName ?? "Item";
+        const unit = catalogItem?.unit ?? oldMatch?.unit ?? "pcs";
+        return {
+          id: crypto2.randomUUID(),
+          itemId: line.itemId,
+          itemName,
+          unit,
+          quantity: line.quantity,
+          unitCost: line.unitCost,
+          lineTotal: round2(line.quantity * line.unitCost)
+        };
+      });
+      for (const line of normalizedLines) {
+        if (!line.itemId) continue;
+        await tx.update(tradeItems).set({
+          purchasePrice: str2(line.unitCost),
+          updatedAt: /* @__PURE__ */ new Date()
+        }).where(and3(eq5(tradeItems.id, line.itemId), eq5(tradeItems.ownerId, ownerId)));
+      }
+      await tx.delete(purchaseItems).where(and3(eq5(purchaseItems.purchaseId, targetId), eq5(purchaseItems.ownerId, ownerId)));
+      await tx.insert(purchaseItems).values(
+        normalizedLines.map((l) => ({
+          id: l.id,
+          ownerId,
+          purchaseId: targetId,
+          itemId: l.itemId,
+          itemName: l.itemName,
+          unit: l.unit,
+          quantity: l.quantity,
+          unitCost: str2(l.unitCost),
+          lineTotal: str2(l.lineTotal)
+        }))
+      );
+      subtotal = round2(normalizedLines.reduce((s, l) => s + l.lineTotal, 0));
+    }
+    const nextSupplierName = input.supplierName !== void 0 ? input.supplierName.trim() : existing.supplierName;
+    if (!nextSupplierName) {
+      throw new Error("Supplier name is required.");
+    }
+    const nextDiscount = input.discount !== void 0 ? Math.max(0, round2(input.discount)) : Math.max(0, round2(num2(existing.discount)));
+    if (nextDiscount > subtotal) {
+      throw new Error("Discount cannot exceed purchase subtotal.");
+    }
+    const nextTotal = Math.max(0, round2(subtotal - nextDiscount));
+    const nextPaymentMethod = input.paymentMethod ?? (existing.paymentMethod === "bank" || existing.paymentMethod === "credit" ? existing.paymentMethod : "cash");
+    const nextPurchasedAt = input.purchasedAt || existing.purchasedAt;
+    const nextSupplierPhone = input.supplierPhone !== void 0 ? input.supplierPhone?.trim() || null : existing.supplierPhone;
+    const nextSupplierInvoiceNo = input.supplierInvoiceNo !== void 0 ? input.supplierInvoiceNo?.trim() || null : existing.supplierInvoiceNo;
+    const nextNotes = input.notes !== void 0 ? input.notes?.trim() || null : existing.notes;
+    const [updated] = await tx.update(purchaseBills).set({
+      supplierName: nextSupplierName,
+      supplierPhone: nextSupplierPhone,
+      supplierInvoiceNo: nextSupplierInvoiceNo,
+      purchasedAt: nextPurchasedAt,
+      paymentMethod: nextPaymentMethod,
+      subtotal: str2(subtotal),
+      discount: str2(nextDiscount),
+      total: str2(nextTotal),
+      notes: nextNotes
+    }).where(and3(eq5(purchaseBills.id, targetId), eq5(purchaseBills.ownerId, ownerId))).returning();
+    if (!updated) return null;
+    await deleteEntryForWith(tx, ownerId, "purchase", targetId);
+    await postPurchase(
+      ownerId,
+      {
+        id: targetId,
+        purchaseNo: updated.purchaseNo,
+        supplierName: nextSupplierName,
+        total: nextTotal,
+        purchasedAt: nextPurchasedAt,
+        paymentMethod: nextPaymentMethod,
+        liabilityLedgerId: input.liabilityLedgerId ?? null
+      },
+      tx
+    );
+    return {
+      id: updated.id,
+      purchaseNo: updated.purchaseNo,
+      supplierName: nextSupplierName,
+      supplierPhone: nextSupplierPhone,
+      supplierInvoiceNo: nextSupplierInvoiceNo,
+      purchasedAt: nextPurchasedAt,
+      paymentMethod: nextPaymentMethod,
+      subtotal,
+      discount: nextDiscount,
+      total: nextTotal,
+      notes: nextNotes,
+      items: normalizedLines
+    };
+  }, ownerId);
+}
+async function deletePurchaseBillWithStock(ownerId, purchaseId) {
+  const targetId = String(purchaseId ?? "").trim();
+  if (!targetId) {
+    throw new Error("Purchase bill ID is required.");
+  }
+  return await runTx(async (tx) => {
+    const [existing] = await tx.select().from(purchaseBills).where(and3(eq5(purchaseBills.id, targetId), eq5(purchaseBills.ownerId, ownerId))).for("update").limit(1);
+    if (!existing) return null;
+    const lineRows = await tx.select().from(purchaseItems).where(and3(eq5(purchaseItems.purchaseId, targetId), eq5(purchaseItems.ownerId, ownerId)));
+    const deductQtyByItem = /* @__PURE__ */ new Map();
+    for (const line of lineRows) {
+      if (!line.itemId) continue;
+      const qty = Math.max(0, Math.floor(Number(line.quantity) || 0));
+      if (qty > 0) {
+        deductQtyByItem.set(line.itemId, -(Math.abs(deductQtyByItem.get(line.itemId) ?? 0) + qty));
+      }
+    }
+    if (deductQtyByItem.size > 0) {
+      await lockCatalogAndAdjustStockWith(tx, ownerId, deductQtyByItem, {
+        enforceNonNegativeOnDeduct: true
+      });
+    }
+    await tx.delete(purchaseItems).where(and3(eq5(purchaseItems.purchaseId, targetId), eq5(purchaseItems.ownerId, ownerId)));
+    const [deleted] = await tx.delete(purchaseBills).where(and3(eq5(purchaseBills.id, targetId), eq5(purchaseBills.ownerId, ownerId))).returning();
+    if (!deleted) return null;
+    await deleteEntryForWith(tx, ownerId, "purchase", targetId);
+    return deleted;
+  }, ownerId);
 }
 async function listPurchaseBills(ownerId) {
   const [billsRows, itemRows] = await Promise.all([
@@ -5892,6 +6685,193 @@ async function createProvisionBill(ownerId, input) {
       status: "open",
       items: normalizedLines
     };
+  }, ownerId);
+}
+async function updateProvisionBillWithStock(ownerId, input) {
+  const targetId = String(input.provisionBillId ?? "").trim();
+  if (!targetId) {
+    throw new Error("Provision bill ID is required.");
+  }
+  return await runTx(async (tx) => {
+    const [existing] = await tx.select().from(provisionBills).where(and3(eq5(provisionBills.id, targetId), eq5(provisionBills.ownerId, ownerId))).for("update").limit(1);
+    if (!existing) return null;
+    if (existing.status === "issued" || existing.issuedSalesBillId) {
+      throw new Error(
+        `Provision bill ${existing.provisionNo} has already been issued or consolidated and cannot be edited.`
+      );
+    }
+    const existingItems = await tx.select().from(provisionBillItems).where(
+      and3(
+        eq5(provisionBillItems.provisionBillId, targetId),
+        eq5(provisionBillItems.ownerId, ownerId)
+      )
+    );
+    let subtotal = round2(num2(existing.subtotal));
+    let normalizedLines = existingItems.map((it) => ({
+      id: it.id,
+      itemId: it.itemId,
+      itemName: it.itemName,
+      unit: it.unit,
+      quantity: it.quantity,
+      unitPrice: num2(it.unitPrice),
+      lineTotal: num2(it.lineTotal)
+    }));
+    if (input.items) {
+      if (input.items.length === 0) {
+        throw new Error("Add at least one item to the provision bill.");
+      }
+      const oldQtyByItem = /* @__PURE__ */ new Map();
+      for (const oldItem of existingItems) {
+        if (!oldItem.itemId) continue;
+        const qty = Math.max(0, Math.floor(Number(oldItem.quantity) || 0));
+        if (qty > 0) {
+          oldQtyByItem.set(oldItem.itemId, (oldQtyByItem.get(oldItem.itemId) ?? 0) + qty);
+        }
+      }
+      const newQtyByItem = /* @__PURE__ */ new Map();
+      const rawLines = [];
+      for (const line of input.items) {
+        const qty = Math.floor(Number(line.quantity) || 0);
+        const unitPrice = round2(Number(line.unitPrice) || 0);
+        if (qty <= 0) throw new Error("Item quantity must be at least 1.");
+        if (unitPrice < 0) throw new Error("Price cannot be negative.");
+        rawLines.push({ itemId: line.itemId, quantity: qty, unitPrice });
+        newQtyByItem.set(line.itemId, (newQtyByItem.get(line.itemId) ?? 0) + qty);
+      }
+      const allItemIds = /* @__PURE__ */ new Set([...oldQtyByItem.keys(), ...newQtyByItem.keys()]);
+      const deltasByItem = /* @__PURE__ */ new Map();
+      for (const itemId of allItemIds) {
+        const delta = (oldQtyByItem.get(itemId) ?? 0) - (newQtyByItem.get(itemId) ?? 0);
+        if (delta !== 0) {
+          deltasByItem.set(itemId, delta);
+        }
+      }
+      const itemById = await lockCatalogAndAdjustStockWith(tx, ownerId, deltasByItem, {
+        enforceNonNegativeOnDeduct: true
+      });
+      normalizedLines = rawLines.map((line) => {
+        const catalogItem = itemById.get(line.itemId);
+        const oldMatch = existingItems.find((e) => e.itemId === line.itemId);
+        const itemName = catalogItem?.name ?? oldMatch?.itemName ?? "Item";
+        const unit = catalogItem?.unit ?? oldMatch?.unit ?? "pcs";
+        return {
+          id: crypto2.randomUUID(),
+          itemId: line.itemId,
+          itemName,
+          unit,
+          quantity: line.quantity,
+          unitPrice: line.unitPrice,
+          lineTotal: round2(line.quantity * line.unitPrice)
+        };
+      });
+      await tx.delete(provisionBillItems).where(
+        and3(
+          eq5(provisionBillItems.provisionBillId, targetId),
+          eq5(provisionBillItems.ownerId, ownerId)
+        )
+      );
+      await tx.insert(provisionBillItems).values(
+        normalizedLines.map((l) => ({
+          id: l.id,
+          ownerId,
+          provisionBillId: targetId,
+          itemId: l.itemId,
+          itemName: l.itemName,
+          unit: l.unit,
+          quantity: l.quantity,
+          unitPrice: str2(l.unitPrice),
+          lineTotal: str2(l.lineTotal)
+        }))
+      );
+      subtotal = round2(normalizedLines.reduce((s, l) => s + l.lineTotal, 0));
+    }
+    const nextCustomerName = input.customerName !== void 0 ? input.customerName.trim() : existing.customerName;
+    if (!nextCustomerName) {
+      throw new Error("Customer or patient name is required.");
+    }
+    const nextDiscount = input.discount !== void 0 ? Math.max(0, round2(input.discount)) : Math.max(0, round2(num2(existing.discount)));
+    const nextTotal = Math.max(0, round2(subtotal - nextDiscount));
+    const rawPaid = input.paidAmount !== void 0 ? Math.max(0, round2(input.paidAmount)) : Math.max(0, round2(num2(existing.paidAmount)));
+    const nextPaidAmount = Math.min(nextTotal, rawPaid);
+    const nextPaymentMethod = input.paymentMethod ?? existing.paymentMethod;
+    const nextProvisionedAt = input.provisionedAt || existing.provisionedAt;
+    const nextCustomerPhone = input.customerPhone !== void 0 ? input.customerPhone?.trim() || null : existing.customerPhone;
+    const nextNotes = input.notes !== void 0 ? input.notes?.trim() || null : existing.notes;
+    const [updated] = await tx.update(provisionBills).set({
+      customerName: nextCustomerName,
+      customerPhone: nextCustomerPhone,
+      provisionedAt: nextProvisionedAt,
+      paymentMethod: nextPaymentMethod,
+      paidAmount: str2(nextPaidAmount),
+      subtotal: str2(subtotal),
+      discount: str2(nextDiscount),
+      total: str2(nextTotal),
+      notes: nextNotes,
+      updatedAt: /* @__PURE__ */ new Date()
+    }).where(and3(eq5(provisionBills.id, targetId), eq5(provisionBills.ownerId, ownerId))).returning();
+    if (!updated) return null;
+    return {
+      id: updated.id,
+      provisionNo: updated.provisionNo,
+      patientId: updated.patientId,
+      admissionId: updated.admissionId,
+      customerCode: updated.customerCode,
+      customerName: updated.customerName,
+      customerPhone: updated.customerPhone,
+      provisionedAt: updated.provisionedAt,
+      paymentMethod: updated.paymentMethod,
+      subtotal,
+      discount: nextDiscount,
+      total: nextTotal,
+      paidAmount: nextPaidAmount,
+      dueAmount: dueOf(nextTotal, nextPaidAmount),
+      notes: updated.notes,
+      status: updated.status === "issued" ? "issued" : "open",
+      items: normalizedLines
+    };
+  }, ownerId);
+}
+async function deleteProvisionBillWithStock(ownerId, provisionBillId) {
+  const targetId = String(provisionBillId ?? "").trim();
+  if (!targetId) {
+    throw new Error("Provision bill ID is required.");
+  }
+  return await runTx(async (tx) => {
+    const [existing] = await tx.select().from(provisionBills).where(and3(eq5(provisionBills.id, targetId), eq5(provisionBills.ownerId, ownerId))).for("update").limit(1);
+    if (!existing) return null;
+    if (existing.status === "issued" || existing.issuedSalesBillId) {
+      throw new Error(
+        `Provision bill ${existing.provisionNo} has already been issued or consolidated into a sales bill. Delete the sales bill first if you need to reverse it.`
+      );
+    }
+    const lineRows = await tx.select().from(provisionBillItems).where(
+      and3(
+        eq5(provisionBillItems.provisionBillId, targetId),
+        eq5(provisionBillItems.ownerId, ownerId)
+      )
+    );
+    const restoreQtyByItem = /* @__PURE__ */ new Map();
+    for (const line of lineRows) {
+      if (!line.itemId) continue;
+      const qty = Math.max(0, Math.floor(Number(line.quantity) || 0));
+      if (qty > 0) {
+        restoreQtyByItem.set(line.itemId, (restoreQtyByItem.get(line.itemId) ?? 0) + qty);
+      }
+    }
+    await tx.delete(provisionBillItems).where(
+      and3(
+        eq5(provisionBillItems.provisionBillId, targetId),
+        eq5(provisionBillItems.ownerId, ownerId)
+      )
+    );
+    const [deleted] = await tx.delete(provisionBills).where(and3(eq5(provisionBills.id, targetId), eq5(provisionBills.ownerId, ownerId))).returning();
+    if (!deleted) return null;
+    if (restoreQtyByItem.size > 0) {
+      await lockCatalogAndAdjustStockWith(tx, ownerId, restoreQtyByItem, {
+        enforceNonNegativeOnDeduct: false
+      });
+    }
+    return deleted;
   }, ownerId);
 }
 async function listProvisionBills(ownerId, opts) {
@@ -6395,12 +7375,24 @@ async function getDashboard(ownerId) {
 var { Pool } = pg2;
 var execFileAsync = promisify(execFile);
 var IDEMPOTENCY_TTL_MS = 10 * 60 * 1e3;
+var IDEMPOTENCY_MAX_ENTRIES = 2e3;
 var idempotencyCache = /* @__PURE__ */ new Map();
 function pruneExpiredIdempotencyEntries(now) {
   if (idempotencyCache.size < 200) return;
   for (const [key, entry] of idempotencyCache.entries()) {
     if (entry.expiresAt <= now && !entry.inFlight) {
       idempotencyCache.delete(key);
+    }
+  }
+  if (idempotencyCache.size > IDEMPOTENCY_MAX_ENTRIES) {
+    const excess = idempotencyCache.size - IDEMPOTENCY_MAX_ENTRIES;
+    let removed = 0;
+    for (const [key, entry] of idempotencyCache.entries()) {
+      if (!entry.inFlight) {
+        idempotencyCache.delete(key);
+        removed += 1;
+        if (removed >= excess) break;
+      }
     }
   }
 }
@@ -6443,6 +7435,24 @@ async function runIdempotent(scopeKey, idempotencyKey, fn) {
 function roundMoney(value) {
   return Math.round((Number(value) || 0) * 100) / 100;
 }
+function normalizePhoneDigits(raw) {
+  const digits = String(raw ?? "").replace(/\D+/g, "");
+  if (!digits) return "";
+  if (digits.startsWith("977") && digits.length > 10) {
+    return digits.slice(3);
+  }
+  return digits;
+}
+function extractPatientRows(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (Array.isArray(raw?.patients)) {
+    return raw.patients;
+  }
+  if (Array.isArray(raw?.items)) {
+    return raw.items;
+  }
+  return [];
+}
 function computeSupplierDueSummary(purchaseRows) {
   const list = Array.isArray(purchaseRows) ? purchaseRows : [];
   let dueTotal = 0;
@@ -6472,6 +7482,510 @@ function computeSupplierDueSummary(purchaseRows) {
     unpaidSupplierCount: unpaidCount
   };
 }
+function computeClosingStockSummary(itemRows) {
+  const list = Array.isArray(itemRows) ? itemRows : [];
+  let stockValue = 0;
+  let stockUnits = 0;
+  for (const raw of list) {
+    if (!raw || typeof raw !== "object") continue;
+    const row = raw;
+    const qty = Math.max(
+      0,
+      Number(row.stockQty ?? row.currentStock ?? row.stock ?? 0) || 0
+    );
+    const rate = Math.max(
+      0,
+      Number(row.purchasePrice ?? row.buyRate ?? row.costPrice ?? row.unitCost ?? 0) || 0
+    );
+    stockUnits += qty;
+    stockValue = roundMoney(stockValue + qty * rate);
+  }
+  return {
+    closingStockValue: stockValue,
+    closingStockUnits: stockUnits
+  };
+}
+function buildFinancialStatements(params) {
+  const {
+    fromDate,
+    toDate,
+    trialRows,
+    journalRows,
+    itemRows,
+    purchaseRows,
+    salesRows,
+    expenseRows,
+    closingStockOverride
+  } = params;
+  const auditFlags = [];
+  const items = Array.isArray(itemRows) ? itemRows : [];
+  const purchases = Array.isArray(purchaseRows) ? purchaseRows : [];
+  const sales = Array.isArray(salesRows) ? salesRows : [];
+  const expensesList = Array.isArray(expenseRows) ? expenseRows : [];
+  const trials = Array.isArray(trialRows) ? trialRows : [];
+  const journals = Array.isArray(journalRows) ? journalRows : [];
+  const inPeriod = (rawDate) => {
+    const s = String(rawDate ?? "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return true;
+    return s >= fromDate && s <= toDate;
+  };
+  const upToToDate = (rawDate) => {
+    const s = String(rawDate ?? "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return true;
+    return s <= toDate;
+  };
+  let openingStock = 0;
+  let computedClosingStockAtCost = 0;
+  for (const item of items) {
+    const buyRate = Math.max(
+      0,
+      Number(item.purchasePrice ?? item.buyRate ?? item.costPrice ?? item.unitCost ?? 0) || 0
+    );
+    const openQty = Math.max(
+      0,
+      Number(item.openingStock ?? item.opening_stock ?? 0) || 0
+    );
+    const liveQty = Math.max(
+      0,
+      Number(item.stockQty ?? item.currentStock ?? item.stock ?? 0) || 0
+    );
+    openingStock = roundMoney(openingStock + openQty * buyRate);
+    computedClosingStockAtCost = roundMoney(computedClosingStockAtCost + liveQty * buyRate);
+  }
+  let grossPurchases = 0;
+  let purchaseReturns = 0;
+  let purchaseDiscounts = 0;
+  let directExpenses = 0;
+  const directExpenseMap = /* @__PURE__ */ new Map();
+  for (const p of purchases) {
+    if (!inPeriod(p.purchasedAt ?? p.date ?? p.createdAt)) continue;
+    const kind = String(p.entryKind ?? p.type ?? "purchase").toLowerCase();
+    const sub = roundMoney(Number(p.subtotal ?? p.total ?? 0) || 0);
+    const disc = roundMoney(Number(p.discount ?? 0) || 0);
+    const freight = roundMoney(Number(p.freightIn ?? p.directExpense ?? 0) || 0);
+    if (kind.includes("return")) {
+      purchaseReturns = roundMoney(
+        purchaseReturns + (sub > 0 ? sub : Math.abs(Number(p.total) || 0))
+      );
+    } else {
+      grossPurchases = roundMoney(grossPurchases + sub);
+      purchaseDiscounts = roundMoney(purchaseDiscounts + disc);
+    }
+    if (freight > 0) {
+      directExpenses = roundMoney(directExpenses + freight);
+      directExpenseMap.set(
+        "Freight Inwards",
+        roundMoney((directExpenseMap.get("Freight Inwards") ?? 0) + freight)
+      );
+    }
+  }
+  let grossSales = 0;
+  let salesReturns = 0;
+  let salesDiscounts = 0;
+  for (const s of sales) {
+    if (!inPeriod(s.soldAt ?? s.date ?? s.createdAt)) continue;
+    const kind = String(s.entryKind ?? s.type ?? "sale").toLowerCase();
+    const sub = roundMoney(Number(s.subtotal ?? s.total ?? 0) || 0);
+    const disc = roundMoney(Number(s.discount ?? 0) || 0);
+    if (kind.includes("return")) {
+      salesReturns = roundMoney(
+        salesReturns + (sub > 0 ? sub : Math.abs(Number(s.total) || 0))
+      );
+    } else {
+      grossSales = roundMoney(grossSales + sub);
+      salesDiscounts = roundMoney(salesDiscounts + disc);
+    }
+  }
+  let drawingsAtCost = 0;
+  let freeSamplesAtCost = 0;
+  let operatingExpensesTotal = 0;
+  let nonOperatingExpensesTotal = 0;
+  let otherIncomeTotal = 0;
+  const operatingExpenseMap = /* @__PURE__ */ new Map();
+  for (const exp of expensesList) {
+    if (!inPeriod(exp.spentAt ?? exp.date ?? exp.createdAt)) continue;
+    const cat = String(exp.category ?? "General Expense").trim();
+    const catLower = cat.toLowerCase();
+    const amt = roundMoney(Number(exp.amount ?? 0) || 0);
+    if (amt <= 0) continue;
+    if (catLower.includes("freight") || catLower.includes("carriage") || catLower.includes("customs") || catLower.includes("direct")) {
+      directExpenses = roundMoney(directExpenses + amt);
+      directExpenseMap.set(cat, roundMoney((directExpenseMap.get(cat) ?? 0) + amt));
+    } else if (catLower.includes("drawing")) {
+      drawingsAtCost = roundMoney(drawingsAtCost + amt);
+    } else if (catLower.includes("sample") || catLower.includes("promotional")) {
+      freeSamplesAtCost = roundMoney(freeSamplesAtCost + amt);
+      operatingExpensesTotal = roundMoney(operatingExpensesTotal + amt);
+      operatingExpenseMap.set(cat, roundMoney((operatingExpenseMap.get(cat) ?? 0) + amt));
+    } else if (catLower.includes("interest") || catLower.includes("loan") || catLower.includes("bank charge")) {
+      nonOperatingExpensesTotal = roundMoney(nonOperatingExpensesTotal + amt);
+    } else {
+      operatingExpensesTotal = roundMoney(operatingExpensesTotal + amt);
+      operatingExpenseMap.set(cat, roundMoney((operatingExpenseMap.get(cat) ?? 0) + amt));
+    }
+  }
+  for (const je of journals) {
+    if (!inPeriod(je.entryDate ?? je.date ?? je.createdAt)) continue;
+    const srcType = String(je.sourceType ?? "").toLowerCase();
+    const desc4 = String(je.description ?? "").toLowerCase();
+    const lines = Array.isArray(je.lines) ? je.lines : [];
+    if (srcType === "stock_adjustment" || desc4.includes("drawing") || desc4.includes("sample")) {
+      for (const ln of lines) {
+        const debit = roundMoney(Number(ln.debit ?? 0) || 0);
+        const ledgerName = String(ln.ledgerName ?? ln.name ?? "").toLowerCase();
+        if (debit > 0 && (ledgerName.includes("drawing") || desc4.includes("drawing"))) {
+          drawingsAtCost = roundMoney(drawingsAtCost + debit);
+        } else if (debit > 0 && (ledgerName.includes("sample") || desc4.includes("sample"))) {
+          freeSamplesAtCost = roundMoney(freeSamplesAtCost + debit);
+        }
+      }
+    }
+  }
+  const closingStock = closingStockOverride !== void 0 ? roundMoney(Math.max(0, closingStockOverride)) : computedClosingStockAtCost;
+  const netSales = roundMoney(grossSales - salesReturns - salesDiscounts);
+  const netPurchases = roundMoney(
+    Math.max(
+      0,
+      grossPurchases - purchaseReturns - purchaseDiscounts - drawingsAtCost - freeSamplesAtCost
+    )
+  );
+  const cogs = roundMoney(openingStock + netPurchases + directExpenses - closingStock);
+  const grossProfit = roundMoney(netSales - cogs);
+  const currentAssets = [];
+  const fixedAssets = [];
+  const currentLiabilities = [];
+  const longTermLiabilities = [];
+  const equityLines = [];
+  let hasClosingStockInTrial = false;
+  let trialClosingStockSum = 0;
+  for (const row of trials) {
+    const code = String(row.code ?? "");
+    const name = String(row.name ?? row.ledgerName ?? "Account");
+    const type = String(row.type ?? "").toLowerCase();
+    const group = String(row.group ?? "").toLowerCase();
+    const debit = roundMoney(Number(row.debit ?? row.totalDebit ?? 0) || 0);
+    const credit = roundMoney(Number(row.credit ?? row.totalCredit ?? 0) || 0);
+    const netDebit = roundMoney(debit - credit);
+    if (type === "income" || type === "revenue") {
+      const netCredit = roundMoney(credit - debit);
+      if (netCredit > 0 && !name.toLowerCase().includes("sales") && !name.toLowerCase().includes("patient revenue")) {
+        otherIncomeTotal = roundMoney(otherIncomeTotal + netCredit);
+      }
+      continue;
+    }
+    const isClosingStockRow = group.includes("closing") || name.toLowerCase().includes("closing stock") || name.toLowerCase().includes("closing inventory");
+    if (isClosingStockRow) {
+      hasClosingStockInTrial = true;
+      trialClosingStockSum = roundMoney(trialClosingStockSum + Math.max(0, netDebit));
+      continue;
+    }
+    if (type === "asset") {
+      if (group.includes("fixed") || name.toLowerCase().includes("equipment") || name.toLowerCase().includes("vehicle") || name.toLowerCase().includes("building") || name.toLowerCase().includes("furniture")) {
+        if (netDebit !== 0) fixedAssets.push({ code, name, amount: netDebit });
+      } else if (netDebit !== 0) {
+        currentAssets.push({ code, name, amount: netDebit });
+      }
+    } else if (type === "liability") {
+      const netCredit = roundMoney(-netDebit);
+      if (group.includes("long") || name.toLowerCase().includes("loan")) {
+        if (netCredit !== 0) longTermLiabilities.push({ code, name, amount: netCredit });
+      } else if (netCredit !== 0) {
+        currentLiabilities.push({ code, name, amount: netCredit });
+      }
+    } else if (type === "equity") {
+      const netCredit = roundMoney(-netDebit);
+      if (netCredit !== 0) {
+        equityLines.push({ code, name, amount: netCredit });
+      }
+    }
+  }
+  const netProfit = roundMoney(
+    grossProfit + otherIncomeTotal - operatingExpensesTotal - nonOperatingExpensesTotal
+  );
+  const effectiveClosingStock = hasClosingStockInTrial ? roundMoney(trialClosingStockSum > 0 ? trialClosingStockSum : closingStock) : closingStock;
+  if (hasClosingStockInTrial && closingStockOverride !== void 0 && roundMoney(trialClosingStockSum) !== closingStock) {
+    auditFlags.push(
+      `Closing stock override (${closingStock}) applied without duplicating trial balance inventory (${trialClosingStockSum}).`
+    );
+  }
+  currentAssets.push({
+    code: "AST-STK",
+    name: "Closing Stock (Lower of Cost or NRV)",
+    amount: effectiveClosingStock,
+    isClosingStock: true
+  });
+  const openingCapital = roundMoney(equityLines.reduce((s, l) => s + l.amount, 0));
+  const closingEquity = roundMoney(openingCapital + netProfit - drawingsAtCost);
+  const totalCurrentAssets = roundMoney(currentAssets.reduce((s, a) => s + a.amount, 0));
+  const totalFixedAssets = roundMoney(fixedAssets.reduce((s, a) => s + a.amount, 0));
+  const totalAssets = roundMoney(totalCurrentAssets + totalFixedAssets);
+  const totalCurrentLiabilities = roundMoney(
+    currentLiabilities.reduce((s, l) => s + l.amount, 0)
+  );
+  const totalLongTermLiabilities = roundMoney(
+    longTermLiabilities.reduce((s, l) => s + l.amount, 0)
+  );
+  const totalLiabilities = roundMoney(totalCurrentLiabilities + totalLongTermLiabilities);
+  const totalLiabilitiesAndEquity = roundMoney(totalLiabilities + closingEquity);
+  const discrepancy = roundMoney(totalAssets - totalLiabilitiesAndEquity);
+  return {
+    period: { fromDate, toDate },
+    profitAndLoss: {
+      grossSales,
+      salesReturns,
+      salesDiscounts,
+      netSales,
+      openingStock,
+      grossPurchases,
+      purchaseReturns,
+      purchaseDiscounts,
+      drawingsAtCost,
+      freeSamplesAtCost,
+      netPurchases,
+      directExpenses,
+      directExpenseLines: Array.from(directExpenseMap.entries()).map(([name, amount]) => ({
+        name,
+        amount
+      })),
+      closingStock,
+      cogs,
+      grossProfit,
+      otherIncome: otherIncomeTotal,
+      operatingExpenses: operatingExpensesTotal,
+      operatingExpenseLines: Array.from(operatingExpenseMap.entries()).map(([name, amount]) => ({
+        name,
+        amount
+      })),
+      nonOperatingExpenses: nonOperatingExpensesTotal,
+      netProfit
+    },
+    balanceSheet: {
+      asOfDate: toDate,
+      currentAssets,
+      fixedAssets,
+      totalCurrentAssets,
+      totalFixedAssets,
+      totalAssets,
+      currentLiabilities,
+      longTermLiabilities,
+      totalCurrentLiabilities,
+      totalLongTermLiabilities,
+      totalLiabilities,
+      equityLines,
+      openingCapital,
+      netProfitForPeriod: netProfit,
+      lessDrawings: drawingsAtCost,
+      closingEquity,
+      totalLiabilitiesAndEquity,
+      discrepancy,
+      isBalanced: Math.abs(discrepancy) <= 0.01
+    },
+    auditFlags,
+    filteredCounts: {
+      purchasesInRange: purchases.filter((r) => inPeriod(r.purchasedAt ?? r.date ?? r.createdAt)).length,
+      salesInRange: sales.filter((r) => inPeriod(r.soldAt ?? r.date ?? r.createdAt)).length,
+      expensesInRange: expensesList.filter((r) => inPeriod(r.spentAt ?? r.date ?? r.createdAt)).length,
+      asOfRangeValid: upToToDate(toDate)
+    }
+  };
+}
+async function runFullBooksSync(clinicOwnerId) {
+  const ledgerHelpers = ledger_exports;
+  const dbHelpers = db_exports;
+  const syncBooksFn = typeof ledgerHelpers.syncBooks === "function" ? ledgerHelpers.syncBooks : typeof dbHelpers.syncBooks === "function" ? dbHelpers.syncBooks : null;
+  if (syncBooksFn) {
+    const res = await syncBooksFn(clinicOwnerId);
+    return {
+      ok: true,
+      synced: true,
+      syncedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      result: res
+    };
+  }
+  return {
+    ok: true,
+    synced: false,
+    syncedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    message: "No standalone syncBooks helper found; active vouchers are posted on write."
+  };
+}
+async function syncAccountingAfterStockChange(clinicOwnerId, payload) {
+  const ledgerHelpers = ledger_exports;
+  const dbHelpers = db_exports;
+  const syncFn = typeof ledgerHelpers.syncStockAndPurchaseAccounting === "function" ? ledgerHelpers.syncStockAndPurchaseAccounting : typeof ledgerHelpers.syncJournalForSource === "function" ? ledgerHelpers.syncJournalForSource : typeof dbHelpers.syncStockAndPurchaseAccounting === "function" ? dbHelpers.syncStockAndPurchaseAccounting : typeof dbHelpers.syncJournalForSource === "function" ? dbHelpers.syncJournalForSource : null;
+  if (typeof syncFn === "function") {
+    await syncFn(clinicOwnerId, payload);
+  }
+}
+async function persistItemStockUpdate(clinicOwnerId, input) {
+  const dbHelpers = db_exports;
+  const patch = {
+    stockQty: input.currentStock,
+    currentStock: input.currentStock
+  };
+  if (typeof input.openingStock === "number" && Number.isFinite(input.openingStock)) {
+    const openingInt = Math.max(0, Math.round(input.openingStock));
+    patch.openingStock = openingInt;
+    patch.opening_stock = openingInt;
+  }
+  if (typeof input.lowStockThreshold === "number" && Number.isFinite(input.lowStockThreshold)) {
+    const thresholdInt = Math.max(0, Math.round(input.lowStockThreshold));
+    patch.lowStockThreshold = thresholdInt;
+    patch.low_stock_threshold = thresholdInt;
+    patch.reorderLevel = thresholdInt;
+  }
+  if (typeof input.buyRate === "number" && Number.isFinite(input.buyRate)) {
+    patch.purchasePrice = roundMoney(input.buyRate);
+    patch.buyRate = roundMoney(input.buyRate);
+  }
+  if (input.notes !== void 0) {
+    patch.notes = input.notes;
+  }
+  let updated;
+  if (typeof dbHelpers.updateTradeItemStock === "function") {
+    updated = await dbHelpers.updateTradeItemStock(clinicOwnerId, input.itemId, patch);
+  } else if (typeof dbHelpers.updateStock === "function") {
+    updated = await dbHelpers.updateStock(clinicOwnerId, { itemId: input.itemId, ...patch });
+  } else if (typeof updateTradeItem === "function") {
+    updated = await updateTradeItem(
+      clinicOwnerId,
+      input.itemId,
+      patch
+    );
+  } else {
+    throw new TRPCError3({
+      code: "INTERNAL_SERVER_ERROR",
+      message: "No item update helper found in server/db."
+    });
+  }
+  if (updated) {
+    await syncAccountingAfterStockChange(clinicOwnerId, {
+      sourceType: input.sourceType ?? "stock_adjustment",
+      sourceId: input.sourceId ?? input.itemId,
+      date: input.date,
+      amount: typeof input.buyRate === "number" ? roundMoney(input.currentStock * input.buyRate) : void 0,
+      paymentMethod: input.paymentMethod,
+      liabilityLedgerId: input.liabilityLedgerId,
+      notes: input.notes ?? null
+    });
+  }
+  return updated;
+}
+async function applyPurchaseCreateWired(clinicOwnerId, input) {
+  const dbHelpers = db_exports;
+  const created = typeof dbHelpers.createPurchaseBillWithStock === "function" ? await dbHelpers.createPurchaseBillWithStock(clinicOwnerId, input) : await createPurchaseBill(clinicOwnerId, input);
+  const createdObj = created && typeof created === "object" ? created : {};
+  const billId = typeof createdObj.id === "string" ? createdObj.id : typeof createdObj.purchaseId === "string" ? createdObj.purchaseId : void 0;
+  const subtotal = roundMoney(
+    input.items.reduce((sum, line) => sum + line.quantity * roundMoney(line.unitCost), 0)
+  );
+  const netTotal = roundMoney(subtotal - input.discount);
+  await syncAccountingAfterStockChange(clinicOwnerId, {
+    sourceType: "purchase",
+    sourceId: billId,
+    date: input.purchasedAt,
+    amount: netTotal,
+    paymentMethod: input.paymentMethod,
+    liabilityLedgerId: input.liabilityLedgerId ?? null,
+    notes: input.notes ?? null
+  });
+  return created;
+}
+async function applyPurchaseUpdateWired(clinicOwnerId, input) {
+  const dbHelpers = db_exports;
+  const updateFn = typeof dbHelpers.updatePurchaseBillWithStock === "function" ? dbHelpers.updatePurchaseBillWithStock : typeof dbHelpers.updatePurchaseBill === "function" ? dbHelpers.updatePurchaseBill : null;
+  if (!updateFn) {
+    throw new TRPCError3({
+      code: "BAD_REQUEST",
+      message: "Purchase bill update is not yet implemented in server/db.ts. Add updatePurchaseBillWithStock(ownerId, input) to roll back old stock/ledger effects and apply updated purchase items."
+    });
+  }
+  const updated = await updateFn(clinicOwnerId, input);
+  if (!updated) {
+    throw new TRPCError3({ code: "NOT_FOUND", message: "Purchase bill not found." });
+  }
+  const updatedObj = typeof updated === "object" && updated !== null ? updated : {};
+  const computedTotal = typeof updatedObj.total === "number" || typeof updatedObj.total === "string" ? roundMoney(Number(updatedObj.total) || 0) : input.items ? roundMoney(
+    input.items.reduce((sum, l) => sum + l.quantity * roundMoney(l.unitCost), 0) - roundMoney(input.discount ?? 0)
+  ) : void 0;
+  await syncAccountingAfterStockChange(clinicOwnerId, {
+    sourceType: "purchase",
+    sourceId: input.purchaseId,
+    date: input.purchasedAt,
+    amount: computedTotal,
+    paymentMethod: input.paymentMethod,
+    liabilityLedgerId: input.liabilityLedgerId ?? null,
+    notes: input.notes ?? null
+  });
+  return updated;
+}
+async function applyPurchaseDeleteWired(clinicOwnerId, purchaseId) {
+  const dbHelpers = db_exports;
+  const deleteFn = typeof dbHelpers.deletePurchaseBillWithStock === "function" ? dbHelpers.deletePurchaseBillWithStock : typeof dbHelpers.deletePurchaseBill === "function" ? dbHelpers.deletePurchaseBill : null;
+  if (!deleteFn) {
+    throw new TRPCError3({
+      code: "BAD_REQUEST",
+      message: "Purchase bill deletion is not yet implemented in server/db.ts. Add deletePurchaseBillWithStock(ownerId, purchaseId) to reverse stock quantities and linked purchase journal entries."
+    });
+  }
+  const deleted = await deleteFn(clinicOwnerId, purchaseId);
+  if (!deleted) {
+    throw new TRPCError3({ code: "NOT_FOUND", message: "Purchase bill not found." });
+  }
+  await syncAccountingAfterStockChange(clinicOwnerId, {
+    sourceType: "purchase",
+    sourceId: purchaseId,
+    amount: 0
+  });
+  return deleted;
+}
+async function applyProvisionUpdateWired(clinicOwnerId, input) {
+  const dbHelpers = db_exports;
+  const updateFn = typeof dbHelpers.updateProvisionBillWithStock === "function" ? dbHelpers.updateProvisionBillWithStock : typeof dbHelpers.updateProvisionBill === "function" ? dbHelpers.updateProvisionBill : null;
+  if (!updateFn) {
+    throw new TRPCError3({
+      code: "BAD_REQUEST",
+      message: "Provision bill update is not yet implemented in server/db.ts. Add updateProvisionBillWithStock(ownerId, input) to adjust stock and provision amounts."
+    });
+  }
+  const updated = await updateFn(clinicOwnerId, input);
+  if (!updated) {
+    throw new TRPCError3({ code: "NOT_FOUND", message: "Provision bill not found." });
+  }
+  const updatedObj = typeof updated === "object" && updated !== null ? updated : {};
+  const computedTotal = typeof updatedObj.total === "number" || typeof updatedObj.total === "string" ? roundMoney(Number(updatedObj.total) || 0) : input.items ? roundMoney(
+    input.items.reduce((sum, l) => sum + l.quantity * roundMoney(l.unitPrice), 0) - roundMoney(input.discount ?? 0)
+  ) : void 0;
+  await syncAccountingAfterStockChange(clinicOwnerId, {
+    sourceType: "provision",
+    sourceId: input.provisionBillId,
+    date: input.provisionedAt,
+    amount: computedTotal,
+    paymentMethod: input.paymentMethod,
+    notes: input.notes ?? null
+  });
+  return updated;
+}
+async function applyProvisionDeleteWired(clinicOwnerId, provisionBillId) {
+  const dbHelpers = db_exports;
+  const deleteFn = typeof dbHelpers.deleteProvisionBillWithStock === "function" ? dbHelpers.deleteProvisionBillWithStock : typeof dbHelpers.deleteProvisionBill === "function" ? dbHelpers.deleteProvisionBill : null;
+  if (!deleteFn) {
+    throw new TRPCError3({
+      code: "BAD_REQUEST",
+      message: "Provision bill deletion is not yet implemented in server/db.ts. Add deleteProvisionBillWithStock(ownerId, provisionBillId) to restore stock quantities and remove linked provision entries."
+    });
+  }
+  const deleted = await deleteFn(clinicOwnerId, provisionBillId);
+  if (!deleted) {
+    throw new TRPCError3({ code: "NOT_FOUND", message: "Provision bill not found." });
+  }
+  await syncAccountingAfterStockChange(clinicOwnerId, {
+    sourceType: "provision",
+    sourceId: provisionBillId,
+    amount: 0
+  });
+  return deleted;
+}
 async function completeOpdStageIfNotInIpd(clinicOwnerId, patientId) {
   const dbHelpers = db_exports;
   const markFn = typeof dbHelpers.completeOpdVisitAndStage === "function" ? dbHelpers.completeOpdVisitAndStage : typeof dbHelpers.markOpdCompleted === "function" ? dbHelpers.markOpdCompleted : null;
@@ -6497,7 +8011,7 @@ function getErrorMessage(err, fallback) {
   if (err instanceof Error && err.message.trim()) return err.message.trim();
   if (typeof err === "object" && err !== null) {
     const e = err;
-    const text2 = String(e.stderr || e.stdout || e.message || e.cause?.message || "").trim();
+    const text2 = String((e.stderr || e.stdout || e.message || e.cause?.message) ?? "").trim();
     if (text2) return text2;
   }
   return fallback;
@@ -6540,20 +8054,9 @@ function mapMutationError(err, fallback) {
     message
   });
 }
-var DEFAULT_SUPABASE_HOST = ["aws-0-ap-south-1", "pooler", "supabase", "com"].join(".");
-var DEFAULT_LIVE_DB_URL = `postgresql://postgres.eaagtwzqtkhhveqllqwh:Badimalika%4077@${DEFAULT_SUPABASE_HOST}:6543/postgres`;
-var DEFAULT_LOCAL_DB_URL = "postgresql://postgres:Badimalika%4077@localhost:5432/physio_clinic_local";
+var DEFAULT_LOCAL_DB_URL = "postgresql://postgres:postgres@localhost:5432/physio_clinic_local";
 var SYNC_SKIP_TABLES = /* @__PURE__ */ new Set(["__drizzle_migrations"]);
 var SYNC_STATE_FILE = path2.resolve(process.cwd(), ".local-live-sync-state.json");
-function readLastPushTimestamp() {
-  try {
-    if (!fs2.existsSync(SYNC_STATE_FILE)) return null;
-    const raw = JSON.parse(fs2.readFileSync(SYNC_STATE_FILE, "utf8"));
-    return typeof raw.lastPushedAt === "string" && raw.lastPushedAt.trim() ? raw.lastPushedAt : null;
-  } catch {
-    return null;
-  }
-}
 function writeLastPushTimestamp(isoTimestamp) {
   try {
     fs2.writeFileSync(
@@ -6568,17 +8071,37 @@ function quoteIdent(name) {
   return `"${name.replaceAll('"', '""')}"`;
 }
 function serializeDbValue(val) {
-  if (val !== null && typeof val === "object" && !(val instanceof Date) && !Array.isArray(val) && !Buffer.isBuffer(val)) {
+  if (val === void 0 || val === null) {
+    return null;
+  }
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? null : val.toISOString();
+  }
+  if (Buffer.isBuffer(val)) {
+    return val;
+  }
+  if (Array.isArray(val) || typeof val === "object") {
     return JSON.stringify(val);
   }
   return val;
 }
+function resolveLiveDatabaseUrl() {
+  const url = process.env.LIVE_DATABASE_URL?.trim() || process.env.SUPABASE_DATABASE_URL?.trim() || process.env.REMOTE_DATABASE_URL?.trim() || "";
+  if (!url) {
+    throw new TRPCError3({
+      code: "BAD_REQUEST",
+      message: "LIVE_DATABASE_URL is not configured in .env. Add your live PostgreSQL/Supabase connection string to LIVE_DATABASE_URL and restart the server."
+    });
+  }
+  return url;
+}
 function createSyncPools() {
-  const liveUrl = process.env.LIVE_DATABASE_URL?.trim() || DEFAULT_LIVE_DB_URL;
+  const liveUrl = resolveLiveDatabaseUrl();
   const localUrl = process.env.LOCAL_DATABASE_URL?.trim() || DEFAULT_LOCAL_DB_URL;
+  const requiresSsl = /supabase\.co|pooler\.supabase\.com|sslmode=require/i.test(liveUrl);
   const livePool = new Pool({
     connectionString: liveUrl,
-    ssl: { rejectUnauthorized: false },
+    ssl: requiresSsl ? { rejectUnauthorized: false } : void 0,
     max: 2
   });
   const localPool = new Pool({
@@ -6587,30 +8110,32 @@ function createSyncPools() {
   });
   return { livePool, localPool };
 }
-async function getPrimaryKeyColumns(client, tableName) {
-  const res = await client.query(
+async function syncSerialSequencesForTable(client, tableName) {
+  const seqRes = await client.query(
     `
-    SELECT a.attname
-    FROM pg_index i
-    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
-    WHERE i.indrelid = $1::regclass
-      AND i.indisprimary
-    ORDER BY array_position(i.indkey, a.attnum)
-    `,
-    [quoteIdent(tableName)]
-  );
-  return res.rows.map((r) => r.attname);
-}
-async function getTableColumns(client, tableName) {
-  const res = await client.query(
-    `
-    SELECT column_name
-    FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = $1
+    SELECT
+      a.attname AS column_name,
+      pg_get_serial_sequence(format('%I.%I', 'public', $1::text), a.attname) AS seq_name
+    FROM pg_attribute a
+    WHERE a.attrelid = format('%I.%I', 'public', $1::text)::regclass
+      AND a.attnum > 0
+      AND NOT a.attisdropped
     `,
     [tableName]
   );
-  return new Set(res.rows.map((r) => r.column_name));
+  for (const row of seqRes.rows) {
+    if (!row.seq_name) continue;
+    await client.query(
+      `
+      SELECT setval(
+        $1::regclass,
+        COALESCE((SELECT MAX(${quoteIdent(row.column_name)}) FROM ${quoteIdent(tableName)}), 1),
+        EXISTS(SELECT 1 FROM ${quoteIdent(tableName)})
+      )
+      `,
+      [row.seq_name]
+    );
+  }
 }
 async function copyAllTablesBetweenClients(sourceClient, targetClient) {
   const tablesRes = await sourceClient.query(
@@ -6638,6 +8163,7 @@ async function copyAllTablesBetweenClients(sourceClient, targetClient) {
         const vals = colNames.map((col) => serializeDbValue(row[col]));
         await targetClient.query(insertSql, vals);
       }
+      await syncSerialSequencesForTable(targetClient, tablename);
       totalRows += rows.length;
     }
     await targetClient.query("SET session_replication_role = 'origin';");
@@ -6682,81 +8208,29 @@ async function syncDatabaseFromLive() {
     });
   }
 }
-async function pushDatabaseToLive(options) {
+async function pushDatabaseToLive(_options) {
   const { livePool, localPool } = createSyncPools();
   const liveClient = await livePool.connect();
   const localClient = await localPool.connect();
-  const sinceTimestamp = options?.forceFull ? null : readLastPushTimestamp();
   const pushStartedAt = (/* @__PURE__ */ new Date()).toISOString();
   try {
-    const tablesRes = await localClient.query(
-      `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`
+    const { tablesSynced, totalRows } = await copyAllTablesBetweenClients(
+      localClient,
+      liveClient
     );
-    const tables = tablesRes.rows.map((r) => r.tablename).filter((name) => !SYNC_SKIP_TABLES.has(name));
-    await liveClient.query("BEGIN");
-    await liveClient.query("SET session_replication_role = 'replica';");
-    let tablesTouched = 0;
-    let totalRowsPushed = 0;
-    for (const tablename of tables) {
-      const cols = await getTableColumns(localClient, tablename);
-      const pkCols = await getPrimaryKeyColumns(localClient, tablename);
-      const tsCol = cols.has("updated_at") ? "updated_at" : cols.has("updatedAt") ? "updatedAt" : cols.has("created_at") ? "created_at" : cols.has("createdAt") ? "createdAt" : null;
-      let queryText = `SELECT * FROM ${quoteIdent(tablename)}`;
-      const queryParams = [];
-      if (sinceTimestamp && tsCol) {
-        queryText += ` WHERE ${quoteIdent(tsCol)} >= $1::timestamptz`;
-        queryParams.push(sinceTimestamp);
-      }
-      const { rows } = await localClient.query(
-        queryText,
-        queryParams
-      );
-      if (rows.length === 0) continue;
-      const colNames = Object.keys(rows[0]);
-      const insertCols = colNames.map(quoteIdent).join(", ");
-      const placeholders = colNames.map((_, idx) => `$${idx + 1}`).join(", ");
-      let sql4;
-      if (pkCols.length > 0) {
-        const conflictTarget = pkCols.map(quoteIdent).join(", ");
-        const updateCols = colNames.filter((c) => !pkCols.includes(c));
-        if (updateCols.length > 0) {
-          const updateSet = updateCols.map((c) => `${quoteIdent(c)} = EXCLUDED.${quoteIdent(c)}`).join(", ");
-          sql4 = `INSERT INTO ${quoteIdent(tablename)} (${insertCols}) VALUES (${placeholders}) ON CONFLICT (${conflictTarget}) DO UPDATE SET ${updateSet}`;
-        } else {
-          sql4 = `INSERT INTO ${quoteIdent(tablename)} (${insertCols}) VALUES (${placeholders}) ON CONFLICT (${conflictTarget}) DO NOTHING`;
-        }
-      } else {
-        sql4 = `INSERT INTO ${quoteIdent(tablename)} (${insertCols}) VALUES (${placeholders})`;
-      }
-      for (const row of rows) {
-        const vals = colNames.map((col) => serializeDbValue(row[col]));
-        await liveClient.query(sql4, vals);
-      }
-      tablesTouched += 1;
-      totalRowsPushed += rows.length;
-    }
-    await liveClient.query("SET session_replication_role = 'origin';");
-    await liveClient.query("COMMIT");
     writeLastPushTimestamp(pushStartedAt);
     return {
       ok: true,
       synced: true,
       pushed: true,
-      incremental: Boolean(sinceTimestamp),
-      since: sinceTimestamp,
+      incremental: false,
+      since: null,
       direction: "local_to_live",
-      tablesSynced: tablesTouched,
-      totalRows: totalRowsPushed,
+      tablesSynced,
+      totalRows,
       syncedAt: pushStartedAt,
-      message: sinceTimestamp ? `Pushed ${totalRowsPushed} updated/new rows across ${tablesTouched} tables since ${sinceTimestamp}.` : `Pushed ${totalRowsPushed} rows across ${tablesTouched} tables from local database to Live Supabase.`
+      message: `Pushed ${totalRows} rows across ${tablesSynced} tables from local database to Live Supabase.`
     };
-  } catch (err) {
-    try {
-      await liveClient.query("SET session_replication_role = 'origin';");
-      await liveClient.query("ROLLBACK");
-    } catch {
-    }
-    throw err;
   } finally {
     liveClient.release();
     localClient.release();
@@ -6876,14 +8350,25 @@ var authRouter = router({
       return user;
     } catch (e) {
       if (e instanceof TRPCError3) throw e;
+      const errorMessage = e instanceof Error ? e.message : String(e ?? "");
+      if (/email.*already (registered|taken|exists)|already (registered|taken).*email/i.test(errorMessage)) {
+        throw new TRPCError3({ code: "CONFLICT", message: errorMessage });
+      }
       if (e instanceof RegistrationClosedError) {
         throw new TRPCError3({ code: "FORBIDDEN", message: e.message });
       }
       if (e instanceof UsernameTakenError) {
         throw new TRPCError3({ code: "CONFLICT", message: e.message });
       }
+      if (e instanceof EmailTakenError) {
+        throw new TRPCError3({ code: "CONFLICT", message: e.message });
+      }
       if (e instanceof AuthError) {
-        throw new TRPCError3({ code: "BAD_REQUEST", message: e.message });
+        const isEmailConflict = /email|registered|already (taken|exists)/i.test(e.message);
+        throw new TRPCError3({
+          code: isEmailConflict ? "CONFLICT" : "BAD_REQUEST",
+          message: e.message
+        });
       }
       throw e;
     }
@@ -6899,7 +8384,7 @@ var authRouter = router({
     })
   ).mutation(async ({ ctx, input }) => {
     try {
-      const identifier = (input.email || input.username || "").trim();
+      const identifier = ((input.email || input.username) ?? "").trim();
       return await authProvider().login(ctx.c, identifier, input.password);
     } catch (e) {
       if (e instanceof TRPCError3) throw e;
@@ -7108,6 +8593,26 @@ var patientsRouter = router({
     })
   ).mutation(async ({ ctx, input }) => {
     try {
+      const normalizedPhone = normalizePhoneDigits(input.phone);
+      if (normalizedPhone.length >= 6 && typeof listPatients === "function") {
+        const existingList = await listPatients(ctx.clinicOwnerId);
+        const rows = extractPatientRows(existingList);
+        const duplicate = rows.find(
+          (row) => normalizePhoneDigits(
+            typeof row?.phone === "string" ? row.phone : null
+          ) === normalizedPhone
+        );
+        if (duplicate) {
+          const dupName = String(
+            duplicate.fullName ?? duplicate.name ?? "an existing patient"
+          );
+          throw new TRPCError3({
+            code: "CONFLICT",
+            message: `Contact number is already registered to ${dupName}.`,
+            cause: { code: "DUPLICATE_PHONE", reason: "duplicate_phone" }
+          });
+        }
+      }
       return await createPatient(ctx.clinicOwnerId, input);
     } catch (e) {
       throw mapMutationError(e, "Could not register patient.");
@@ -7456,7 +8961,8 @@ var billsRouter = router({
     if (!result) throw new TRPCError3({ code: "NOT_FOUND", message: "Bill not found." });
     const resultObj = typeof result === "object" && result !== null ? result : {};
     const billRow = resultObj.bill && typeof resultObj.bill === "object" ? resultObj.bill : {};
-    const patientId = typeof billRow.patientId === "string" ? billRow.patientId : typeof resultObj.patient === "object" && resultObj.patient !== null && "id" in resultObj.patient && typeof resultObj.patient.id === "string" ? resultObj.patient.id : null;
+    const patientObj = resultObj.patient && typeof resultObj.patient === "object" ? resultObj.patient : null;
+    const patientId = (typeof billRow.patientId === "string" ? billRow.patientId : null) ?? (typeof patientObj?.id === "string" ? patientObj.id : null);
     let opdItems = Array.isArray(billRow.opdItems) ? billRow.opdItems : Array.isArray(billRow.items) ? billRow.items : Array.isArray(resultObj.opdItems) ? resultObj.opdItems : [];
     let opdVisits2 = Array.isArray(resultObj.opdVisits) ? resultObj.opdVisits : [];
     if (patientId) {
@@ -7658,6 +9164,30 @@ var expensesRouter = router({
       throw mapMutationError(e, "Could not remove expense.");
     }
   }),
+  removeAll: accountingEditorProcedure.input(
+    z.object({
+      allFiscalYears: z.boolean().optional(),
+      from: isoDate.optional(),
+      to: isoDate.optional(),
+      idempotencyKey: idempotencyKeySchema
+    }).optional()
+  ).mutation(async ({ ctx, input }) => {
+    return await runIdempotent(
+      `expenses.removeAll:${ctx.clinicOwnerId}`,
+      input?.idempotencyKey,
+      async () => {
+        try {
+          return await removeAllExpenses(ctx.clinicOwnerId, {
+            allFiscalYears: input?.allFiscalYears,
+            from: input?.from,
+            to: input?.to
+          });
+        } catch (e) {
+          throw mapMutationError(e, "Could not remove expenses.");
+        }
+      }
+    );
+  }),
   summary: protectedProcedure.query(({ ctx }) => accountingSummary(ctx.clinicOwnerId))
 });
 var saleLineSchema = z.object({
@@ -7701,7 +9231,20 @@ var salesPurchaseRouter = router({
     })
   ).mutation(async ({ ctx, input }) => {
     try {
-      return await createTradeItem(ctx.clinicOwnerId, input);
+      const created = await createTradeItem(ctx.clinicOwnerId, input);
+      const createdObj = created && typeof created === "object" ? created : {};
+      const itemId = typeof createdObj.id === "string" ? createdObj.id : void 0;
+      const openingQty = Math.max(0, Number(input.openingStock ?? 0) || 0);
+      const rate = roundMoney(input.purchasePrice ?? 0);
+      if (openingQty > 0 && rate > 0) {
+        await syncAccountingAfterStockChange(ctx.clinicOwnerId, {
+          sourceType: "stock_adjustment",
+          sourceId: itemId,
+          amount: roundMoney(openingQty * rate),
+          notes: `Opening stock for ${input.name}`
+        });
+      }
+      return created;
     } catch (e) {
       throw mapMutationError(e, "Could not create item.");
     }
@@ -7709,20 +9252,211 @@ var salesPurchaseRouter = router({
   updateItem: accountingEditorProcedure.input(
     z.object({
       id: z.uuid(),
-      name: z.string().trim().min(2).max(140).optional(),
+      name: z.string().trim().min(1).max(140).optional(),
       unit: z.string().trim().min(1).max(24).optional(),
       purchasePrice: money.optional(),
-      salePrice: money.optional()
+      salePrice: money.optional(),
+      openingStock: z.number().min(0).max(1e6).optional(),
+      stockQty: z.number().min(0).max(1e6).optional(),
+      currentStock: z.number().min(0).max(1e6).optional(),
+      lowStockThreshold: z.number().min(0).max(1e6).optional(),
+      buyRate: money.optional(),
+      notes: z.string().trim().max(500).nullable().optional()
     })
   ).mutation(async ({ ctx, input }) => {
     try {
-      const { id, ...rest } = input;
-      const row = await updateTradeItem(ctx.clinicOwnerId, id, rest);
+      const {
+        id,
+        currentStock,
+        stockQty,
+        openingStock,
+        lowStockThreshold,
+        buyRate,
+        purchasePrice,
+        ...rest
+      } = input;
+      const patch = { ...rest };
+      const nextStock = currentStock ?? stockQty;
+      const nextBuyRate = buyRate ?? purchasePrice;
+      if (typeof openingStock === "number" && Number.isFinite(openingStock)) {
+        const openingInt = Math.max(0, Math.round(openingStock));
+        patch.openingStock = openingInt;
+        patch.opening_stock = openingInt;
+      }
+      if (typeof nextStock === "number" && Number.isFinite(nextStock)) {
+        const stockInt = Math.max(0, Math.round(nextStock));
+        patch.stockQty = stockInt;
+        patch.currentStock = stockInt;
+      }
+      if (typeof lowStockThreshold === "number" && Number.isFinite(lowStockThreshold)) {
+        const thresholdInt = Math.max(0, Math.round(lowStockThreshold));
+        patch.lowStockThreshold = thresholdInt;
+        patch.low_stock_threshold = thresholdInt;
+        patch.reorderLevel = thresholdInt;
+      }
+      if (typeof nextBuyRate === "number" && Number.isFinite(nextBuyRate)) {
+        patch.purchasePrice = roundMoney(nextBuyRate);
+        patch.buyRate = roundMoney(nextBuyRate);
+      }
+      const row = await updateTradeItem(
+        ctx.clinicOwnerId,
+        id,
+        patch
+      );
       if (!row) throw new TRPCError3({ code: "NOT_FOUND", message: "Item not found." });
+      const effectiveQty = typeof nextStock === "number" && Number.isFinite(nextStock) ? Math.max(0, Math.round(nextStock)) : Number(row.stockQty ?? 0) || 0;
+      const effectiveRate = typeof nextBuyRate === "number" && Number.isFinite(nextBuyRate) ? roundMoney(nextBuyRate) : roundMoney(Number(row.purchasePrice ?? 0) || 0);
+      await syncAccountingAfterStockChange(ctx.clinicOwnerId, {
+        sourceType: "stock_adjustment",
+        sourceId: id,
+        amount: roundMoney(effectiveQty * effectiveRate),
+        notes: input.notes ?? null
+      });
       return row;
     } catch (e) {
       throw mapMutationError(e, "Could not update item.");
     }
+  }),
+  updateStock: ownerProcedure.input(
+    z.object({
+      itemId: z.uuid().optional(),
+      id: z.uuid().optional(),
+      currentStock: z.number().min(0).max(1e6).optional(),
+      stockQty: z.number().min(0).max(1e6).optional(),
+      stock: z.number().min(0).max(1e6).optional(),
+      openingStock: z.number().min(0).max(1e6).optional(),
+      lowStockThreshold: z.number().min(0).max(1e6).optional(),
+      buyRate: money.optional(),
+      costPrice: money.optional(),
+      notes: z.string().trim().max(500).nullable().optional(),
+      idempotencyKey: idempotencyKeySchema
+    })
+  ).mutation(async ({ ctx, input }) => {
+    const targetItemId = input.itemId ?? input.id;
+    if (!targetItemId) {
+      throw new TRPCError3({ code: "BAD_REQUEST", message: "Item ID is required." });
+    }
+    const resolvedStock = input.currentStock ?? input.stockQty ?? input.stock;
+    if (typeof resolvedStock !== "number" || !Number.isFinite(resolvedStock) || resolvedStock < 0) {
+      throw new TRPCError3({
+        code: "BAD_REQUEST",
+        message: "Enter a valid non-negative stock quantity."
+      });
+    }
+    const resolvedBuyRate = input.buyRate ?? input.costPrice;
+    return await runIdempotent(
+      `salesPurchase.updateStock:${ctx.clinicOwnerId}:${targetItemId}`,
+      input.idempotencyKey,
+      async () => {
+        try {
+          const updated = await persistItemStockUpdate(ctx.clinicOwnerId, {
+            itemId: targetItemId,
+            currentStock: Math.round(resolvedStock),
+            openingStock: input.openingStock,
+            lowStockThreshold: input.lowStockThreshold,
+            buyRate: resolvedBuyRate,
+            notes: input.notes ?? null,
+            sourceType: "stock_adjustment",
+            sourceId: targetItemId
+          });
+          if (!updated) {
+            throw new TRPCError3({ code: "NOT_FOUND", message: "Stock item not found." });
+          }
+          return updated;
+        } catch (e) {
+          throw mapMutationError(e, "Could not update item stock.");
+        }
+      }
+    );
+  }),
+  recordStockAdjustment: accountingEditorProcedure.input(
+    z.object({
+      itemId: z.uuid(),
+      adjustmentType: z.enum(["drawings", "sample", "closing_nrv"]),
+      quantity: z.number().int().min(0).max(1e6),
+      costRate: money.optional(),
+      nrvRate: money.optional(),
+      adjustedAt: isoDate.optional(),
+      notes: z.string().trim().max(500).nullable().optional(),
+      idempotencyKey: idempotencyKeySchema
+    })
+  ).mutation(async ({ ctx, input }) => {
+    return await runIdempotent(
+      `salesPurchase.recordStockAdjustment:${ctx.clinicOwnerId}:${input.itemId}`,
+      input.idempotencyKey,
+      async () => {
+        try {
+          const items = await listTradeItems(ctx.clinicOwnerId);
+          const target = items.find((i) => i.id === input.itemId);
+          if (!target) {
+            throw new TRPCError3({ code: "NOT_FOUND", message: "Inventory item not found." });
+          }
+          const currentQty = Math.max(0, Number(target.stockQty ?? 0) || 0);
+          const buyRate = roundMoney(
+            input.costRate ?? (Number(target.purchasePrice ?? 0) || 0)
+          );
+          if (input.adjustmentType === "drawings" || input.adjustmentType === "sample") {
+            if (input.quantity <= 0) {
+              throw new TRPCError3({
+                code: "BAD_REQUEST",
+                message: "Quantity must be at least 1 for drawings or sample adjustments."
+              });
+            }
+            if (input.quantity > currentQty) {
+              throw new TRPCError3({
+                code: "BAD_REQUEST",
+                message: `Adjustment quantity (${input.quantity}) exceeds available stock (${currentQty}).`
+              });
+            }
+            const nextQty = currentQty - input.quantity;
+            const adjAmount = roundMoney(input.quantity * buyRate);
+            await updateTradeItem(ctx.clinicOwnerId, input.itemId, {
+              stockQty: nextQty,
+              currentStock: nextQty
+            });
+            await syncAccountingAfterStockChange(ctx.clinicOwnerId, {
+              sourceType: "stock_adjustment",
+              sourceId: input.itemId,
+              date: input.adjustedAt,
+              amount: adjAmount,
+              notes: input.notes ?? `${input.adjustmentType === "drawings" ? "Drawings" : "Free Sample"} (${input.quantity} units @ ${buyRate})`
+            });
+            return {
+              ok: true,
+              adjustmentType: input.adjustmentType,
+              itemId: input.itemId,
+              quantity: input.quantity,
+              costRate: buyRate,
+              amount: adjAmount,
+              newStockQty: nextQty
+            };
+          }
+          const effectiveValuationRate = input.nrvRate !== void 0 ? roundMoney(Math.min(buyRate, input.nrvRate)) : buyRate;
+          const valuedAmount = roundMoney(input.quantity * effectiveValuationRate);
+          await updateTradeItem(ctx.clinicOwnerId, input.itemId, {
+            stockQty: input.quantity,
+            currentStock: input.quantity
+          });
+          await syncAccountingAfterStockChange(ctx.clinicOwnerId, {
+            sourceType: "stock_adjustment",
+            sourceId: input.itemId,
+            date: input.adjustedAt,
+            amount: valuedAmount,
+            notes: input.notes ?? `Closing Stock NRV Valuation (${input.quantity} units @ ${effectiveValuationRate})`
+          });
+          return {
+            ok: true,
+            adjustmentType: "closing_nrv",
+            itemId: input.itemId,
+            quantity: input.quantity,
+            valuationRate: effectiveValuationRate,
+            amount: valuedAmount
+          };
+        } catch (e) {
+          throw mapMutationError(e, "Could not record stock adjustment.");
+        }
+      }
+    );
   }),
   listPurchases: protectedProcedure.query(({ ctx }) => listPurchaseBills(ctx.clinicOwnerId)),
   createPurchase: activeMemberProcedure.input(
@@ -7754,7 +9488,7 @@ var salesPurchaseRouter = router({
       input.idempotencyKey,
       async () => {
         try {
-          return await createPurchaseBill(ctx.clinicOwnerId, {
+          return await applyPurchaseCreateWired(ctx.clinicOwnerId, {
             ...input,
             discount
           });
@@ -7763,6 +9497,55 @@ var salesPurchaseRouter = router({
         }
       }
     );
+  }),
+  updatePurchase: accountingEditorProcedure.input(
+    z.object({
+      purchaseId: z.uuid(),
+      supplierName: z.string().trim().min(2, "Enter supplier name").max(140).optional(),
+      supplierPhone: z.string().trim().max(30).nullable().optional(),
+      supplierInvoiceNo: z.string().trim().max(80).nullable().optional(),
+      purchasedAt: isoDate.optional(),
+      paymentMethod: tradePaymentEnum.optional(),
+      liabilityLedgerId: z.uuid().nullable().optional(),
+      discount: money.optional(),
+      notes: z.string().trim().max(1e3).nullable().optional(),
+      items: z.array(purchaseLineSchema).min(1, "Add at least one item").optional(),
+      idempotencyKey: idempotencyKeySchema
+    })
+  ).mutation(async ({ ctx, input }) => {
+    if (input.items) {
+      const subtotal = roundMoney(
+        input.items.reduce((sum, line) => sum + line.quantity * roundMoney(line.unitCost), 0)
+      );
+      const discount = roundMoney(input.discount ?? 0);
+      if (discount > subtotal) {
+        throw new TRPCError3({
+          code: "BAD_REQUEST",
+          message: "Discount cannot exceed purchase subtotal."
+        });
+      }
+    }
+    return await runIdempotent(
+      `salesPurchase.updatePurchase:${ctx.clinicOwnerId}:${input.purchaseId}`,
+      input.idempotencyKey,
+      async () => {
+        try {
+          return await applyPurchaseUpdateWired(ctx.clinicOwnerId, {
+            ...input,
+            discount: input.discount !== void 0 ? roundMoney(input.discount) : void 0
+          });
+        } catch (e) {
+          throw mapMutationError(e, "Could not update purchase bill.");
+        }
+      }
+    );
+  }),
+  deletePurchase: accountingEditorProcedure.input(z.object({ purchaseId: z.uuid() })).mutation(async ({ ctx, input }) => {
+    try {
+      return await applyPurchaseDeleteWired(ctx.clinicOwnerId, input.purchaseId);
+    } catch (e) {
+      throw mapMutationError(e, "Could not delete purchase bill.");
+    }
   }),
   listProvisions: protectedProcedure.query(
     ({ ctx }) => listProvisionBills(ctx.clinicOwnerId, { role: ctx.user.role })
@@ -7805,16 +9588,89 @@ var salesPurchaseRouter = router({
       input.idempotencyKey,
       async () => {
         try {
-          return await createProvisionBill(ctx.clinicOwnerId, {
+          const created = await createProvisionBill(ctx.clinicOwnerId, {
             ...input,
             discount,
             paidAmount: input.paidAmount !== void 0 ? roundMoney(input.paidAmount) : void 0
           });
+          const createdObj = created && typeof created === "object" ? created : {};
+          const provId = typeof createdObj.id === "string" ? createdObj.id : void 0;
+          await syncAccountingAfterStockChange(ctx.clinicOwnerId, {
+            sourceType: "provision",
+            sourceId: provId,
+            date: input.provisionedAt,
+            amount: netTotal,
+            paymentMethod: input.paymentMethod,
+            notes: input.notes ?? null
+          });
+          return created;
         } catch (e) {
           throw mapMutationError(e, "Could not transfer items to provision bill.");
         }
       }
     );
+  }),
+  updateProvision: accountingEditorProcedure.input(
+    z.object({
+      provisionBillId: z.uuid(),
+      customerName: z.string().trim().min(2, "Enter customer or patient name").max(140).optional(),
+      customerPhone: z.string().trim().max(30).nullable().optional(),
+      provisionedAt: isoDate.optional(),
+      paymentMethod: tradePaymentEnum.optional(),
+      paidAmount: money.optional(),
+      discount: money.optional(),
+      notes: z.string().trim().max(1e3).nullable().optional(),
+      items: z.array(saleLineSchema).min(1, "Add at least one item").optional(),
+      idempotencyKey: idempotencyKeySchema
+    })
+  ).mutation(async ({ ctx, input }) => {
+    if (input.items) {
+      const subtotal = roundMoney(
+        input.items.reduce((sum, line) => sum + line.quantity * roundMoney(line.unitPrice), 0)
+      );
+      const discount = roundMoney(input.discount ?? 0);
+      if (discount > subtotal) {
+        throw new TRPCError3({
+          code: "BAD_REQUEST",
+          message: "Discount cannot exceed provision subtotal."
+        });
+      }
+      const netTotal = roundMoney(subtotal - discount);
+      if (input.paidAmount !== void 0 && roundMoney(input.paidAmount) > netTotal) {
+        throw new TRPCError3({
+          code: "BAD_REQUEST",
+          message: "Paid amount cannot exceed net provision bill total."
+        });
+      }
+    }
+    return await runIdempotent(
+      `salesPurchase.updateProvision:${ctx.clinicOwnerId}:${input.provisionBillId}`,
+      input.idempotencyKey,
+      async () => {
+        try {
+          return await applyProvisionUpdateWired(ctx.clinicOwnerId, {
+            ...input,
+            discount: input.discount !== void 0 ? roundMoney(input.discount) : void 0,
+            paidAmount: input.paidAmount !== void 0 ? roundMoney(input.paidAmount) : void 0
+          });
+        } catch (e) {
+          throw mapMutationError(e, "Could not update provision bill.");
+        }
+      }
+    );
+  }),
+  deleteProvision: accountingEditorProcedure.input(z.object({ provisionBillId: z.uuid() })).mutation(async ({ ctx, input }) => {
+    try {
+      const deleted = await applyProvisionDeleteWired(ctx.clinicOwnerId, input.provisionBillId);
+      const deletedObj = deleted && typeof deleted === "object" ? deleted : {};
+      return {
+        ok: true,
+        id: typeof deletedObj.id === "string" ? deletedObj.id : input.provisionBillId,
+        provisionNo: typeof deletedObj.provisionNo === "string" ? deletedObj.provisionNo : void 0
+      };
+    } catch (e) {
+      throw mapMutationError(e, "Could not delete provision bill.");
+    }
   }),
   issueSaleFromProvision: activeMemberProcedure.input(
     z.object({
@@ -7830,10 +9686,20 @@ var salesPurchaseRouter = router({
       input.idempotencyKey,
       async () => {
         try {
-          return await issueSalesBillFromProvision(ctx.clinicOwnerId, {
+          const issued = await issueSalesBillFromProvision(ctx.clinicOwnerId, {
             ...input,
             paidAmount: input.paidAmount !== void 0 ? roundMoney(input.paidAmount) : void 0
           });
+          const issuedObj = issued && typeof issued === "object" ? issued : {};
+          const saleId = typeof issuedObj.id === "string" ? issuedObj.id : typeof issuedObj.salesBillId === "string" ? issuedObj.salesBillId : input.provisionBillId;
+          await syncAccountingAfterStockChange(ctx.clinicOwnerId, {
+            sourceType: "sale",
+            sourceId: saleId,
+            date: input.soldAt,
+            amount: typeof issuedObj.total === "number" || typeof issuedObj.total === "string" ? roundMoney(Number(issuedObj.total) || 0) : void 0,
+            paymentMethod: input.paymentMethod
+          });
+          return issued;
         } catch (e) {
           throw mapMutationError(e, "Could not issue sales bill from provision bill.");
         }
@@ -7847,7 +9713,7 @@ var salesPurchaseRouter = router({
       input.idempotencyKey,
       async () => {
         try {
-          return await consolidateBill(ctx.clinicOwnerId, {
+          const consolidated = await consolidateBill(ctx.clinicOwnerId, {
             provisionBillIds,
             customerName: input.customerName ?? null,
             customerPhone: input.customerPhone ?? null,
@@ -7857,6 +9723,17 @@ var salesPurchaseRouter = router({
             discount: input.discount !== void 0 ? roundMoney(input.discount) : void 0,
             notes: input.notes ?? null
           });
+          const consObj = consolidated && typeof consolidated === "object" ? consolidated : {};
+          const saleId = typeof consObj.id === "string" ? consObj.id : typeof consObj.salesBillId === "string" ? consObj.salesBillId : provisionBillIds[0];
+          await syncAccountingAfterStockChange(ctx.clinicOwnerId, {
+            sourceType: "sale",
+            sourceId: saleId,
+            date: input.soldAt,
+            amount: typeof consObj.total === "number" || typeof consObj.total === "string" ? roundMoney(Number(consObj.total) || 0) : void 0,
+            paymentMethod: input.paymentMethod,
+            notes: input.notes ?? null
+          });
+          return consolidated;
         } catch (e) {
           throw mapMutationError(
             e,
@@ -7903,11 +9780,22 @@ var salesPurchaseRouter = router({
       input.idempotencyKey,
       async () => {
         try {
-          return await createSalesBill(ctx.clinicOwnerId, {
+          const created = await createSalesBill(ctx.clinicOwnerId, {
             ...input,
             discount,
             paidAmount: input.paidAmount !== void 0 ? roundMoney(input.paidAmount) : void 0
           });
+          const createdObj = created && typeof created === "object" ? created : {};
+          const saleId = typeof createdObj.id === "string" ? createdObj.id : void 0;
+          await syncAccountingAfterStockChange(ctx.clinicOwnerId, {
+            sourceType: "sale",
+            sourceId: saleId,
+            date: input.soldAt,
+            amount: netTotal,
+            paymentMethod: input.paymentMethod,
+            notes: input.notes ?? null
+          });
+          return created;
         } catch (e) {
           throw mapMutationError(e, "Could not issue customer sales bill.");
         }
@@ -7930,7 +9818,15 @@ var salesPurchaseRouter = router({
       async () => {
         try {
           const amt = roundMoney(input.amount);
-          return await recordSalePayment(ctx.clinicOwnerId, { ...input, amount: amt });
+          const result = await recordSalePayment(ctx.clinicOwnerId, { ...input, amount: amt });
+          await syncAccountingAfterStockChange(ctx.clinicOwnerId, {
+            sourceType: "sale",
+            sourceId: input.salesId,
+            date: input.paidAt,
+            amount: amt,
+            notes: input.notes ?? null
+          });
+          return result;
         } catch (e) {
           throw mapMutationError(e, "Could not record sales receipt.");
         }
@@ -7943,6 +9839,11 @@ var salesPurchaseRouter = router({
       if (!deleted) {
         throw new TRPCError3({ code: "NOT_FOUND", message: "Sales bill not found." });
       }
+      await syncAccountingAfterStockChange(ctx.clinicOwnerId, {
+        sourceType: "sale",
+        sourceId: input.salesId,
+        amount: 0
+      });
       return { ok: true, id: deleted.id, salesNo: deleted.salesNo };
     } catch (e) {
       throw mapMutationError(e, "Could not delete sales bill.");
@@ -7950,29 +9851,121 @@ var salesPurchaseRouter = router({
   })
 });
 var accountingRouter = router({
-  overview: protectedProcedure.query(async ({ ctx }) => {
-    const overviewData = await accountingOverview(ctx.clinicOwnerId);
-    let purchaseRows = [];
-    try {
-      if (typeof listPurchaseBills === "function") {
-        const res = await listPurchaseBills(ctx.clinicOwnerId);
-        if (Array.isArray(res)) purchaseRows = res;
+  syncBooks: accountingEditorProcedure.input(
+    z.object({
+      idempotencyKey: idempotencyKeySchema
+    }).optional()
+  ).mutation(async ({ ctx, input }) => {
+    return await runIdempotent(
+      `accounting.syncBooks:${ctx.clinicOwnerId}`,
+      input?.idempotencyKey,
+      async () => {
+        try {
+          return await runFullBooksSync(ctx.clinicOwnerId);
+        } catch (e) {
+          throw mapMutationError(e, "Could not sync accounting books.");
+        }
       }
-    } catch {
-      purchaseRows = [];
-    }
-    const { suppliersDueTotal, unpaidSupplierCount } = computeSupplierDueSummary(purchaseRows);
+    );
+  }),
+  overview: protectedProcedure.query(async ({ ctx }) => {
+    const [overviewData, billRowsResult, saleRowsResult, purchaseRowsResult, itemRowsResult] = await Promise.all([
+      accountingOverview(ctx.clinicOwnerId),
+      typeof listBills === "function" ? listBills(ctx.clinicOwnerId).catch(() => []) : Promise.resolve([]),
+      typeof listSalesBills === "function" ? listSalesBills(ctx.clinicOwnerId).catch(() => []) : Promise.resolve([]),
+      typeof listPurchaseBills === "function" ? listPurchaseBills(ctx.clinicOwnerId).catch(() => []) : Promise.resolve([]),
+      typeof listTradeItems === "function" ? listTradeItems(ctx.clinicOwnerId).catch(() => []) : Promise.resolve([])
+    ]);
+    const clinicSalesTotal = (Array.isArray(billRowsResult) ? billRowsResult : []).reduce((sum, b) => sum + roundMoney(Number(b?.total ?? 0)), 0);
+    const stockSalesTotal = (Array.isArray(saleRowsResult) ? saleRowsResult : []).reduce((sum, s) => sum + roundMoney(Number(s?.total ?? 0)), 0);
+    const combinedSalesTotal = roundMoney(clinicSalesTotal + stockSalesTotal);
+    const { suppliersDueTotal, unpaidSupplierCount } = computeSupplierDueSummary(purchaseRowsResult);
+    const { closingStockValue, closingStockUnits } = computeClosingStockSummary(itemRowsResult);
     const baseObj = overviewData && typeof overviewData === "object" ? overviewData : {};
     const basePayable = roundMoney(
       Number(baseObj.payable ?? baseObj.totalPayable ?? baseObj.liabilitiesTotal ?? 0) || 0
     );
     const totalPayableWithSuppliers = roundMoney(basePayable + suppliersDueTotal);
     return {
-      ...baseObj,
+      ...overviewData,
+      clinicSalesTotal,
+      stockSalesTotal,
+      combinedSalesTotal,
+      closingStock: closingStockValue,
+      closingStockValue,
+      closingStockUnits,
       liabilitiesPayableTotal: basePayable,
       suppliersDueTotal,
       unpaidSupplierCount,
       totalPayableWithSuppliers
+    };
+  }),
+  profitAndLoss: protectedProcedure.input(
+    z.object({
+      fromDate: isoDate.optional(),
+      toDate: isoDate.optional(),
+      closingStockOverride: money.optional()
+    }).optional()
+  ).query(async ({ ctx, input }) => {
+    const fromDate = input?.fromDate ?? "2026-04-13";
+    const toDate = input?.toDate ?? (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    const [trialRows, journalRows, itemRows, purchaseRows, salesRows, expenseRows] = await Promise.all([
+      trialBalance(ctx.clinicOwnerId).catch(() => []),
+      journal(ctx.clinicOwnerId, 500).catch(() => []),
+      listTradeItems(ctx.clinicOwnerId).catch(() => []),
+      listPurchaseBills(ctx.clinicOwnerId).catch(() => []),
+      listSalesBills(ctx.clinicOwnerId).catch(() => []),
+      listExpenses(ctx.clinicOwnerId, fromDate, toDate).catch(() => [])
+    ]);
+    const report = buildFinancialStatements({
+      fromDate,
+      toDate,
+      trialRows,
+      journalRows,
+      itemRows,
+      purchaseRows,
+      salesRows,
+      expenseRows,
+      closingStockOverride: input?.closingStockOverride
+    });
+    return {
+      ...report.profitAndLoss,
+      period: report.period,
+      auditFlags: report.auditFlags
+    };
+  }),
+  balanceSheet: protectedProcedure.input(
+    z.object({
+      fromDate: isoDate.optional(),
+      asOfDate: isoDate.optional(),
+      closingStockOverride: money.optional()
+    }).optional()
+  ).query(async ({ ctx, input }) => {
+    const fromDate = input?.fromDate ?? "2026-04-13";
+    const toDate = input?.asOfDate ?? (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    const [trialRows, journalRows, itemRows, purchaseRows, salesRows, expenseRows] = await Promise.all([
+      trialBalance(ctx.clinicOwnerId).catch(() => []),
+      journal(ctx.clinicOwnerId, 500).catch(() => []),
+      listTradeItems(ctx.clinicOwnerId).catch(() => []),
+      listPurchaseBills(ctx.clinicOwnerId).catch(() => []),
+      listSalesBills(ctx.clinicOwnerId).catch(() => []),
+      listExpenses(ctx.clinicOwnerId, fromDate, toDate).catch(() => [])
+    ]);
+    const report = buildFinancialStatements({
+      fromDate,
+      toDate,
+      trialRows,
+      journalRows,
+      itemRows,
+      purchaseRows,
+      salesRows,
+      expenseRows,
+      closingStockOverride: input?.closingStockOverride
+    });
+    return {
+      ...report.balanceSheet,
+      profitAndLossSummary: report.profitAndLoss,
+      auditFlags: report.auditFlags
     };
   }),
   ledgers: protectedProcedure.query(({ ctx }) => listLedgers(ctx.clinicOwnerId)),
@@ -8103,7 +10096,7 @@ var accountingRouter = router({
       path: ["id"]
     })
   ).mutation(async ({ ctx, input }) => {
-    const targetId = (input.id ?? input.entryId).trim();
+    const targetId = (input.id ?? input.entryId ?? "").trim();
     try {
       return await deleteVoucherById2(ctx.clinicOwnerId, targetId);
     } catch (e) {
@@ -8211,20 +10204,14 @@ var settingsRouter = router({
 });
 var dashboardRouter = router({
   clinic: protectedProcedure.query(async ({ ctx }) => {
-    const [dash, billRows, saleRows] = await Promise.all([
+    const [dash, billRows] = await Promise.all([
       getDashboard(ctx.clinicOwnerId),
-      listBills(ctx.clinicOwnerId),
-      listSalesBills(ctx.clinicOwnerId)
+      listBills(ctx.clinicOwnerId)
     ]);
     const clinicBilled = billRows.reduce(
       (sum, b) => sum + roundMoney(Number(b?.total ?? 0)),
       0
     );
-    const tradeSold = saleRows.reduce(
-      (sum, s) => sum + roundMoney(Number(s?.total ?? 0)),
-      0
-    );
-    const totalSales = roundMoney(clinicBilled + tradeSold);
     const dashObj = dash ?? {};
     const rawStages = dashObj.stages && typeof dashObj.stages === "object" ? dashObj.stages : {};
     const opdStagePatients = Array.isArray(rawStages.opd) ? rawStages.opd : [];
@@ -8237,7 +10224,12 @@ var dashboardRouter = router({
       (id) => typeof id === "string" && id.length > 0
     ) : [];
     const syncedOpdTodayPatientIds = opdStageIds.length > 0 ? rawOpdIds.filter((id) => opdStageIds.includes(id)) : [];
-    const existingStats = dashObj.stats && typeof dashObj.stats === "object" ? dashObj.stats : {};
+    const existingStats = dashObj.stats && typeof dashObj.stats === "object" ? { ...dashObj.stats } : {};
+    delete existingStats.stockSales;
+    delete existingStats.tradeSales;
+    delete existingStats.stockPurchases;
+    delete existingStats.tradePurchases;
+    delete existingStats.purchases;
     const syncedOpdTodayCount = opdStageIds.length === 0 ? 0 : syncedOpdTodayPatientIds.length > 0 ? syncedOpdTodayPatientIds.length : opdStageIds.length;
     return {
       ...dash,
@@ -8245,7 +10237,7 @@ var dashboardRouter = router({
       stats: {
         ...existingStats,
         opdToday: syncedOpdTodayCount,
-        totalSales
+        totalSales: clinicBilled
       }
     };
   })
@@ -8328,7 +10320,10 @@ var filesRouter = router({
         throw new TRPCError3({ code: "NOT_FOUND", message: "Upload not found \u2014 please retry." });
       }
       if (e instanceof StorageError && e.code === "forbidden") {
-        throw new TRPCError3({ code: "FORBIDDEN", message: "That file belongs to another account." });
+        throw new TRPCError3({
+          code: "FORBIDDEN",
+          message: "That file belongs to another account."
+        });
       }
       throw e;
     }

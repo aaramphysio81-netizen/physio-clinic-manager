@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { trpc } from "../utils/trpc";
+import { trpc } from "@/_core/trpc";
 
 export function SyncFromLiveButton({
   onSynced,

@@ -116,11 +116,12 @@ function LocalSyncToolbar() {
   });
 
   const pushDataMutation = trpc.deployment.pushLocalToLive.useMutation({
-    onSuccess: (data) => {
+    onSuccess: async (data) => {
       setIsError(false);
       setStatusMessage(
         data?.message || `Pushed ${data?.totalRows ?? 0} rows to Live Supabase`,
       );
+      await utils.invalidate();
       window.setTimeout(() => setStatusMessage(null), 6000);
     },
     onError: (err) => {
@@ -154,13 +155,14 @@ function LocalSyncToolbar() {
   function handlePushDataToLive() {
     if (isAnyBusy) return;
     const confirmed = window.confirm(
-      "Push your local PostgreSQL database rows up to Live Supabase (replacing current live data)?",
+      "Push your local PostgreSQL database rows up to Live Supabase?",
     );
     if (!confirmed) return;
 
     setStatusMessage(null);
     setIsError(false);
-    pushDataMutation.mutate();
+    // Uses tRPC mutation (HTTP POST) to /trpc/deployment.pushLocalToLive
+    pushDataMutation.mutate({ forceFull: true });
   }
 
   async function handlePushCodeToLive() {
@@ -199,7 +201,7 @@ function LocalSyncToolbar() {
       {statusMessage ? (
         <span
           className={cn(
-            "hidden max-w-[170px] truncate rounded-full border px-2 py-0.5 text-[10px] font-medium xl:inline-block",
+            "max-w-[240px] truncate rounded-full border px-2 py-0.5 text-[10px] font-medium",
             isError
               ? "border-rose-200 bg-rose-50 text-rose-700"
               : "border-emerald-200 bg-emerald-50 text-emerald-700",

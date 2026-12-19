@@ -78,7 +78,8 @@ void _typeOnlyBannedMethodsStayBanned;
 // that owns its server, and a handful of them exhausts the cluster's slots.
 describe("tcp pool", () => {
   it("caps connections at env.dbPoolMax", async () => {
-    await loadWith("tcp", 3);
+    const { db } = await loadWith("tcp", 3);
+    void db.select;
     expect(poolConfigs).toHaveLength(1);
     expect(poolConfigs[0].max).toBe(3);
     expect(poolConfigs[0].connectionString).toBe("postgres://x");

@@ -1,20 +1,29 @@
-import type { ReactElement, ReactNode } from "react";
+import { lazy, Suspense, type ReactElement, type ReactNode } from "react";
 import { Route, Switch, useLocation, Redirect, Link } from "wouter";
 import Protected from "./_core/Protected";
-import Login from "./pages/Login";
-import Signup from "./pages/Signup";
-import DepartmentChooser from "./pages/DepartmentChooser";
-import ClinicBoard from "./pages/ClinicBoard";
-import Patients from "./pages/Patients";
-import NewPatient from "./pages/NewPatient";
-import PatientDetail from "./pages/PatientDetail";
-import BillView from "./pages/BillView";
-import Billing from "./pages/Billing";
-import Accounting from "./pages/Accounting";
-import SalesPurchase from "./pages/SalesPurchase";
-import Settings from "./pages/Settings";
 import { AppShell } from "./components/clinic/AppShell";
 import { DepartmentProvider, hasStoredDepartment } from "./components/clinic/department";
+
+const Login = lazy(() => import("./pages/Login"));
+const Signup = lazy(() => import("./pages/Signup"));
+const DepartmentChooser = lazy(() => import("./pages/DepartmentChooser"));
+const ClinicBoard = lazy(() => import("./pages/ClinicBoard"));
+const Patients = lazy(() => import("./pages/Patients"));
+const NewPatient = lazy(() => import("./pages/NewPatient"));
+const PatientDetail = lazy(() => import("./pages/PatientDetail"));
+const BillView = lazy(() => import("./pages/BillView"));
+const Billing = lazy(() => import("./pages/Billing"));
+const Accounting = lazy(() => import("./pages/Accounting"));
+const SalesPurchase = lazy(() => import("./pages/SalesPurchase"));
+const Settings = lazy(() => import("./pages/Settings"));
+
+function RouteLoading() {
+  return (
+    <div className="flex min-h-[40vh] items-center justify-center">
+      <span className="text-sm font-medium text-muted-foreground">Loading...</span>
+    </div>
+  );
+}
 
 function getStoredDepartmentSafely(): string | null {
   try {
@@ -57,7 +66,8 @@ export default function App() {
 
   return (
     <ProviderWithOptionalPath path={currentPath}>
-      <Switch>
+      <Suspense fallback={<RouteLoading />}>
+        <Switch>
         <Route path="/login" component={Login} />
         <Route path="/signup" component={Signup} />
 
@@ -190,7 +200,8 @@ export default function App() {
             </Link>
           </div>
         </Route>
-      </Switch>
+        </Switch>
+      </Suspense>
     </ProviderWithOptionalPath>
   );
 }

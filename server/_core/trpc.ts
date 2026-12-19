@@ -60,12 +60,7 @@ const t = initTRPC.context<AppContext>().create({
     const underlying = error.cause ?? error;
     console.error("[trpc] unhandled error", underlying);
     const { stack: _stack, ...data } = shape.data;
-    const isProduction = process.env.NODE_ENV === "production";
-    const detail =
-      !isProduction && underlying instanceof Error && underlying.message
-        ? `${OPAQUE_SERVER_ERROR} (${underlying.message})`
-        : OPAQUE_SERVER_ERROR;
-    return { ...shape, message: detail, data };
+    return { ...shape, message: OPAQUE_SERVER_ERROR, data };
   },
 });
 

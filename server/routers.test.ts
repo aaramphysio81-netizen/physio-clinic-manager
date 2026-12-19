@@ -30,6 +30,15 @@ vi.mock("./_core/storage", () => ({
 }));
 
 vi.mock("./db", () => ({
+  db: {
+    select: () => ({
+      from: () => ({
+        where: () => ({
+          limit: () => Promise.resolve([]),
+        }),
+      }),
+    }),
+  },
   listItemsByOwner: vi.fn(),
   createItem: vi.fn(),
   deleteItem: vi.fn(),
@@ -130,7 +139,7 @@ describe("files.remove", () => {
     const caller = makeCaller({
       c: {} as never,
       db: {} as never,
-      user: { id: "user-1" } as never,
+      user: { id: "user-1", role: "owner" } as never,
     });
 
     const err = await caller.files.remove({ key: "../evil.pdf" }).catch((e) => e);

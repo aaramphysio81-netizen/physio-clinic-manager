@@ -1134,7 +1134,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
 
       return {
         id: it.id,
-        sku: it.sku,
+        sku: String(it.sku ?? ""),
         name: it.name,
         unit: it.unit,
         openingStock,
@@ -1212,7 +1212,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     setEditItemError(null);
     setEditingStockItem({
       id: catalog.id,
-      sku: catalog.sku,
+      sku: String(catalog.sku ?? ""),
       name: catalog.name,
       unit: catalog.unit || "pcs",
       openingStock: currentOpening,
@@ -1262,7 +1262,13 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     };
     updatePurchase?: {
       useMutation: (opts?: {
-        onSuccess?: (res?: unknown) => Promise<void> | void;
+        onSuccess?: (
+          res: unknown,
+          vars: {
+            supplierName: string;
+            liabilityLedgerId?: string | null;
+          },
+        ) => Promise<void> | void;
         onError?: (e: { message: string }) => void;
       }) => {
         isPending?: boolean;
@@ -1755,15 +1761,21 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         await ensureSupplierLiabilityLedger(trimmedSupplier, latestLedgers, vars.liabilityLedgerId);
       }
 
+      const rec =
+        res && typeof res === "object"
+          ? (res as { purchaseNo?: unknown; total?: unknown })
+          : {};
+      const purchaseNo = String(rec.purchaseNo ?? "");
+      const purchaseTotal = Number(rec.total ?? 0) || 0;
       const nextPvNo = formatTypedVoucherNo(
-        res.purchaseNo,
+        purchaseNo,
         "PV",
         (purchasesQuery.data?.length ?? 0) + 1,
       );
 
       setNotice({
         type: "success",
-        message: `Purchase ${res.purchaseNo} (${nextPvNo}) saved (${fmtMoney(res.total, currency)}) & synced "${trimmedSupplier}" to Liabilities ledger.`,
+        message: `Purchase ${purchaseNo} (${nextPvNo}) saved (${fmtMoney(purchaseTotal, currency)}) & synced "${trimmedSupplier}" to Liabilities ledger.`,
       });
       resetPurchaseDraftForm(todayISO());
       await invalidatePurchasesAndLedger();
@@ -4359,7 +4371,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                                     onClick={() =>
                                       handleDeleteStockItem({
                                         id: it.id,
-                                        sku: it.sku,
+                                        sku: String(it.sku ?? ""),
                                         name: it.name,
                                       })
                                     }

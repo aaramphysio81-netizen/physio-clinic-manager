@@ -42,6 +42,13 @@ export default defineConfig({
         path.resolve(import.meta.dirname, "client"),
         path.resolve(import.meta.dirname, "shared"),
       ],
+      deny: [
+        "**/server/**",
+        "**/drizzle/**",
+        "**/.env",
+        "**/.env.*",
+        "**/node_modules/**",
+      ],
     },
     proxy: {
       "/trpc": apiProxy,

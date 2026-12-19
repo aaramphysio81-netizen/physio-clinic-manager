@@ -4628,6 +4628,7 @@ export async function updatePurchaseBillWithStock(
       });
 
       for (const line of normalizedLines) {
+        if (!line.itemId) continue;
         await tx
           .update(tradeItems)
           .set({
@@ -4702,7 +4703,6 @@ export async function updatePurchaseBillWithStock(
         discount: str(nextDiscount),
         total: str(nextTotal),
         notes: nextNotes,
-        updatedAt: new Date(),
       })
       .where(and(eq(purchaseBills.id, targetId), eq(purchaseBills.ownerId, ownerId)))
       .returning();

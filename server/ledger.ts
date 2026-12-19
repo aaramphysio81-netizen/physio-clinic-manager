@@ -14,6 +14,7 @@ import {
   ledgers,
   patients,
   provisionBills,
+  provisionBillItems,
   purchaseBills,
   purchaseItems,
   receipts,
@@ -47,6 +48,26 @@ export type LedgerExecutor = Pick<
 type LedgerRecord = typeof ledgers.$inferSelect;
 
 const PURCHASE_LEDGER_CODE = "5100";
+
+function extractPgError(err: unknown): { code?: string; constraint?: string; detail?: string } {
+  const rec = (err && typeof err === "object" ? err : {}) as Record<string, unknown>;
+  const cause = (rec.cause && typeof rec.cause === "object" ? rec.cause : {}) as Record<
+    string,
+    unknown
+  >;
+  return {
+    code: String(rec.code ?? cause.code ?? ""),
+    constraint: String(rec.constraint ?? cause.constraint ?? ""),
+    detail: String(rec.detail ?? cause.detail ?? ""),
+  };
+}
+
+function isUniqueViolation(err: unknown): boolean {
+  const { code } = extractPgError(err);
+  if (code === "23505") return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /duplicate key value violates unique constraint/i.test(msg);
+}
 
 async function withLedgerTx<T>(
   exec: LedgerExecutor | undefined,
@@ -288,7 +309,7 @@ export async function computeActualClosingStock(
 ): Promise<ActualClosingStockSummary> {
   const runner = tx ?? db;
 
-  const [itemRows, pBills, pItems, sBills, sItems, openProvisions] = await Promise.all([
+  const [itemRows, pBills, pItems, sBills, sItems, openProvisions, provItems] = await Promise.all([
     runner.select().from(tradeItems).where(eq(tradeItems.ownerId, ownerId)),
     runner.select().from(purchaseBills).where(eq(purchaseBills.ownerId, ownerId)),
     runner.select().from(purchaseItems).where(eq(purchaseItems.ownerId, ownerId)),
@@ -298,6 +319,7 @@ export async function computeActualClosingStock(
       .select()
       .from(provisionBills)
       .where(and(eq(provisionBills.ownerId, ownerId), eq(provisionBills.status, "open"))),
+    runner.select().from(provisionBillItems).where(eq(provisionBillItems.ownerId, ownerId)),
   ]);
 
   const cleanStart = opts?.startDate ? toLocalDateISO(opts.startDate) : null;
@@ -340,7 +362,7 @@ export async function computeActualClosingStock(
   for (const prov of openProvisions) {
     const provDate = toLocalDateISO(prov.provisionedAt);
     if (!inDateWindow(provDate)) continue;
-    const lines = Array.isArray(prov.items) ? (prov.items as Record<string, unknown>[]) : [];
+    const lines = provItems.filter((line) => line.provisionBillId === prov.id);
     for (const line of lines) {
       const itemId = String(line.itemId ?? line.id ?? "");
       if (!itemId) continue;
@@ -670,7 +692,8 @@ async function resolvePartyLedgerInternal(
   ctx?: PartyLookupContext,
 ): Promise<LedgerRecord> {
   const cleanName = normalizePartyName(partyName, "Customer");
-  const prefixedTarget = `customer - ${cleanName}`.toLowerCase();
+  const prefixedName = `Customer - ${cleanName}`;
+  const prefixedTarget = prefixedName.toLowerCase();
   const plainTarget = cleanName.toLowerCase();
 
   if (ctx?.cache?.has(prefixedTarget)) {
@@ -703,7 +726,7 @@ async function resolvePartyLedgerInternal(
     .values({
       ownerId,
       code,
-      name: `Customer - ${cleanName}`,
+      name: prefixedName,
       type: "asset",
       group: "customer",
       isCashBank: false,
@@ -720,6 +743,13 @@ async function resolvePartyLedgerInternal(
         .select()
         .from(ledgers)
         .where(and(eq(ledgers.ownerId, ownerId), eq(ledgers.code, code)))
+        .limit(1)
+    )[0] ??
+    (
+      await d
+        .select()
+        .from(ledgers)
+        .where(and(eq(ledgers.ownerId, ownerId), eq(ledgers.name, prefixedName)))
         .limit(1)
     )[0] ??
     ledgerPool[0];
@@ -740,7 +770,8 @@ async function resolveSupplierLedgerInternal(
   ctx?: PartyLookupContext,
 ): Promise<LedgerRecord> {
   const cleanName = normalizePartyName(supplierName, "Supplier");
-  const prefixedTarget = `supplier - ${cleanName}`.toLowerCase();
+  const prefixedName = `Supplier - ${cleanName}`;
+  const prefixedTarget = prefixedName.toLowerCase();
   const plainTarget = cleanName.toLowerCase();
 
   if (ctx?.cache?.has(prefixedTarget)) {
@@ -777,7 +808,7 @@ async function resolveSupplierLedgerInternal(
     .values({
       ownerId,
       code,
-      name: `Supplier - ${cleanName}`,
+      name: prefixedName,
       type: "liability",
       group: "supplier",
       isCashBank: false,
@@ -794,6 +825,13 @@ async function resolveSupplierLedgerInternal(
         .select()
         .from(ledgers)
         .where(and(eq(ledgers.ownerId, ownerId), eq(ledgers.code, code)))
+        .limit(1)
+    )[0] ??
+    (
+      await d
+        .select()
+        .from(ledgers)
+        .where(and(eq(ledgers.ownerId, ownerId), eq(ledgers.name, prefixedName)))
         .limit(1)
     )[0] ??
     ledgerPool[0];
@@ -992,24 +1030,62 @@ export async function postEntry(
       if (!byCode.has(c)) throw new Error(`Ledger ${c} is missing from the chart of accounts.`);
     }
 
-    const entryNo = await allocateNextJournalEntryNo(ownerId, d);
     const entryId = crypto.randomUUID();
     const safeDate = toLocalDateISO(input.entryDate) ?? todayISO();
 
-    await d.insert(journalEntries).values({
-      id: entryId,
-      ownerId,
-      entryNo,
-      entryDate: safeDate,
-      description: input.description,
-      sourceType: input.sourceType,
-      sourceId: input.sourceId,
-    });
+    let insertedEntryId: string | null = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const entryNo = await allocateNextJournalEntryNo(ownerId, d);
+      try {
+        const [inserted] = await d
+          .insert(journalEntries)
+          .values({
+            id: entryId,
+            ownerId,
+            entryNo,
+            entryDate: safeDate,
+            description: input.description,
+            sourceType: input.sourceType,
+            sourceId: input.sourceId,
+          })
+          .onConflictDoNothing()
+          .returning({ id: journalEntries.id });
+
+        if (inserted) {
+          insertedEntryId = inserted.id;
+          break;
+        }
+
+        const raceExisting = await d
+          .select({ id: journalEntries.id })
+          .from(journalEntries)
+          .where(
+            and(
+              eq(journalEntries.ownerId, ownerId),
+              eq(journalEntries.sourceType, input.sourceType),
+              eq(journalEntries.sourceId, input.sourceId),
+            ),
+          )
+          .limit(1);
+        if (raceExisting.length > 0) {
+          return raceExisting[0].id;
+        }
+      } catch (err) {
+        if (isUniqueViolation(err) && attempt < 4) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!insertedEntryId) {
+      return null;
+    }
 
     await d.insert(journalLines).values(
       lines.map((l) => ({
         ownerId,
-        entryId,
+        entryId: insertedEntryId!,
         ledgerId: byCode.get(l.code)!,
         debit: str(l.debit),
         credit: str(l.credit),
@@ -1017,7 +1093,7 @@ export async function postEntry(
       })),
     );
 
-    return entryId;
+    return insertedEntryId;
   });
 }
 
@@ -1447,7 +1523,6 @@ export async function recordSalePayment(
       throw new Error(`Ledger ${customerLedger.code} is missing from the chart of accounts.`);
     }
 
-    const entryNo = await allocateNextJournalEntryNo(ownerId, d);
     const receiptNo = await allocateNextSalesReceiptNo(ownerId, undefined, d);
     const entryDate = toLocalDateISO(input.paidAt) ?? todayISO();
     const paymentEventId = `${sale.id}:${crypto.randomUUID()}`;
@@ -1455,20 +1530,36 @@ export async function recordSalePayment(
     const cleanNotes = input.notes?.trim();
     const description = `Receipt ${receiptNo} (${sale.salesNo}) — ${sale.customerName}${cleanNotes ? `: ${cleanNotes}` : ""}`;
 
-    await d.insert(journalEntries).values({
-      id: entryId,
-      ownerId,
-      entryNo,
-      entryDate,
-      description,
-      sourceType: "sale_receipt",
-      sourceId: paymentEventId,
-    });
+    let insertedEntryId: string | null = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const entryNo = await allocateNextJournalEntryNo(ownerId, d);
+      try {
+        const [inserted] = await d
+          .insert(journalEntries)
+          .values({
+            id: entryId,
+            ownerId,
+            entryNo,
+            entryDate,
+            description,
+            sourceType: "sale_receipt",
+            sourceId: paymentEventId,
+          })
+          .returning({ id: journalEntries.id });
+        insertedEntryId = inserted?.id ?? entryId;
+        break;
+      } catch (err) {
+        if (isUniqueViolation(err) && attempt < 4) {
+          continue;
+        }
+        throw err;
+      }
+    }
 
     await d.insert(journalLines).values([
       {
         ownerId,
-        entryId,
+        entryId: insertedEntryId!,
         ledgerId: byCode.get(methodCode)!,
         debit: str(appliedAmount),
         credit: str(0),
@@ -1476,7 +1567,7 @@ export async function recordSalePayment(
       },
       {
         ownerId,
-        entryId,
+        entryId: insertedEntryId!,
         ledgerId: byCode.get(customerLedger.code)!,
         debit: str(0),
         credit: str(appliedAmount),
@@ -1488,7 +1579,7 @@ export async function recordSalePayment(
       id: sale.id,
       salesNo: sale.salesNo,
       receiptNo,
-      entryId,
+      entryId: insertedEntryId,
       total,
       paidAmount: nextPaid,
       dueAmount: nextDue,
@@ -1514,10 +1605,11 @@ export async function createLiability(
     await acquireOwnerLock(d, ownerId);
     await ensureChart(ownerId, d);
 
+    // Check all ledger codes for this owner so 2001+ never collides with other accounts
     const existing = await d
       .select({ code: ledgers.code })
       .from(ledgers)
-      .where(and(eq(ledgers.ownerId, ownerId), eq(ledgers.type, "liability")));
+      .where(eq(ledgers.ownerId, ownerId));
     const used = new Set(existing.map((r) => r.code));
     let n = 2001;
     while (used.has(String(n))) n += 1;

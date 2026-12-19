@@ -29,8 +29,10 @@ beforeAll(async () => {
 });
 
 /** What a browser would actually ask for: `/@fs` + the absolute path. */
-const served = (rel: string) =>
-  isFileServingAllowed(config, `/@fs${path.join(ROOT, rel)}`);
+const served = (rel: string) => {
+  const absolutePath = path.join(ROOT, rel).replace(/\\/g, "/").replace(/^([A-Za-z]):\//, "$1:/");
+  return isFileServingAllowed(config, `/@fs/${absolutePath}`);
+};
 
 describe("dev server file exposure", () => {
   // The client needs these; narrowing fs.allow must not cost the app its own

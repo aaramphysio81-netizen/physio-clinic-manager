@@ -46,6 +46,7 @@ import {
 } from "@shared/clinic";
 import {
   formatLedgerTypeLabel,
+  EXPENSE_CODE,
   LEDGER_TYPE_LABEL,
   LIABILITY_KINDS,
   PURCHASE_CODE,
@@ -67,6 +68,7 @@ type JournalEntryLine = {
   name: string;
   debit: number;
   credit: number;
+  memo?: string | null;
 };
 
 type JournalEntryRecord = {
@@ -74,6 +76,7 @@ type JournalEntryRecord = {
   entryNo: string;
   entryDate: string;
   description: string;
+  sourceType?: string;
   lines: JournalEntryLine[];
 };
 
@@ -392,7 +395,18 @@ function normalizeVoucherLineForDisplay(
   line: JournalEntryLine,
   kind: VoucherKind,
   purchaseLedger?: Balance,
+  sourceType?: string,
 ): JournalEntryLine {
+  const expenseName = String(line.memo ?? "").trim();
+  if (
+    sourceType === "expense" &&
+    line.debit > 0 &&
+    String(line.code ?? "").trim() === EXPENSE_CODE &&
+    expenseName
+  ) {
+    return { ...line, name: expenseName };
+  }
+
   const isClinicExpensesPlaceholder =
     String(line.code ?? "").trim() === "5000" &&
     String(line.name ?? "").trim().toLowerCase() === "clinic expenses";
@@ -1055,32 +1069,7 @@ export default function Accounting() {
   const [voucherToPrint, setVoucherToPrint] = useState<PrintableVoucher | null>(null);
 
   const o = overview.data;
-  const overviewExt = o as
-    | (typeof o & {
-        liabilitiesPayableTotal?: number;
-        suppliersDueTotal?: number;
-        suppliersDue?: number;
-        unpaidSupplierCount?: number;
-        totalPayableWithSuppliers?: number;
-        closingStock?: number;
-        closingStockValue?: number;
-        closingStockQty?: number;
-        actualClosingStock?: ActualClosingStockSummary;
-        suppliersSummary?: {
-          dueAmount?: number;
-          unpaidCount?: number;
-          billCount?: number;
-        };
-        figures?: typeof o extends { figures: infer F }
-          ? F & {
-              suppliersDue?: number;
-              closingStock?: number;
-              closingStockValue?: number;
-              closingStockQty?: number;
-            }
-          : never;
-      })
-    | undefined;
+  const overviewExt = o;
 
   const actualStockSummary = overviewExt?.actualClosingStock ?? null;
 
@@ -1105,7 +1094,6 @@ export default function Accounting() {
         overviewExt?.closingStockValue ??
           overviewExt?.closingStock ??
           overviewExt?.figures?.closingStockValue ??
-          overviewExt?.figures?.closingStock ??
           0,
       ) || 0,
     );
@@ -1133,7 +1121,7 @@ export default function Accounting() {
       return Number(actualStockSummary.totalClosingQty);
     }
     return Number(
-      overviewExt?.closingStockQty ?? overviewExt?.figures?.closingStockQty ?? 0,
+      overviewExt?.closingStockUnits ?? overviewExt?.figures?.closingStockQty ?? 0,
     ) || 0;
   }, [actualStockSummary, overviewExt]);
 
@@ -1287,7 +1275,6 @@ export default function Accounting() {
         0,
         Number(
           overviewExt?.suppliersDueTotal ??
-            overviewExt?.suppliersDue ??
             overviewExt?.suppliersSummary?.dueAmount ??
             overviewExt?.figures?.suppliersDue ??
             0,
@@ -1969,11 +1956,6 @@ export default function Accounting() {
           closingStockBalance={closingStockAmount}
           currency={currency}
           fiscalYearLabel={fyBadgeText}
-          canAct={canAct}
-          canClearExpenses={canEditPosted && filteredExpenses.length > 0}
-          onOpenLedger={(id) => setStatementId(id)}
-          onAddExpense={() => setAddExpense(true)}
-          onClearExpenses={() => setClearExpensesOpen(true)}
         />
       )}
 
@@ -3506,11 +3488,6 @@ function ProfitAndLossTab({
   closingStockBalance = 0,
   currency,
   fiscalYearLabel,
-  canAct,
-  canClearExpenses,
-  onOpenLedger,
-  onAddExpense,
-  onClearExpenses,
 }: {
   balances: Balance[];
   salesTotal?: number;
@@ -3520,11 +3497,6 @@ function ProfitAndLossTab({
   closingStockBalance?: number;
   currency: string;
   fiscalYearLabel: string;
-  canAct: boolean;
-  canClearExpenses: boolean;
-  onOpenLedger: (id: string) => void;
-  onAddExpense: () => void;
-  onClearExpenses: () => void;
 }) {
   const pnl = useMemo(() => {
     const incomeRows: Balance[] = [];
@@ -3789,7 +3761,7 @@ function ProfitAndLossTab({
       </Panel>
 
       <div className="grid gap-3 lg:grid-cols-2">
-        <Panel
+        {/* <Panel
           title="Income Ledgers"
           hint={`Revenue ledgers (${fiscalYearLabel})`}
           action={
@@ -3829,9 +3801,9 @@ function ProfitAndLossTab({
               </li>
             </ul>
           )}
-        </Panel>
+        </Panel> */}
 
-        <Panel
+        {/* <Panel
           title="Expenses"
           hint={`Clinic / operating expenses after Gross Profit · ${fiscalYearLabel}`}
           action={
@@ -3891,7 +3863,7 @@ function ProfitAndLossTab({
               </li>
             </ul>
           )}
-        </Panel>
+        </Panel> */}
       </div>
 
       <Panel
@@ -4248,7 +4220,7 @@ function VouchersTab({
       counts[kind] += 1;
 
       const displayLines = (entry.lines ?? []).map((l) =>
-        normalizeVoucherLineForDisplay(l, kind, purchaseLedger),
+        normalizeVoucherLineForDisplay(l, kind, purchaseLedger, entry.sourceType),
       );
 
       let totalDebit = 0;

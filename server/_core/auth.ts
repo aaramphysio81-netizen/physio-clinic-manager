@@ -69,13 +69,31 @@ function normalizeEmail(email: string): string {
 
 function isEmailUniqueViolation(err: unknown, normalizedEmail: string | null): boolean {
   if (!normalizedEmail || !isUniqueViolation(err)) return false;
-  const detail = String(
-    (err as { detail?: string; cause?: { detail?: string }; message?: string })?.detail ??
-      (err as { cause?: { detail?: string } })?.cause?.detail ??
-      (err as { message?: string })?.message ??
-      "",
-  ).toLowerCase();
-  return detail.includes("email") || detail.includes(normalizedEmail);
+  const seen = new Set<unknown>();
+  for (let current: unknown = err; current && typeof current === "object" && !seen.has(current); ) {
+    seen.add(current);
+    const record = current as {
+      detail?: unknown;
+      constraint?: unknown;
+      message?: unknown;
+      params?: unknown;
+      cause?: unknown;
+    };
+    const parts = [record.detail, record.constraint, record.message]
+      .filter((value): value is string => typeof value === "string")
+      .join(" ")
+      .toLowerCase();
+    const paramsIncludeEmail =
+      Array.isArray(record.params) &&
+      record.params.some(
+        (value) => typeof value === "string" && value.toLowerCase() === normalizedEmail,
+      );
+    if (parts.includes("email") || parts.includes(normalizedEmail) || paramsIncludeEmail) {
+      return true;
+    }
+    current = record.cause;
+  }
+  return false;
 }
 
 async function runInTransaction<T>(fn: (executor: DbExecutor) => Promise<T>): Promise<T> {
@@ -222,7 +240,11 @@ export async function registerLocalUser(
     throw new AuthError("Username is required.");
   }
 
-  const normalizedEmail = email ? normalizeEmail(email) : null;
+  const normalizedEmail = email
+    ? normalizeEmail(email)
+    : cleanUsername.includes("@")
+      ? cleanUsername
+      : null;
   const passwordHash = await bcryptHash(password, 10);
 
   return await runInTransaction(async (txDb) => {
@@ -247,7 +269,7 @@ export async function registerLocalUser(
       return toSessionUser(row);
     } catch (e) {
       if (isEmailUniqueViolation(e, normalizedEmail)) {
-        throw new EmailTakenError("That email is already taken.");
+        throw new EmailTakenError("That email is already registered.");
       }
       if (isUniqueViolation(e)) {
         throw new UsernameTakenError("That username is already taken.");

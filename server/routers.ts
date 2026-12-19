@@ -25,6 +25,7 @@ import {
   createUserByOwner,
   hasExistingOwnerOrUser,
   AuthError,
+  EmailTakenError,
   RegistrationClosedError,
   UsernameTakenError,
 } from "./_core/auth";
@@ -1100,20 +1101,6 @@ const DEFAULT_LOCAL_DB_URL = "postgresql://postgres:postgres@localhost:5432/phys
 const SYNC_SKIP_TABLES = new Set(["__drizzle_migrations"]);
 const SYNC_STATE_FILE = path.resolve(process.cwd(), ".local-live-sync-state.json");
 
-function readLastPushTimestamp(): string | null {
-  try {
-    if (!fs.existsSync(SYNC_STATE_FILE)) return null;
-    const raw = JSON.parse(fs.readFileSync(SYNC_STATE_FILE, "utf8")) as {
-      lastPushedAt?: unknown;
-    };
-    return typeof raw.lastPushedAt === "string" && raw.lastPushedAt.trim()
-      ? raw.lastPushedAt
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 function writeLastPushTimestamp(isoTimestamp: string) {
   try {
     fs.writeFileSync(
@@ -1131,13 +1118,16 @@ function quoteIdent(name: string): string {
 }
 
 function serializeDbValue(val: unknown): unknown {
-  if (
-    val !== null &&
-    typeof val === "object" &&
-    !(val instanceof Date) &&
-    !Array.isArray(val) &&
-    !Buffer.isBuffer(val)
-  ) {
+  if (val === undefined || val === null) {
+    return null;
+  }
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? null : val.toISOString();
+  }
+  if (Buffer.isBuffer(val)) {
+    return val;
+  }
+  if (Array.isArray(val) || typeof val === "object") {
     return JSON.stringify(val);
   }
   return val;
@@ -1178,47 +1168,14 @@ function createSyncPools() {
   return { livePool, localPool };
 }
 
-async function getPrimaryKeyColumns(
-  client: pg.PoolClient,
-  tableName: string,
-): Promise<string[]> {
-  const res = await client.query<{ attname: string }>(
-    `
-    SELECT a.attname
-    FROM pg_index i
-    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
-    WHERE i.indrelid = $1::regclass
-      AND i.indisprimary
-    ORDER BY array_position(i.indkey, a.attnum)
-    `,
-    [quoteIdent(tableName)],
-  );
-  return res.rows.map((r) => r.attname);
-}
-
-async function getTableColumns(
-  client: pg.PoolClient,
-  tableName: string,
-): Promise<Set<string>> {
-  const res = await client.query<{ column_name: string }>(
-    `
-    SELECT column_name
-    FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = $1
-    `,
-    [tableName],
-  );
-  return new Set(res.rows.map((r) => r.column_name));
-}
-
 async function syncSerialSequencesForTable(client: pg.PoolClient, tableName: string) {
   const seqRes = await client.query<{ column_name: string; seq_name: string | null }>(
     `
     SELECT
       a.attname AS column_name,
-      pg_get_serial_sequence(format('%I.%I', 'public', $1), a.attname) AS seq_name
+      pg_get_serial_sequence(format('%I.%I', 'public', $1::text), a.attname) AS seq_name
     FROM pg_attribute a
-    WHERE a.attrelid = format('%I.%I', 'public', $1)::regclass
+    WHERE a.attrelid = format('%I.%I', 'public', $1::text)::regclass
       AND a.attnum > 0
       AND NOT a.attisdropped
     `,
@@ -1327,113 +1284,31 @@ async function syncDatabaseFromLive() {
   }
 }
 
-async function pushDatabaseToLive(options?: { forceFull?: boolean }) {
+async function pushDatabaseToLive(_options?: { forceFull?: boolean }) {
   const { livePool, localPool } = createSyncPools();
   const liveClient = await livePool.connect();
   const localClient = await localPool.connect();
-  const sinceTimestamp = options?.forceFull ? null : readLastPushTimestamp();
   const pushStartedAt = new Date().toISOString();
 
   try {
-    const tablesRes = await localClient.query<{ tablename: string }>(
-      `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
+    const { tablesSynced, totalRows } = await copyAllTablesBetweenClients(
+      localClient,
+      liveClient,
     );
-    const tables = tablesRes.rows
-      .map((r) => r.tablename)
-      .filter((name) => !SYNC_SKIP_TABLES.has(name));
-
-    await liveClient.query("BEGIN");
-    await liveClient.query("SET session_replication_role = 'replica';");
-
-    let tablesTouched = 0;
-    let totalRowsPushed = 0;
-
-    for (const tablename of tables) {
-      const cols = await getTableColumns(localClient, tablename);
-      const pkCols = await getPrimaryKeyColumns(localClient, tablename);
-
-      const tsCol = cols.has("updated_at")
-        ? "updated_at"
-        : cols.has("updatedAt")
-          ? "updatedAt"
-          : cols.has("created_at")
-            ? "created_at"
-            : cols.has("createdAt")
-              ? "createdAt"
-              : null;
-
-      let queryText = `SELECT * FROM ${quoteIdent(tablename)}`;
-      const queryParams: unknown[] = [];
-
-      if (sinceTimestamp && tsCol) {
-        queryText += ` WHERE ${quoteIdent(tsCol)} >= $1::timestamptz`;
-        queryParams.push(sinceTimestamp);
-      }
-
-      const { rows } = await localClient.query<Record<string, unknown>>(
-        queryText,
-        queryParams,
-      );
-      if (rows.length === 0) continue;
-
-      const colNames = Object.keys(rows[0]);
-      const insertCols = colNames.map(quoteIdent).join(", ");
-      const placeholders = colNames.map((_, idx) => `$${idx + 1}`).join(", ");
-
-      let sql: string;
-      if (pkCols.length > 0) {
-        const conflictTarget = pkCols.map(quoteIdent).join(", ");
-        const updateCols = colNames.filter((c) => !pkCols.includes(c));
-
-        if (updateCols.length > 0) {
-          const updateSet = updateCols
-            .map((c) => `${quoteIdent(c)} = EXCLUDED.${quoteIdent(c)}`)
-            .join(", ");
-          sql = `INSERT INTO ${quoteIdent(tablename)} (${insertCols}) VALUES (${placeholders}) ON CONFLICT (${conflictTarget}) DO UPDATE SET ${updateSet}`;
-        } else {
-          sql = `INSERT INTO ${quoteIdent(tablename)} (${insertCols}) VALUES (${placeholders}) ON CONFLICT (${conflictTarget}) DO NOTHING`;
-        }
-      } else {
-        sql = `INSERT INTO ${quoteIdent(tablename)} (${insertCols}) VALUES (${placeholders})`;
-      }
-
-      for (const row of rows) {
-        const vals = colNames.map((col) => serializeDbValue(row[col]));
-        await liveClient.query(sql, vals);
-      }
-
-      await syncSerialSequencesForTable(liveClient, tablename);
-      tablesTouched += 1;
-      totalRowsPushed += rows.length;
-    }
-
-    await liveClient.query("SET session_replication_role = 'origin';");
-    await liveClient.query("COMMIT");
-
     writeLastPushTimestamp(pushStartedAt);
 
     return {
       ok: true,
       synced: true,
       pushed: true,
-      incremental: Boolean(sinceTimestamp),
-      since: sinceTimestamp,
+      incremental: false,
+      since: null,
       direction: "local_to_live" as const,
-      tablesSynced: tablesTouched,
-      totalRows: totalRowsPushed,
+      tablesSynced,
+      totalRows,
       syncedAt: pushStartedAt,
-      message: sinceTimestamp
-        ? `Pushed ${totalRowsPushed} updated/new rows across ${tablesTouched} tables since ${sinceTimestamp}.`
-        : `Pushed ${totalRowsPushed} rows across ${tablesTouched} tables from local database to Live Supabase.`,
+      message: `Pushed ${totalRows} rows across ${tablesSynced} tables from local database to Live Supabase.`,
     };
-  } catch (err) {
-    try {
-      await liveClient.query("SET session_replication_role = 'origin';");
-      await liveClient.query("ROLLBACK");
-    } catch {
-      // ignore rollback errors
-    }
-    throw err;
   } finally {
     liveClient.release();
     localClient.release();
@@ -1604,14 +1479,26 @@ const authRouter = router({
         return user;
       } catch (e: unknown) {
         if (e instanceof TRPCError) throw e;
+        const errorMessage = e instanceof Error ? e.message : String(e ?? "");
+        if (/email.*already (registered|taken|exists)|already (registered|taken).*email/i.test(errorMessage)) {
+          throw new TRPCError({ code: "CONFLICT", message: errorMessage });
+        }
         if (e instanceof RegistrationClosedError) {
           throw new TRPCError({ code: "FORBIDDEN", message: e.message });
         }
         if (e instanceof UsernameTakenError) {
           throw new TRPCError({ code: "CONFLICT", message: e.message });
         }
+        if (e instanceof EmailTakenError) {
+          throw new TRPCError({ code: "CONFLICT", message: e.message });
+        }
         if (e instanceof AuthError) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: e.message });
+          const isEmailConflict =
+            /email|registered|already (taken|exists)/i.test(e.message);
+          throw new TRPCError({
+            code: isEmailConflict ? "CONFLICT" : "BAD_REQUEST",
+            message: e.message,
+          });
         }
         throw e;
       }
@@ -3465,7 +3352,7 @@ const accountingRouter = router({
     const totalPayableWithSuppliers = roundMoney(basePayable + suppliersDueTotal);
 
     return {
-      ...baseObj,
+      ...overviewData,
       clinicSalesTotal,
       stockSalesTotal,
       combinedSalesTotal,

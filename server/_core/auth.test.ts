@@ -12,6 +12,9 @@ const insert: { throws?: unknown; values?: Record<string, unknown> } = {};
 
 vi.mock("./db", () => ({
   db: {
+    select: () => ({
+      from: () => Promise.resolve([{ value: 0 }]),
+    }),
     insert: () => ({
       values(v: Record<string, unknown>) {
         insert.values = v;
