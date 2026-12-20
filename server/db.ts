@@ -56,6 +56,7 @@ import {
   postSale,
   postSalesReturn,
   settleLiability,
+  setLedgerBlocked,
   transferCashBank,
   trialBalance,
   type LedgerExecutor,
@@ -71,6 +72,7 @@ export {
   journalQuery,
   journalQuery as journal,
   settleLiability,
+  setLedgerBlocked,
   transferCashBank,
   trialBalance,
 };
@@ -3615,6 +3617,7 @@ export async function createExpense(
     amount: number;
     paidFrom?: string;
     settlementType?: "payment" | "credit";
+    expenseLedgerId?: string | null;
     liabilityLedgerId?: string | null;
     payeeLedgerId?: string | null;
     payeeName?: string | null;
@@ -3651,6 +3654,7 @@ export async function createExpense(
         description: row.description,
         spentAt: row.spentAt,
         paidFrom: storedPaidFrom,
+        expenseLedgerId: input.expenseLedgerId ?? null,
         liabilityLedgerId: resolvedLiabilityId,
       },
       tx,
@@ -5079,7 +5083,7 @@ export async function createPurchaseReturn(
 }
 
 export async function listPurchaseReturns(ownerId: string) {
-  const [returnRows, purchaseRows] = await Promise.all([
+  const [returnRows, purchaseRows, returnItemRows] = await Promise.all([
     db
       .select()
       .from(purchaseReturns)
@@ -5089,8 +5093,23 @@ export async function listPurchaseReturns(ownerId: string) {
       .select({ id: purchaseBills.id, purchaseNo: purchaseBills.purchaseNo })
       .from(purchaseBills)
       .where(eq(purchaseBills.ownerId, ownerId)),
+    db
+      .select({
+        returnId: purchaseReturnItems.returnId,
+        itemName: purchaseReturnItems.itemName,
+        unit: purchaseReturnItems.unit,
+        quantity: purchaseReturnItems.quantity,
+      })
+      .from(purchaseReturnItems)
+      .where(eq(purchaseReturnItems.ownerId, ownerId)),
   ]);
   const purchaseNoById = new Map(purchaseRows.map((purchase) => [purchase.id, purchase.purchaseNo]));
+  const itemsByReturnId = new Map<string, typeof returnItemRows>();
+  for (const item of returnItemRows) {
+    const items = itemsByReturnId.get(item.returnId) ?? [];
+    items.push(item);
+    itemsByReturnId.set(item.returnId, items);
+  }
   return returnRows.map((returned) => ({
     id: returned.id,
     returnNo: returned.returnNo,
@@ -5104,6 +5123,7 @@ export async function listPurchaseReturns(ownerId: string) {
     subtotal: num(returned.total),
     entryKind: "return",
     notes: returned.notes,
+    items: itemsByReturnId.get(returned.id) ?? [],
   }));
 }
 
@@ -6203,6 +6223,7 @@ export async function createSalesReturn(
   input: {
     salesId: string;
     returnedAt?: string;
+    notes?: string | null;
     items: { salesItemId: string; quantity: number }[];
   },
 ) {
@@ -6322,9 +6343,9 @@ export async function createSalesReturn(
       .from(salesReturns)
       .where(eq(salesReturns.ownerId, ownerId));
     const returnNo = allocateNextFormattedCode(
-      returnRows.map((row) => row.returnNo),
-      "RET",
-      4,
+      returnRows.map((row) => row.returnNo.replace(/^RET[-_]?/i, "SR-")),
+      "SR",
+      3,
     );
     const refundMethod =
       sale.paymentMethod === "credit"
@@ -6342,7 +6363,7 @@ export async function createSalesReturn(
       returnedAt,
       refundMethod,
       total: str(returnTotal),
-      notes: `Return against ${sale.salesNo}`,
+      notes: input.notes?.trim() || `Return against ${sale.salesNo}`,
     });
     await tx.insert(salesReturnItems).values(
       selected.map(({ original, quantity }, index) => ({
@@ -6457,7 +6478,7 @@ export async function listSalesBills(ownerId: string) {
 }
 
 export async function listSalesReturns(ownerId: string) {
-  const [returnRows, saleRows] = await Promise.all([
+  const [returnRows, saleRows, returnItemRows] = await Promise.all([
     db
       .select()
       .from(salesReturns)
@@ -6467,8 +6488,23 @@ export async function listSalesReturns(ownerId: string) {
       .select({ id: salesBills.id, salesNo: salesBills.salesNo })
       .from(salesBills)
       .where(eq(salesBills.ownerId, ownerId)),
+    db
+      .select({
+        returnId: salesReturnItems.returnId,
+        itemName: salesReturnItems.itemName,
+        unit: salesReturnItems.unit,
+        quantity: salesReturnItems.quantity,
+      })
+      .from(salesReturnItems)
+      .where(eq(salesReturnItems.ownerId, ownerId)),
   ]);
   const salesNoById = new Map(saleRows.map((sale) => [sale.id, sale.salesNo]));
+  const itemsByReturnId = new Map<string, typeof returnItemRows>();
+  for (const item of returnItemRows) {
+    const items = itemsByReturnId.get(item.returnId) ?? [];
+    items.push(item);
+    itemsByReturnId.set(item.returnId, items);
+  }
   return returnRows.map((returned) => ({
     id: returned.id,
     returnNo: returned.returnNo,
@@ -6482,6 +6518,7 @@ export async function listSalesReturns(ownerId: string) {
     subtotal: num(returned.total),
     entryKind: "return",
     notes: returned.notes,
+    items: itemsByReturnId.get(returned.id) ?? [],
   }));
 }
 

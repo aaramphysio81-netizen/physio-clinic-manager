@@ -2476,11 +2476,12 @@ const expensesRouter = router({
       z
         .object({
           spentAt: isoDate,
-          category: z.string().trim().min(1).max(60),
+          category: z.string().trim().min(1).max(100),
           description: z.string().trim().max(300).nullable().optional(),
           amount: positiveMoney,
           paidFrom: z.enum(["cash", "bank", "credit"]).optional(),
           settlementType: z.enum(["payment", "credit"]).optional(),
+          expenseLedgerId: z.uuid().nullable().optional(),
           liabilityLedgerId: z.uuid().nullable().optional(),
           payeeLedgerId: z.uuid().nullable().optional(),
           payeeName: z.string().trim().max(120).nullable().optional(),
@@ -3246,12 +3247,16 @@ const salesPurchaseRouter = router({
     }),
 
   listSales: protectedProcedure.query(({ ctx }) => q.listSalesBills(ctx.clinicOwnerId)),
+  listSalesReturns: protectedProcedure.query(({ ctx }) =>
+    q.listSalesReturns(ctx.clinicOwnerId),
+  ),
 
   createSalesReturn: activeMemberProcedure
     .input(
       z.object({
         salesId: z.uuid(),
         returnedAt: isoDate.optional(),
+        notes: z.string().trim().max(1000).nullable().optional(),
         items: z
           .array(
             z.object({
@@ -3655,6 +3660,16 @@ const accountingRouter = router({
           }
         },
       );
+    }),
+
+  setLedgerBlocked: accountingEditorProcedure
+    .input(z.object({ ledgerId: z.uuid(), isBlocked: z.boolean() }))
+    .mutation(async ({ ctx, input }) => {
+      try {
+        return await q.setLedgerBlocked(ctx.clinicOwnerId, input.ledgerId, input.isBlocked);
+      } catch (e) {
+        throw mapMutationError(e, "Could not update ledger status.");
+      }
     }),
 
   createLiability: activeMemberProcedure

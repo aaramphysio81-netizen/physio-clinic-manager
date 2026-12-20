@@ -649,6 +649,7 @@ export const ledgers = pgTable(
     group: text("group"), // cash | bank | receivable | payable | equity | revenue | expense
     isCashBank: boolean("is_cash_bank").notNull().default(false),
     isSystem: boolean("is_system").notNull().default(false),
+    isBlocked: boolean("is_blocked").notNull().default(false),
     notes: text("notes"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },

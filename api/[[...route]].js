@@ -51,6 +51,8 @@ __export(schema_exports, {
   provisionBills: () => provisionBills,
   purchaseBills: () => purchaseBills,
   purchaseItems: () => purchaseItems,
+  purchaseReturnItems: () => purchaseReturnItems,
+  purchaseReturns: () => purchaseReturns,
   receipts: () => receipts,
   salesBills: () => salesBills,
   salesItems: () => salesItems,
@@ -399,6 +401,48 @@ var purchaseItems = pgTable(
     index("purchase_items_purchase_idx").on(t2.purchaseId)
   ]
 );
+var purchaseReturns = pgTable(
+  "purchase_returns",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    returnNo: text("return_no").notNull(),
+    purchaseId: uuid("purchase_id").notNull().references(() => purchaseBills.id, { onDelete: "restrict" }),
+    supplierName: text("supplier_name").notNull(),
+    returnedAt: date("returned_at", { mode: "string" }).notNull(),
+    refundMethod: text("refund_method").notNull(),
+    // cash | bank | credit
+    total: numeric("total", { precision: 12, scale: 2 }).notNull().default("0"),
+    notes: text("notes"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (t2) => [
+    index("purchase_returns_owner_idx").on(t2.ownerId),
+    index("purchase_returns_purchase_idx").on(t2.purchaseId),
+    index("purchase_returns_date_idx").on(t2.ownerId, t2.returnedAt),
+    uniqueIndex("purchase_returns_owner_no_uq").on(t2.ownerId, t2.returnNo)
+  ]
+);
+var purchaseReturnItems = pgTable(
+  "purchase_return_items",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    returnId: uuid("return_id").notNull().references(() => purchaseReturns.id, { onDelete: "cascade" }),
+    purchaseItemId: uuid("purchase_item_id").notNull().references(() => purchaseItems.id, { onDelete: "restrict" }),
+    itemId: uuid("item_id").references(() => tradeItems.id, { onDelete: "set null" }),
+    itemName: text("item_name").notNull(),
+    unit: text("unit").notNull().default("pcs"),
+    quantity: integer("quantity").notNull().default(1),
+    unitCost: numeric("unit_cost", { precision: 12, scale: 2 }).notNull().default("0"),
+    lineTotal: numeric("line_total", { precision: 12, scale: 2 }).notNull().default("0")
+  },
+  (t2) => [
+    index("purchase_return_items_owner_idx").on(t2.ownerId),
+    index("purchase_return_items_return_idx").on(t2.returnId),
+    index("purchase_return_items_purchase_item_idx").on(t2.purchaseItemId)
+  ]
+);
 var salesBills = pgTable(
   "sales_bills",
   {
@@ -576,6 +620,7 @@ var ledgers = pgTable(
     // cash | bank | receivable | payable | equity | revenue | expense
     isCashBank: boolean("is_cash_bank").notNull().default(false),
     isSystem: boolean("is_system").notNull().default(false),
+    isBlocked: boolean("is_blocked").notNull().default(false),
     notes: text("notes"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
   },
@@ -1453,6 +1498,7 @@ __export(db_exports, {
   createPatient: () => createPatient,
   createProvisionBill: () => createProvisionBill,
   createPurchaseBill: () => createPurchaseBill,
+  createPurchaseReturn: () => createPurchaseReturn,
   createSalesBill: () => createSalesBill,
   createSalesReturn: () => createSalesReturn,
   createTradeItem: () => createTradeItem,
@@ -1486,6 +1532,7 @@ __export(db_exports, {
   listPatients: () => listPatients,
   listProvisionBills: () => listProvisionBills,
   listPurchaseBills: () => listPurchaseBills,
+  listPurchaseReturns: () => listPurchaseReturns,
   listSalesBills: () => listSalesBills,
   listSalesReturns: () => listSalesReturns,
   listTradeItems: () => listTradeItems,
@@ -1498,6 +1545,7 @@ __export(db_exports, {
   saveSettings: () => saveSettings,
   sendToOpd: () => sendToOpd,
   setActiveFiscalYear: () => setActiveFiscalYear,
+  setLedgerBlocked: () => setLedgerBlocked,
   settleLiability: () => settleLiability,
   transferCashBank: () => transferCashBank,
   trialBalance: () => trialBalance,
@@ -1637,10 +1685,12 @@ __export(ledger_exports, {
   postExpense: () => postExpense,
   postInvoice: () => postInvoice,
   postPurchase: () => postPurchase,
+  postPurchaseReturn: () => postPurchaseReturn,
   postReceipt: () => postReceipt,
   postSale: () => postSale,
   postSalesReturn: () => postSalesReturn,
   recordSalePayment: () => recordSalePayment,
+  setLedgerBlocked: () => setLedgerBlocked,
   settleLiability: () => settleLiability,
   syncBooks: () => syncBooks,
   transferCashBank: () => transferCashBank,
@@ -1939,7 +1989,9 @@ async function computeActualClosingStock(ownerId, opts, tx) {
     openProvisions,
     provItems,
     returnRows,
-    returnItems
+    returnItems,
+    purchaseReturnRows,
+    purchaseReturnLineRows
   ] = await Promise.all([
     runner.select().from(tradeItems).where(eq5(tradeItems.ownerId, ownerId)),
     runner.select().from(purchaseBills).where(eq5(purchaseBills.ownerId, ownerId)),
@@ -1949,7 +2001,9 @@ async function computeActualClosingStock(ownerId, opts, tx) {
     runner.select().from(provisionBills).where(and3(eq5(provisionBills.ownerId, ownerId), eq5(provisionBills.status, "open"))),
     runner.select().from(provisionBillItems).where(eq5(provisionBillItems.ownerId, ownerId)),
     runner.select().from(salesReturns).where(eq5(salesReturns.ownerId, ownerId)),
-    runner.select().from(salesReturnItems).where(eq5(salesReturnItems.ownerId, ownerId))
+    runner.select().from(salesReturnItems).where(eq5(salesReturnItems.ownerId, ownerId)),
+    runner.select().from(purchaseReturns).where(eq5(purchaseReturns.ownerId, ownerId)),
+    runner.select().from(purchaseReturnItems).where(eq5(purchaseReturnItems.ownerId, ownerId))
   ]);
   const cleanStart = opts?.startDate ? toLocalDateISO(opts.startDate) : null;
   const cleanAsOf = opts?.asOfDate ? toLocalDateISO(opts.asOfDate) : null;
@@ -1976,6 +2030,18 @@ async function computeActualClosingStock(ownerId, opts, tx) {
     cur.qty = round2(cur.qty + qty);
     cur.cost = round2(cur.cost + lineCost);
     purchasedMap.set(pi.itemId, cur);
+  }
+  const validPurchaseReturnIds = new Set(
+    purchaseReturnRows.filter((returned) => inDateWindow(toLocalDateISO(returned.returnedAt))).map((returned) => returned.id)
+  );
+  for (const returned of purchaseReturnLineRows) {
+    if (!returned.itemId || !validPurchaseReturnIds.has(returned.returnId)) continue;
+    const qty = Math.max(0, num(returned.quantity));
+    const cost = round2(qty * Math.max(0, num(returned.unitCost)));
+    const current = purchasedMap.get(returned.itemId) ?? { qty: 0, cost: 0 };
+    current.qty = Math.max(0, round2(current.qty - qty));
+    current.cost = Math.max(0, round2(current.cost - cost));
+    purchasedMap.set(returned.itemId, current);
   }
   const soldMap = /* @__PURE__ */ new Map();
   for (const si of sItems) {
@@ -2060,6 +2126,15 @@ async function deleteVoucherById(ownerId, entryId, tx) {
     } else if (entry.sourceType === "invoice" && entry.sourceId) {
       await d.delete(bills).where(and3(eq5(bills.id, entry.sourceId), eq5(bills.ownerId, ownerId)));
     } else if (entry.sourceType === "purchase" && entry.sourceId) {
+      const [existingReturn] = await d.select({ id: purchaseReturns.id }).from(purchaseReturns).where(
+        and3(
+          eq5(purchaseReturns.purchaseId, entry.sourceId),
+          eq5(purchaseReturns.ownerId, ownerId)
+        )
+      ).limit(1);
+      if (existingReturn) {
+        throw new Error("This purchase bill has returns recorded and can no longer be deleted.");
+      }
       const pLines = await d.select({ itemId: purchaseItems.itemId, quantity: purchaseItems.quantity }).from(purchaseItems).where(
         and3(eq5(purchaseItems.purchaseId, entry.sourceId), eq5(purchaseItems.ownerId, ownerId))
       );
@@ -2159,6 +2234,48 @@ async function deleteVoucherById(ownerId, entryId, tx) {
         );
         await d.delete(salesReturns).where(and3(eq5(salesReturns.id, salesReturn.id), eq5(salesReturns.ownerId, ownerId)));
       }
+    } else if (entry.sourceType === "purchase_return" && entry.sourceId) {
+      const [purchaseReturn] = await d.select({ id: purchaseReturns.id }).from(purchaseReturns).where(
+        and3(
+          eq5(purchaseReturns.id, entry.sourceId),
+          eq5(purchaseReturns.ownerId, ownerId)
+        )
+      ).limit(1);
+      if (purchaseReturn) {
+        const returnLines = await d.select({ itemId: purchaseReturnItems.itemId, quantity: purchaseReturnItems.quantity }).from(purchaseReturnItems).where(
+          and3(
+            eq5(purchaseReturnItems.returnId, purchaseReturn.id),
+            eq5(purchaseReturnItems.ownerId, ownerId)
+          )
+        );
+        const qtyByItem = /* @__PURE__ */ new Map();
+        for (const line of returnLines) {
+          if (!line.itemId) continue;
+          const quantity = Math.max(0, num(line.quantity));
+          if (quantity > 0) {
+            qtyByItem.set(
+              line.itemId,
+              round2((qtyByItem.get(line.itemId) ?? 0) + quantity)
+            );
+          }
+        }
+        const itemIds = [...qtyByItem.keys()];
+        const catalog = itemIds.length > 0 ? await d.select({ id: tradeItems.id, stockQty: tradeItems.stockQty }).from(tradeItems).where(and3(eq5(tradeItems.ownerId, ownerId), inArray(tradeItems.id, itemIds))) : [];
+        const stockById = new Map(catalog.map((item) => [item.id, num(item.stockQty)]));
+        for (const [itemId, quantity] of qtyByItem.entries()) {
+          const current = stockById.get(itemId);
+          if (current !== void 0) {
+            await d.update(tradeItems).set({ stockQty: round2(current + quantity), updatedAt: /* @__PURE__ */ new Date() }).where(and3(eq5(tradeItems.id, itemId), eq5(tradeItems.ownerId, ownerId)));
+          }
+        }
+        await d.delete(purchaseReturnItems).where(
+          and3(
+            eq5(purchaseReturnItems.returnId, purchaseReturn.id),
+            eq5(purchaseReturnItems.ownerId, ownerId)
+          )
+        );
+        await d.delete(purchaseReturns).where(and3(eq5(purchaseReturns.id, purchaseReturn.id), eq5(purchaseReturns.ownerId, ownerId)));
+      }
     } else if (entry.sourceType === "sale_receipt" && entry.sourceId) {
       const saleId = entry.sourceId.split(":")[0]?.trim();
       if (saleId && voucherAmount > 0) {
@@ -2204,8 +2321,19 @@ async function listLedgers(ownerId, tx) {
     type: l.type,
     group: l.group,
     isCashBank: l.isCashBank,
-    isSystem: l.isSystem
+    isSystem: l.isSystem,
+    isBlocked: l.isBlocked
   }));
+}
+async function setLedgerBlocked(ownerId, ledgerId, isBlocked, tx) {
+  return await withLedgerTx(tx, async (d) => {
+    await acquireOwnerLock(d, ownerId);
+    const [ledger] = await d.update(ledgers).set({ isBlocked }).where(and3(eq5(ledgers.id, ledgerId), eq5(ledgers.ownerId, ownerId))).returning({ id: ledgers.id, isBlocked: ledgers.isBlocked });
+    if (!ledger) {
+      throw new Error("Ledger not found.");
+    }
+    return ledger;
+  });
 }
 function defaultCodeRangeForType(type) {
   switch (type.trim().toLowerCase()) {
@@ -2395,7 +2523,8 @@ async function createLedger(ownerId, input, tx) {
       type: row.type,
       group: row.group,
       isCashBank: row.isCashBank,
-      isSystem: row.isSystem
+      isSystem: row.isSystem,
+      isBlocked: row.isBlocked
     };
   });
 }
@@ -2544,6 +2673,24 @@ async function postExpense(ownerId, expense, tx) {
   if (amount <= 0) return null;
   return await withLedgerTx(tx, async (d) => {
     await ensureChart(ownerId, d);
+    let debitCode = EXPENSE_CODE;
+    if (expense.expenseLedgerId) {
+      const [expenseLedger] = await d.select({
+        code: ledgers.code,
+        type: ledgers.type,
+        isBlocked: ledgers.isBlocked
+      }).from(ledgers).where(and3(eq5(ledgers.id, expense.expenseLedgerId), eq5(ledgers.ownerId, ownerId))).limit(1);
+      if (!expenseLedger) {
+        throw new Error("Selected expense ledger was not found.");
+      }
+      if (expenseLedger.type !== "expense") {
+        throw new Error("Expense ledger must be under Expenses.");
+      }
+      if (expenseLedger.isBlocked) {
+        throw new Error("This expense ledger is blocked.");
+      }
+      debitCode = expenseLedger.code;
+    }
     const isCredit = expense.paidFrom === "credit";
     let creditCode;
     let payeeLabel = null;
@@ -2555,13 +2702,17 @@ async function postExpense(ownerId, expense, tx) {
         id: ledgers.id,
         code: ledgers.code,
         name: ledgers.name,
-        type: ledgers.type
+        type: ledgers.type,
+        isBlocked: ledgers.isBlocked
       }).from(ledgers).where(and3(eq5(ledgers.id, expense.liabilityLedgerId), eq5(ledgers.ownerId, ownerId))).limit(1);
       if (!targetLedger) {
         throw new Error("Selected liability ledger was not found.");
       }
       if (targetLedger.type !== "liability") {
         throw new Error("Credit expense payee must be a ledger under Liability.");
+      }
+      if (targetLedger.isBlocked) {
+        throw new Error("This liability ledger is blocked.");
       }
       creditCode = targetLedger.code;
       payeeLabel = `${targetLedger.name} (${targetLedger.code})`;
@@ -2578,7 +2729,7 @@ async function postExpense(ownerId, expense, tx) {
         sourceType: "expense",
         sourceId: expense.id,
         lines: [
-          { code: EXPENSE_CODE, debit: amount, memo: expense.category },
+          { code: debitCode, debit: amount, memo: expense.category },
           { code: creditCode, credit: amount, memo: payeeLabel ?? expense.category }
         ]
       },
@@ -2635,6 +2786,58 @@ async function postPurchase(ownerId, purchase, tx) {
         lines: [
           { code: purchaseLedger.code, debit: amount, memo: `Purchase ${purchase.purchaseNo}` },
           { code: creditCode, credit: amount, memo: purchase.supplierName }
+        ]
+      },
+      d
+    );
+  });
+}
+async function postPurchaseReturn(ownerId, purchaseReturn, tx) {
+  const total = round2(purchaseReturn.total);
+  if (total <= 0) return null;
+  return await withLedgerTx(tx, async (d) => {
+    await acquireOwnerLock(d, ownerId);
+    let debitCode = accountForMethod(purchaseReturn.refundMethod);
+    if (purchaseReturn.refundMethod === "credit") {
+      const sourceEntries = await d.select({ id: journalEntries.id }).from(journalEntries).where(
+        and3(
+          eq5(journalEntries.ownerId, ownerId),
+          eq5(journalEntries.sourceType, "purchase"),
+          eq5(journalEntries.sourceId, purchaseReturn.purchaseId)
+        )
+      ).limit(1);
+      const creditedLines = sourceEntries.length ? await d.select({
+        ledgerId: journalLines.ledgerId,
+        credit: journalLines.credit
+      }).from(journalLines).where(
+        and3(
+          eq5(journalLines.ownerId, ownerId),
+          eq5(journalLines.entryId, sourceEntries[0].id)
+        )
+      ) : [];
+      const payableLine = creditedLines.find((line) => num(line.credit) > 0);
+      const [originalLedger] = payableLine?.ledgerId ? await d.select({ code: ledgers.code, type: ledgers.type }).from(ledgers).where(and3(eq5(ledgers.id, payableLine.ledgerId), eq5(ledgers.ownerId, ownerId))).limit(1) : [];
+      debitCode = originalLedger?.type === "liability" ? originalLedger.code : (await ensureSupplierLedger(ownerId, purchaseReturn.supplierName, d)).code;
+    }
+    const purchaseLedger = await ensurePurchaseLedger(d, ownerId);
+    return await postEntry(
+      ownerId,
+      {
+        entryDate: toLocalDateISO(purchaseReturn.returnedAt) ?? todayISO(),
+        description: `Purchase Return ${purchaseReturn.returnNo} (${purchaseReturn.purchaseNo}) \u2014 ${purchaseReturn.supplierName}`,
+        sourceType: "purchase_return",
+        sourceId: purchaseReturn.id,
+        lines: [
+          {
+            code: debitCode,
+            debit: total,
+            memo: purchaseReturn.refundMethod === "credit" ? `Reduce supplier balance \u2014 ${purchaseReturn.supplierName}` : `Refund received by ${purchaseReturn.refundMethod}`
+          },
+          {
+            code: purchaseLedger.code,
+            credit: total,
+            memo: `${purchaseReturn.returnNo} \u2014 ${purchaseReturn.purchaseNo}`
+          }
         ]
       },
       d
@@ -2876,7 +3079,14 @@ async function createLiability(ownerId, input, tx) {
         d
       );
     }
-    return { id: row.id, code: row.code, name: row.name };
+    return {
+      id: row.id,
+      code: row.code,
+      name: row.name,
+      type: "liability",
+      group: row.group,
+      isBlocked: row.isBlocked
+    };
   });
 }
 async function settleLiability(ownerId, input, tx) {
@@ -2893,6 +3103,9 @@ async function settleLiability(ownerId, input, tx) {
     }
     if (target.type !== "liability") {
       throw new Error("Selected ledger is not a liability account.");
+    }
+    if (target.isBlocked) {
+      throw new Error("This liability ledger is blocked.");
     }
     const entryDate = toLocalDateISO(input.paidAt) ?? todayISO();
     const creditCode = accountForPaidFrom(input.account);
@@ -3228,6 +3441,7 @@ async function ledgerBalances(ownerId, tx, opts) {
     group: ledgers.group,
     isCashBank: ledgers.isCashBank,
     isSystem: ledgers.isSystem,
+    isBlocked: ledgers.isBlocked,
     debit: sql3`coalesce(sum(${journalLines.debit}), 0)`,
     credit: sql3`coalesce(sum(${journalLines.credit}), 0)`
   }).from(ledgers).leftJoin(journalLines, eq5(journalLines.ledgerId, ledgers.id)).where(eq5(ledgers.ownerId, ownerId)).groupBy(ledgers.id).orderBy(asc2(ledgers.code));
@@ -3243,6 +3457,7 @@ async function ledgerBalances(ownerId, tx, opts) {
       group: r.group,
       isCashBank: r.isCashBank,
       isSystem: r.isSystem,
+      isBlocked: r.isBlocked,
       debit,
       credit,
       balance: round2(signedBalance(type, debit, credit))
@@ -5934,6 +6149,7 @@ async function createExpense(ownerId, input) {
         description: row.description,
         spentAt: row.spentAt,
         paidFrom: storedPaidFrom,
+        expenseLedgerId: input.expenseLedgerId ?? null,
         liabilityLedgerId: resolvedLiabilityId
       },
       tx
@@ -6574,6 +6790,10 @@ async function updatePurchaseBillWithStock(ownerId, input) {
   return await runTx(async (tx) => {
     const [existing] = await tx.select().from(purchaseBills).where(and4(eq6(purchaseBills.id, targetId), eq6(purchaseBills.ownerId, ownerId))).for("update").limit(1);
     if (!existing) return null;
+    const recordedReturns = await tx.select({ id: purchaseReturns.id }).from(purchaseReturns).where(and4(eq6(purchaseReturns.purchaseId, targetId), eq6(purchaseReturns.ownerId, ownerId))).limit(1);
+    if (recordedReturns.length > 0) {
+      throw new Error("This purchase bill has returns recorded and can no longer be edited.");
+    }
     const existingItems = await tx.select().from(purchaseItems).where(and4(eq6(purchaseItems.purchaseId, targetId), eq6(purchaseItems.ownerId, ownerId)));
     let subtotal = round2(num2(existing.subtotal));
     let normalizedLines = existingItems.map((it) => ({
@@ -6720,6 +6940,10 @@ async function deletePurchaseBillWithStock(ownerId, purchaseId) {
   return await runTx(async (tx) => {
     const [existing] = await tx.select().from(purchaseBills).where(and4(eq6(purchaseBills.id, targetId), eq6(purchaseBills.ownerId, ownerId))).for("update").limit(1);
     if (!existing) return null;
+    const recordedReturns = await tx.select({ id: purchaseReturns.id }).from(purchaseReturns).where(and4(eq6(purchaseReturns.purchaseId, targetId), eq6(purchaseReturns.ownerId, ownerId))).limit(1);
+    if (recordedReturns.length > 0) {
+      throw new Error("This purchase bill has returns recorded and can no longer be deleted.");
+    }
     const lineRows = await tx.select().from(purchaseItems).where(and4(eq6(purchaseItems.purchaseId, targetId), eq6(purchaseItems.ownerId, ownerId)));
     const deductQtyByItem = /* @__PURE__ */ new Map();
     for (const line of lineRows) {
@@ -6742,9 +6966,11 @@ async function deletePurchaseBillWithStock(ownerId, purchaseId) {
   }, ownerId);
 }
 async function listPurchaseBills(ownerId) {
-  const [billsRows, itemRows] = await Promise.all([
+  const [billsRows, itemRows, returnRows, returnItemRows] = await Promise.all([
     db.select().from(purchaseBills).where(eq6(purchaseBills.ownerId, ownerId)).orderBy(desc3(purchaseBills.purchasedAt), desc3(purchaseBills.createdAt)),
-    db.select().from(purchaseItems).where(eq6(purchaseItems.ownerId, ownerId))
+    db.select().from(purchaseItems).where(eq6(purchaseItems.ownerId, ownerId)),
+    db.select().from(purchaseReturns).where(eq6(purchaseReturns.ownerId, ownerId)),
+    db.select().from(purchaseReturnItems).where(eq6(purchaseReturnItems.ownerId, ownerId))
   ]);
   const itemsByPurchase = /* @__PURE__ */ new Map();
   for (const it of itemRows) {
@@ -6752,27 +6978,227 @@ async function listPurchaseBills(ownerId) {
     list.push(it);
     itemsByPurchase.set(it.purchaseId, list);
   }
-  return billsRows.map((b) => ({
-    id: b.id,
-    purchaseNo: b.purchaseNo,
-    supplierName: b.supplierName,
-    supplierPhone: b.supplierPhone,
-    supplierInvoiceNo: b.supplierInvoiceNo,
-    purchasedAt: b.purchasedAt,
-    paymentMethod: b.paymentMethod,
-    subtotal: num2(b.subtotal),
-    discount: num2(b.discount),
-    total: num2(b.total),
-    notes: b.notes,
-    items: (itemsByPurchase.get(b.id) ?? []).map((it) => ({
-      id: it.id,
-      itemId: it.itemId,
-      itemName: it.itemName,
-      unit: it.unit,
-      quantity: it.quantity,
-      unitCost: num2(it.unitCost),
-      lineTotal: num2(it.lineTotal)
-    }))
+  const returnedQtyByPurchaseItem = /* @__PURE__ */ new Map();
+  for (const item of returnItemRows) {
+    returnedQtyByPurchaseItem.set(
+      item.purchaseItemId,
+      (returnedQtyByPurchaseItem.get(item.purchaseItemId) ?? 0) + item.quantity
+    );
+  }
+  const returnedTotalByPurchase = /* @__PURE__ */ new Map();
+  const purchaseIdsWithReturns = /* @__PURE__ */ new Set();
+  for (const returned of returnRows) {
+    purchaseIdsWithReturns.add(returned.purchaseId);
+    returnedTotalByPurchase.set(
+      returned.purchaseId,
+      round2((returnedTotalByPurchase.get(returned.purchaseId) ?? 0) + num2(returned.total))
+    );
+  }
+  return billsRows.map((b) => {
+    const returnedAmount = returnedTotalByPurchase.get(b.id) ?? 0;
+    return {
+      id: b.id,
+      purchaseNo: b.purchaseNo,
+      supplierName: b.supplierName,
+      supplierPhone: b.supplierPhone,
+      supplierInvoiceNo: b.supplierInvoiceNo,
+      purchasedAt: b.purchasedAt,
+      paymentMethod: b.paymentMethod,
+      subtotal: num2(b.subtotal),
+      discount: num2(b.discount),
+      total: num2(b.total),
+      returnedAmount,
+      hasReturns: purchaseIdsWithReturns.has(b.id),
+      notes: b.notes,
+      items: (itemsByPurchase.get(b.id) ?? []).map((it) => ({
+        id: it.id,
+        itemId: it.itemId,
+        itemName: it.itemName,
+        unit: it.unit,
+        quantity: it.quantity,
+        returnedQuantity: returnedQtyByPurchaseItem.get(it.id) ?? 0,
+        unitCost: num2(it.unitCost),
+        lineTotal: num2(it.lineTotal)
+      }))
+    };
+  });
+}
+async function createPurchaseReturn(ownerId, input) {
+  if (input.items.length === 0) throw new Error("Select at least one item to return.");
+  const returnId = crypto3.randomUUID();
+  const returnedAt = input.returnedAt || todayISO();
+  return await runTx(async (tx) => {
+    const [purchase] = await tx.select().from(purchaseBills).where(and4(eq6(purchaseBills.id, input.purchaseId), eq6(purchaseBills.ownerId, ownerId))).for("update").limit(1);
+    if (!purchase) throw new Error("Purchase bill not found.");
+    if (returnedAt < purchase.purchasedAt) {
+      throw new Error("Return date cannot be before the original purchase bill.");
+    }
+    const originalItems = await tx.select().from(purchaseItems).where(and4(eq6(purchaseItems.purchaseId, purchase.id), eq6(purchaseItems.ownerId, ownerId)));
+    const priorReturns = await tx.select({ id: purchaseReturns.id, total: purchaseReturns.total }).from(purchaseReturns).where(and4(eq6(purchaseReturns.purchaseId, purchase.id), eq6(purchaseReturns.ownerId, ownerId)));
+    const priorReturnItems = priorReturns.length > 0 ? await tx.select({
+      purchaseItemId: purchaseReturnItems.purchaseItemId,
+      quantity: purchaseReturnItems.quantity
+    }).from(purchaseReturnItems).where(
+      and4(
+        eq6(purchaseReturnItems.ownerId, ownerId),
+        inArray2(
+          purchaseReturnItems.returnId,
+          priorReturns.map((row) => row.id)
+        )
+      )
+    ) : [];
+    const returnedQtyByPurchaseItem = /* @__PURE__ */ new Map();
+    for (const returned of priorReturnItems) {
+      returnedQtyByPurchaseItem.set(
+        returned.purchaseItemId,
+        (returnedQtyByPurchaseItem.get(returned.purchaseItemId) ?? 0) + returned.quantity
+      );
+    }
+    const itemById = new Map(originalItems.map((item) => [item.id, item]));
+    const requestedIds = /* @__PURE__ */ new Set();
+    const selected = input.items.map((requested) => {
+      if (requestedIds.has(requested.purchaseItemId)) {
+        throw new Error("An invoice item can only be selected once per return.");
+      }
+      requestedIds.add(requested.purchaseItemId);
+      const original = itemById.get(requested.purchaseItemId);
+      if (!original) throw new Error("A selected item does not belong to this purchase bill.");
+      if (!original.itemId) {
+        throw new Error(`"${original.itemName}" is no longer linked to inventory and cannot be returned.`);
+      }
+      const quantity = Math.floor(Number(requested.quantity) || 0);
+      const remaining = original.quantity - (returnedQtyByPurchaseItem.get(original.id) ?? 0);
+      if (quantity <= 0 || quantity > remaining) {
+        throw new Error(
+          `Return quantity for "${original.itemName}" must be between 1 and ${Math.max(0, remaining)}.`
+        );
+      }
+      return { original, quantity, unitCost: num2(original.unitCost) };
+    });
+    const returnedGross = round2(
+      selected.reduce((sum, line) => sum + line.quantity * line.unitCost, 0)
+    );
+    const subtotal = num2(purchase.subtotal);
+    const purchaseTotal = num2(purchase.total);
+    const alreadyReturned = round2(priorReturns.reduce((sum, row) => sum + num2(row.total), 0));
+    const returnTotal = subtotal > 0 ? Math.min(
+      round2(Math.max(0, purchaseTotal - alreadyReturned)),
+      round2(returnedGross * purchaseTotal / subtotal)
+    ) : 0;
+    let remainingReturnTotal = returnTotal;
+    let remainingGross = returnedGross;
+    const lineTotals = selected.map((line, index2) => {
+      if (index2 === selected.length - 1) return remainingReturnTotal;
+      const gross = line.quantity * line.unitCost;
+      const amount = remainingGross > 0 ? Math.min(remainingReturnTotal, round2(remainingReturnTotal * gross / remainingGross)) : 0;
+      remainingReturnTotal = round2(remainingReturnTotal - amount);
+      remainingGross = round2(remainingGross - gross);
+      return amount;
+    });
+    const qtyDeltas = /* @__PURE__ */ new Map();
+    for (const { original, quantity } of selected) {
+      const itemId = original.itemId;
+      qtyDeltas.set(itemId, (qtyDeltas.get(itemId) ?? 0) - quantity);
+    }
+    await lockCatalogAndAdjustStockWith(tx, ownerId, qtyDeltas, {
+      allowInactive: true,
+      enforceNonNegativeOnDeduct: true
+    });
+    const returnRows = await tx.select({ returnNo: purchaseReturns.returnNo }).from(purchaseReturns).where(eq6(purchaseReturns.ownerId, ownerId));
+    const returnNo = allocateNextFormattedCode(
+      returnRows.map((row) => row.returnNo),
+      "PR",
+      4
+    );
+    const refundMethod = purchase.paymentMethod === "credit" ? "credit" : purchase.paymentMethod === "bank" ? "bank" : "cash";
+    await tx.insert(purchaseReturns).values({
+      id: returnId,
+      ownerId,
+      returnNo,
+      purchaseId: purchase.id,
+      supplierName: purchase.supplierName,
+      returnedAt,
+      refundMethod,
+      total: str2(returnTotal),
+      notes: `Return against ${purchase.purchaseNo}`
+    });
+    await tx.insert(purchaseReturnItems).values(
+      selected.map(({ original, quantity }, index2) => ({
+        ownerId,
+        returnId,
+        purchaseItemId: original.id,
+        itemId: original.itemId,
+        itemName: original.itemName,
+        unit: original.unit,
+        quantity,
+        unitCost: str2(num2(original.unitCost)),
+        lineTotal: str2(lineTotals[index2] ?? 0)
+      }))
+    );
+    await postPurchaseReturn(
+      ownerId,
+      {
+        id: returnId,
+        returnNo,
+        purchaseId: purchase.id,
+        purchaseNo: purchase.purchaseNo,
+        supplierName: purchase.supplierName,
+        total: returnTotal,
+        returnedAt,
+        refundMethod
+      },
+      tx
+    );
+    return {
+      id: returnId,
+      returnNo,
+      purchaseId: purchase.id,
+      purchaseNo: purchase.purchaseNo,
+      supplierName: purchase.supplierName,
+      returnedAt,
+      refundMethod,
+      total: returnTotal,
+      items: selected.map(({ original, quantity }, index2) => ({
+        purchaseItemId: original.id,
+        itemName: original.itemName,
+        quantity,
+        lineTotal: lineTotals[index2] ?? 0
+      }))
+    };
+  }, ownerId);
+}
+async function listPurchaseReturns(ownerId) {
+  const [returnRows, purchaseRows, returnItemRows] = await Promise.all([
+    db.select().from(purchaseReturns).where(eq6(purchaseReturns.ownerId, ownerId)).orderBy(desc3(purchaseReturns.returnedAt), desc3(purchaseReturns.createdAt)),
+    db.select({ id: purchaseBills.id, purchaseNo: purchaseBills.purchaseNo }).from(purchaseBills).where(eq6(purchaseBills.ownerId, ownerId)),
+    db.select({
+      returnId: purchaseReturnItems.returnId,
+      itemName: purchaseReturnItems.itemName,
+      unit: purchaseReturnItems.unit,
+      quantity: purchaseReturnItems.quantity
+    }).from(purchaseReturnItems).where(eq6(purchaseReturnItems.ownerId, ownerId))
+  ]);
+  const purchaseNoById = new Map(purchaseRows.map((purchase) => [purchase.id, purchase.purchaseNo]));
+  const itemsByReturnId = /* @__PURE__ */ new Map();
+  for (const item of returnItemRows) {
+    const items = itemsByReturnId.get(item.returnId) ?? [];
+    items.push(item);
+    itemsByReturnId.set(item.returnId, items);
+  }
+  return returnRows.map((returned) => ({
+    id: returned.id,
+    returnNo: returned.returnNo,
+    purchaseId: returned.purchaseId,
+    purchaseNo: purchaseNoById.get(returned.purchaseId) ?? "",
+    supplierName: returned.supplierName,
+    returnedAt: returned.returnedAt,
+    purchasedAt: returned.returnedAt,
+    refundMethod: returned.refundMethod,
+    total: num2(returned.total),
+    subtotal: num2(returned.total),
+    entryKind: "return",
+    notes: returned.notes,
+    items: itemsByReturnId.get(returned.id) ?? []
   }));
 }
 async function createSalesBill(ownerId, input) {
@@ -7616,9 +8042,9 @@ async function createSalesReturn(ownerId, input) {
     await lockCatalogAndAdjustStockWith(tx, ownerId, qtyDeltas, { allowInactive: true });
     const returnRows = await tx.select({ returnNo: salesReturns.returnNo }).from(salesReturns).where(eq6(salesReturns.ownerId, ownerId));
     const returnNo = allocateNextFormattedCode(
-      returnRows.map((row) => row.returnNo),
-      "RET",
-      4
+      returnRows.map((row) => row.returnNo.replace(/^RET[-_]?/i, "SR-")),
+      "SR",
+      3
     );
     const refundMethod = sale.paymentMethod === "credit" ? "credit" : sale.paymentMethod === "bank" ? "bank" : "cash";
     await tx.insert(salesReturns).values({
@@ -7630,7 +8056,7 @@ async function createSalesReturn(ownerId, input) {
       returnedAt,
       refundMethod,
       total: str2(returnTotal),
-      notes: `Return against ${sale.salesNo}`
+      notes: input.notes?.trim() || `Return against ${sale.salesNo}`
     });
     await tx.insert(salesReturnItems).values(
       selected.map(({ original, quantity }, index2) => ({
@@ -7735,11 +8161,23 @@ async function listSalesBills(ownerId) {
   });
 }
 async function listSalesReturns(ownerId) {
-  const [returnRows, saleRows] = await Promise.all([
+  const [returnRows, saleRows, returnItemRows] = await Promise.all([
     db.select().from(salesReturns).where(eq6(salesReturns.ownerId, ownerId)).orderBy(desc3(salesReturns.returnedAt), desc3(salesReturns.createdAt)),
-    db.select({ id: salesBills.id, salesNo: salesBills.salesNo }).from(salesBills).where(eq6(salesBills.ownerId, ownerId))
+    db.select({ id: salesBills.id, salesNo: salesBills.salesNo }).from(salesBills).where(eq6(salesBills.ownerId, ownerId)),
+    db.select({
+      returnId: salesReturnItems.returnId,
+      itemName: salesReturnItems.itemName,
+      unit: salesReturnItems.unit,
+      quantity: salesReturnItems.quantity
+    }).from(salesReturnItems).where(eq6(salesReturnItems.ownerId, ownerId))
   ]);
   const salesNoById = new Map(saleRows.map((sale) => [sale.id, sale.salesNo]));
+  const itemsByReturnId = /* @__PURE__ */ new Map();
+  for (const item of returnItemRows) {
+    const items = itemsByReturnId.get(item.returnId) ?? [];
+    items.push(item);
+    itemsByReturnId.set(item.returnId, items);
+  }
   return returnRows.map((returned) => ({
     id: returned.id,
     returnNo: returned.returnNo,
@@ -7752,7 +8190,8 @@ async function listSalesReturns(ownerId) {
     total: num2(returned.total),
     subtotal: num2(returned.total),
     entryKind: "return",
-    notes: returned.notes
+    notes: returned.notes,
+    items: itemsByReturnId.get(returned.id) ?? []
   }));
 }
 async function deleteSalesBill(ownerId, salesId) {
@@ -7949,11 +8388,22 @@ function extractPatientRows(raw) {
 }
 function computeSupplierDueSummary(purchaseRows) {
   const list = Array.isArray(purchaseRows) ? purchaseRows : [];
-  let dueTotal = 0;
-  let unpaidCount = 0;
+  const dueBySupplier = /* @__PURE__ */ new Map();
   for (const raw of list) {
     if (!raw || typeof raw !== "object") continue;
     const row = raw;
+    const partyKey = String(row.supplierName ?? "").trim().toLowerCase() || "unknown";
+    const kind = String(row.entryKind ?? row.type ?? "purchase").toLowerCase();
+    if (kind.includes("return")) {
+      if (String(row.refundMethod ?? "").toLowerCase() === "credit") {
+        const returned = Math.max(0, Number(row.total ?? row.subtotal ?? 0) || 0);
+        dueBySupplier.set(
+          partyKey,
+          roundMoney((dueBySupplier.get(partyKey) ?? 0) - returned)
+        );
+      }
+      continue;
+    }
     const explicitDue = row.due ?? row.balanceDue ?? row.dueAmount ?? row.amountDue ?? row.payable ?? null;
     let itemDue = 0;
     if (explicitDue !== null && explicitDue !== void 0 && explicitDue !== "") {
@@ -7965,15 +8415,15 @@ function computeSupplierDueSummary(purchaseRows) {
       ) || 0;
       itemDue = Math.max(0, total - paid);
     }
-    const roundedDue = roundMoney(itemDue);
-    if (roundedDue > 0) {
-      dueTotal = roundMoney(dueTotal + roundedDue);
-      unpaidCount += 1;
-    }
+    dueBySupplier.set(
+      partyKey,
+      roundMoney((dueBySupplier.get(partyKey) ?? 0) + roundMoney(itemDue))
+    );
   }
+  const positiveDues = [...dueBySupplier.values()].map((due) => Math.max(0, due));
   return {
-    suppliersDueTotal: dueTotal,
-    unpaidSupplierCount: unpaidCount
+    suppliersDueTotal: roundMoney(positiveDues.reduce((sum, due) => sum + due, 0)),
+    unpaidSupplierCount: positiveDues.filter((due) => due > 0).length
   };
 }
 function computeClosingStockSummary(itemRows) {
@@ -8047,7 +8497,7 @@ function buildFinancialStatements(params) {
     computedClosingStockAtCost = roundMoney(computedClosingStockAtCost + liveQty * buyRate);
   }
   let grossPurchases = 0;
-  let purchaseReturns = 0;
+  let purchaseReturns2 = 0;
   let purchaseDiscounts = 0;
   let directExpenses = 0;
   const directExpenseMap = /* @__PURE__ */ new Map();
@@ -8058,8 +8508,8 @@ function buildFinancialStatements(params) {
     const disc = roundMoney(Number(p.discount ?? 0) || 0);
     const freight = roundMoney(Number(p.freightIn ?? p.directExpense ?? 0) || 0);
     if (kind.includes("return")) {
-      purchaseReturns = roundMoney(
-        purchaseReturns + (sub > 0 ? sub : Math.abs(Number(p.total) || 0))
+      purchaseReturns2 = roundMoney(
+        purchaseReturns2 + (sub > 0 ? sub : Math.abs(Number(p.total) || 0))
       );
     } else {
       grossPurchases = roundMoney(grossPurchases + sub);
@@ -8140,7 +8590,7 @@ function buildFinancialStatements(params) {
   const netPurchases = roundMoney(
     Math.max(
       0,
-      grossPurchases - purchaseReturns - purchaseDiscounts - drawingsAtCost - freeSamplesAtCost
+      grossPurchases - purchaseReturns2 - purchaseDiscounts - drawingsAtCost - freeSamplesAtCost
     )
   );
   const cogs = roundMoney(openingStock + netPurchases + directExpenses - closingStock);
@@ -8231,7 +8681,7 @@ function buildFinancialStatements(params) {
       netSales,
       openingStock,
       grossPurchases,
-      purchaseReturns,
+      purchaseReturns: purchaseReturns2,
       purchaseDiscounts,
       drawingsAtCost,
       freeSamplesAtCost,
@@ -9634,11 +10084,12 @@ var expensesRouter = router({
   create: activeMemberProcedure.input(
     z.object({
       spentAt: isoDate,
-      category: z.string().trim().min(1).max(60),
+      category: z.string().trim().min(1).max(100),
       description: z.string().trim().max(300).nullable().optional(),
       amount: positiveMoney,
       paidFrom: z.enum(["cash", "bank", "credit"]).optional(),
       settlementType: z.enum(["payment", "credit"]).optional(),
+      expenseLedgerId: z.uuid().nullable().optional(),
       liabilityLedgerId: z.uuid().nullable().optional(),
       payeeLedgerId: z.uuid().nullable().optional(),
       payeeName: z.string().trim().max(120).nullable().optional(),
@@ -9973,6 +10424,34 @@ var salesPurchaseRouter = router({
     );
   }),
   listPurchases: protectedProcedure.query(({ ctx }) => listPurchaseBills(ctx.clinicOwnerId)),
+  listPurchaseReturns: protectedProcedure.query(
+    ({ ctx }) => listPurchaseReturns(ctx.clinicOwnerId)
+  ),
+  createPurchaseReturn: activeMemberProcedure.input(
+    z.object({
+      purchaseId: z.uuid(),
+      returnedAt: isoDate.optional(),
+      items: z.array(
+        z.object({
+          purchaseItemId: z.uuid(),
+          quantity: z.number().int().min(1).max(1e6)
+        })
+      ).min(1, "Select at least one item to return."),
+      idempotencyKey: idempotencyKeySchema
+    })
+  ).mutation(
+    async ({ ctx, input }) => await runIdempotent(
+      `salesPurchase.createPurchaseReturn:${ctx.clinicOwnerId}:${input.purchaseId}`,
+      input.idempotencyKey,
+      async () => {
+        try {
+          return await createPurchaseReturn(ctx.clinicOwnerId, input);
+        } catch (e) {
+          throw mapMutationError(e, "Could not record purchase return.");
+        }
+      }
+    )
+  ),
   createPurchase: activeMemberProcedure.input(
     z.object({
       supplierName: z.string().trim().min(2, "Enter supplier name").max(140),
@@ -10258,10 +10737,14 @@ var salesPurchaseRouter = router({
     );
   }),
   listSales: protectedProcedure.query(({ ctx }) => listSalesBills(ctx.clinicOwnerId)),
+  listSalesReturns: protectedProcedure.query(
+    ({ ctx }) => listSalesReturns(ctx.clinicOwnerId)
+  ),
   createSalesReturn: activeMemberProcedure.input(
     z.object({
       salesId: z.uuid(),
       returnedAt: isoDate.optional(),
+      notes: z.string().trim().max(1e3).nullable().optional(),
       items: z.array(
         z.object({
           salesItemId: z.uuid(),
@@ -10414,6 +10897,7 @@ var accountingRouter = router({
       saleRowsResult,
       salesReturnRowsResult,
       purchaseRowsResult,
+      purchaseReturnRowsResult,
       itemRowsResult
     ] = await Promise.all([
       accountingOverview(ctx.clinicOwnerId),
@@ -10421,6 +10905,7 @@ var accountingRouter = router({
       typeof listSalesBills === "function" ? listSalesBills(ctx.clinicOwnerId).catch(() => []) : Promise.resolve([]),
       typeof listSalesReturns === "function" ? listSalesReturns(ctx.clinicOwnerId).catch(() => []) : Promise.resolve([]),
       typeof listPurchaseBills === "function" ? listPurchaseBills(ctx.clinicOwnerId).catch(() => []) : Promise.resolve([]),
+      typeof listPurchaseReturns === "function" ? listPurchaseReturns(ctx.clinicOwnerId).catch(() => []) : Promise.resolve([]),
       typeof listTradeItems === "function" ? listTradeItems(ctx.clinicOwnerId).catch(() => []) : Promise.resolve([])
     ]);
     const clinicSalesTotal = (Array.isArray(billRowsResult) ? billRowsResult : []).reduce((sum, b) => sum + roundMoney(Number(b?.total ?? 0)), 0);
@@ -10428,7 +10913,10 @@ var accountingRouter = router({
     const stockSalesReturns = (Array.isArray(salesReturnRowsResult) ? salesReturnRowsResult : []).reduce((sum, returned) => sum + roundMoney(Number(returned?.total ?? 0)), 0);
     const stockSalesTotal = roundMoney(Math.max(0, stockSalesGross - stockSalesReturns));
     const combinedSalesTotal = roundMoney(clinicSalesTotal + stockSalesTotal);
-    const { suppliersDueTotal, unpaidSupplierCount } = computeSupplierDueSummary(purchaseRowsResult);
+    const { suppliersDueTotal, unpaidSupplierCount } = computeSupplierDueSummary([
+      ...Array.isArray(purchaseRowsResult) ? purchaseRowsResult : [],
+      ...Array.isArray(purchaseReturnRowsResult) ? purchaseReturnRowsResult : []
+    ]);
     const { closingStockValue, closingStockUnits } = computeClosingStockSummary(itemRowsResult);
     const baseObj = overviewData && typeof overviewData === "object" ? overviewData : {};
     const basePayable = roundMoney(
@@ -10458,11 +10946,21 @@ var accountingRouter = router({
   ).query(async ({ ctx, input }) => {
     const fromDate = input?.fromDate ?? "2026-04-13";
     const toDate = input?.toDate ?? (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-    const [trialRows, journalRows, itemRows, purchaseRows, salesRows, salesReturnRows, expenseRows] = await Promise.all([
+    const [
+      trialRows,
+      journalRows,
+      itemRows,
+      purchaseRows,
+      purchaseReturnRows,
+      salesRows,
+      salesReturnRows,
+      expenseRows
+    ] = await Promise.all([
       trialBalance(ctx.clinicOwnerId).catch(() => []),
       journal(ctx.clinicOwnerId, 500).catch(() => []),
       listTradeItems(ctx.clinicOwnerId).catch(() => []),
       listPurchaseBills(ctx.clinicOwnerId).catch(() => []),
+      listPurchaseReturns(ctx.clinicOwnerId).catch(() => []),
       listSalesBills(ctx.clinicOwnerId).catch(() => []),
       typeof listSalesReturns === "function" ? listSalesReturns(ctx.clinicOwnerId).catch(() => []) : Promise.resolve([]),
       listExpenses(ctx.clinicOwnerId, fromDate, toDate).catch(() => [])
@@ -10473,7 +10971,7 @@ var accountingRouter = router({
       trialRows,
       journalRows,
       itemRows,
-      purchaseRows,
+      purchaseRows: [...purchaseRows, ...purchaseReturnRows],
       salesRows: [...salesRows, ...salesReturnRows],
       expenseRows,
       closingStockOverride: input?.closingStockOverride
@@ -10493,11 +10991,21 @@ var accountingRouter = router({
   ).query(async ({ ctx, input }) => {
     const fromDate = input?.fromDate ?? "2026-04-13";
     const toDate = input?.asOfDate ?? (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-    const [trialRows, journalRows, itemRows, purchaseRows, salesRows, salesReturnRows, expenseRows] = await Promise.all([
+    const [
+      trialRows,
+      journalRows,
+      itemRows,
+      purchaseRows,
+      purchaseReturnRows,
+      salesRows,
+      salesReturnRows,
+      expenseRows
+    ] = await Promise.all([
       trialBalance(ctx.clinicOwnerId).catch(() => []),
       journal(ctx.clinicOwnerId, 500).catch(() => []),
       listTradeItems(ctx.clinicOwnerId).catch(() => []),
       listPurchaseBills(ctx.clinicOwnerId).catch(() => []),
+      listPurchaseReturns(ctx.clinicOwnerId).catch(() => []),
       listSalesBills(ctx.clinicOwnerId).catch(() => []),
       typeof listSalesReturns === "function" ? listSalesReturns(ctx.clinicOwnerId).catch(() => []) : Promise.resolve([]),
       listExpenses(ctx.clinicOwnerId, fromDate, toDate).catch(() => [])
@@ -10508,7 +11016,7 @@ var accountingRouter = router({
       trialRows,
       journalRows,
       itemRows,
-      purchaseRows,
+      purchaseRows: [...purchaseRows, ...purchaseReturnRows],
       salesRows: [...salesRows, ...salesReturnRows],
       expenseRows,
       closingStockOverride: input?.closingStockOverride
@@ -10555,6 +11063,13 @@ var accountingRouter = router({
         }
       }
     );
+  }),
+  setLedgerBlocked: accountingEditorProcedure.input(z.object({ ledgerId: z.uuid(), isBlocked: z.boolean() })).mutation(async ({ ctx, input }) => {
+    try {
+      return await setLedgerBlocked(ctx.clinicOwnerId, input.ledgerId, input.isBlocked);
+    } catch (e) {
+      throw mapMutationError(e, "Could not update ledger status.");
+    }
   }),
   createLiability: activeMemberProcedure.input(
     z.object({

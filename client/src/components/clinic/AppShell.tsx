@@ -467,8 +467,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   );
 
   function isNavActive(id: NavTabId, href: string) {
-    if (id === "sales") return path === "/sales";
-    if (id === "purchase") return path === "/purchase";
+    if (id === "sales") return path === "/sales" || path === "/sales-return";
+    if (id === "purchase") return path === "/purchase" || path === "/purchase-return";
     if (id === "clinic") {
       return (
         path === "/clinic" ||

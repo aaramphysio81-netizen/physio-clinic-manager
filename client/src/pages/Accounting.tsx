@@ -137,9 +137,14 @@ type Balance = {
   group: string | null;
   isCashBank: boolean;
   isSystem: boolean;
+  isBlocked: boolean;
   debit: number;
   credit: number;
   balance: number;
+};
+
+type LedgerPickerOption = Pick<Balance, "id" | "code" | "name" | "type" | "group"> & {
+  balance?: number;
 };
 
 type PurchaseRecord = {
@@ -164,6 +169,7 @@ type PurchaseRecord = {
   amountDue?: number | string | null;
   pendingAmount?: number | string | null;
   remainingAmount?: number | string | null;
+  purchasedAt?: string | Date | null;
   total?: number | string | null;
   totalAmount?: number | string | null;
   grandTotal?: number | string | null;
@@ -176,6 +182,17 @@ type PurchaseRecord = {
   billDate?: string | Date | null;
   date?: string | Date | null;
   createdAt?: string | Date | null;
+};
+
+type PurchaseReturnRecord = {
+  id: string;
+  returnNo: string;
+  purchaseNo?: string | null;
+  supplierName?: string | null;
+  returnedAt?: string | Date | null;
+  refundMethod?: string | null;
+  total?: number | string | null;
+  notes?: string | null;
 };
 
 type StockCatalogItem = {
@@ -209,6 +226,18 @@ type SalesPurchaseRouterShape = {
       opts?: AccountingQueryOpts,
     ) => {
       data?: unknown;
+      isLoading?: boolean;
+      error?: { message: string } | null;
+      refetch?: () => void;
+    };
+  };
+  listPurchaseReturns?: {
+    invalidate?: () => Promise<unknown> | void;
+    useQuery?: (
+      input?: undefined,
+      opts?: AccountingQueryOpts,
+    ) => {
+      data?: PurchaseReturnRecord[];
       isLoading?: boolean;
       error?: { message: string } | null;
       refetch?: () => void;
@@ -334,7 +363,7 @@ function isReceivableLedger(b: Balance): boolean {
   );
 }
 
-function isPurchaseLedgerEntry(b: Balance): boolean {
+function isPurchaseLedgerEntry(b: Pick<Balance, "code" | "name" | "group">): boolean {
   const code = String(b.code ?? "").trim().toUpperCase();
   const name = String(b.name ?? "").trim().toLowerCase();
   const group = String(b.group ?? "").trim().toLowerCase();
@@ -361,17 +390,27 @@ function isPurchaseExpenseRecord(expense: {
 
 function resolveExpenseVoucherAccount(
   category: string | null | undefined,
-  balances: Balance[],
+  balances: LedgerPickerOption[],
+  expenseLedgerId?: string | null,
 ): { code?: string; account: string } {
   const cleanCategory = String(category ?? "").trim();
   const lowerCategory = cleanCategory.toLowerCase();
+
+  const selectedExpenseLedger = expenseLedgerId
+    ? balances.find((b) => b.id === expenseLedgerId && b.type === "expense")
+    : undefined;
+  if (selectedExpenseLedger) {
+    return { code: selectedExpenseLedger.code, account: selectedExpenseLedger.name };
+  }
 
   const isPurchase = /\b(purchase|purchases|stock|inventory|cogs|cost of goods)\b/.test(
     lowerCategory,
   );
 
   if (isPurchase) {
-    const purchaseLedger = balances.find((b) => isPurchaseLedgerEntry(b));
+    const purchaseLedger = balances.find(
+      (b) => b.type === "expense" && isPurchaseLedgerEntry(b),
+    );
     if (purchaseLedger) {
       return { code: purchaseLedger.code, account: purchaseLedger.name };
     }
@@ -380,7 +419,7 @@ function resolveExpenseVoucherAccount(
 
   if (cleanCategory) {
     const matchedLedger = balances.find(
-      (b) => b.name.trim().toLowerCase() === lowerCategory,
+      (b) => b.type === "expense" && b.name.trim().toLowerCase() === lowerCategory,
     );
     if (matchedLedger) {
       return { code: matchedLedger.code, account: matchedLedger.name };
@@ -1046,7 +1085,15 @@ export default function Accounting() {
   });
   const billsQuery = trpc.bills.list.useQuery(undefined, STANDARD_QUERY_OPTIONS);
   const salesQuery = trpc.salesPurchase.listSales.useQuery(undefined, STANDARD_QUERY_OPTIONS);
+  const salesReturnsQuery = trpc.salesPurchase.listSalesReturns.useQuery(
+    undefined,
+    STANDARD_QUERY_OPTIONS,
+  );
   const purchasesQuery = spRouter.listPurchases?.useQuery?.(undefined, STANDARD_QUERY_OPTIONS);
+  const purchaseReturnsQuery = spRouter.listPurchaseReturns?.useQuery?.(
+    undefined,
+    STANDARD_QUERY_OPTIONS,
+  );
   const stockItemsQuery = spRouter.listItems?.useQuery?.(undefined, STANDARD_QUERY_OPTIONS);
 
   const currency = settings.data?.currency ?? "NPR";
@@ -1186,6 +1233,17 @@ export default function Accounting() {
   const purchasesList = useMemo(
     () => extractPurchaseArray(purchasesQuery?.data),
     [purchasesQuery?.data],
+  );
+  const purchasesForFiscalYear = useMemo(
+    () =>
+      purchasesList.filter((purchase) =>
+        matchesDateFiscalYear(
+          purchase.purchasedAt ?? purchase.billDate ?? purchase.date ?? purchase.createdAt,
+          fiscalYear,
+          hasManualFySelection,
+        ),
+      ),
+    [purchasesList, fiscalYear, hasManualFySelection],
   );
 
   const stockItemsList = useMemo(
@@ -1402,6 +1460,29 @@ export default function Accounting() {
     };
   }, [o?.salesRows, salesQuery.data, fiscalYear, hasManualFySelection]);
 
+  const totalSalesReturns = useMemo(
+    () =>
+      roundMoney(
+        (salesReturnsQuery.data ?? [])
+          .filter((returned) =>
+            matchesDateFiscalYear(returned.returnedAt, fiscalYear, hasManualFySelection),
+          )
+          .reduce((sum, returned) => sum + Number(returned.total ?? 0), 0),
+      ),
+    [salesReturnsQuery.data, fiscalYear, hasManualFySelection],
+  );
+  const totalPurchaseReturns = useMemo(
+    () =>
+      roundMoney(
+        (purchaseReturnsQuery?.data ?? [])
+          .filter((returned) =>
+            matchesDateFiscalYear(returned.returnedAt, fiscalYear, hasManualFySelection),
+          )
+          .reduce((sum, returned) => sum + Math.max(0, parseNumeric(returned.total)), 0),
+      ),
+    [purchaseReturnsQuery?.data, fiscalYear, hasManualFySelection],
+  );
+
   const filteredExpenses = useMemo(() => {
     const list = (o?.expenseList ?? []).filter((e) => !isPurchaseExpenseRecord(e));
     if (fiscalYear === "ALL" || !hasManualFySelection) return list;
@@ -1444,9 +1525,9 @@ export default function Accounting() {
       }
     }
 
-    const salesAmount = roundMoney(
-      totalCombinedSales > 0 ? totalCombinedSales : incomeLedgerTotal,
-    );
+    const grossSalesAmount =
+      totalCombinedSales > 0 ? totalCombinedSales : incomeLedgerTotal + totalSalesReturns;
+    const salesAmount = roundMoney(grossSalesAmount - totalSalesReturns);
 
     let openingStockFromItems = 0;
     for (const sItem of stockItemsList) {
@@ -1473,7 +1554,7 @@ export default function Accounting() {
     );
 
     const purchasesFromBills = roundMoney(
-      purchasesList.reduce((sum, p) => {
+      purchasesForFiscalYear.reduce((sum, p) => {
         const val =
           p.totalAmount ??
           p.grandTotal ??
@@ -1484,15 +1565,26 @@ export default function Accounting() {
         return sum + Math.max(0, parseNumeric(val));
       }, 0),
     );
+    const grossPurchasesValue = roundMoney(
+      purchasesFromBills > 0 ? purchasesFromBills : purchaseFromLedger + totalPurchaseReturns,
+    );
     const purchasesValue = roundMoney(
-      purchasesFromBills > 0 ? purchasesFromBills : purchaseFromLedger,
+      Math.max(0, grossPurchasesValue - totalPurchaseReturns),
     );
 
     const grossProfitLoss = roundMoney(
       salesAmount + closingStockAmount - openingStockValue - purchasesValue,
     );
     return roundMoney(grossProfitLoss - operatingExpenseTotal);
-  }, [o?.balances, totalCombinedSales, closingStockAmount, stockItemsList, purchasesList]);
+  }, [
+    o?.balances,
+    totalCombinedSales,
+    totalSalesReturns,
+    totalPurchaseReturns,
+    closingStockAmount,
+    stockItemsList,
+    purchasesForFiscalYear,
+  ]);
 
   const filteredCashMovements = useMemo(() => {
     const list = o?.cashBankMovements ?? [];
@@ -1708,11 +1800,14 @@ export default function Accounting() {
         });
       }
     }
-    return [...byId.values()];
+    const blockedLedgerIds = new Set(
+      o.balances.filter((ledger) => ledger.isBlocked).map((ledger) => ledger.id),
+    );
+    return [...byId.values()].filter((ledger) => !blockedLedgerIds.has(ledger.ledgerId));
   }, [o]);
 
   const liabilityLedgers = useMemo(
-    () => ((o?.balances ?? []) as Balance[]).filter((b) => b.type === "liability"),
+    () => ((o?.balances ?? []) as Balance[]).filter((b) => b.type === "liability" && !b.isBlocked),
     [o?.balances],
   );
 
@@ -1740,7 +1835,15 @@ export default function Accounting() {
     activeFiscalYear === "ALL" ? "All Fiscal Years" : `FY ${activeFiscalYear} BS`;
 
   return (
-    <div className="space-y-4">
+    <div className="accounting-compact space-y-4">
+      <style>{`
+        .accounting-compact .text-2xl { font-size: 1.25rem; line-height: 1.75rem; }
+        .accounting-compact .text-xl { font-size: 1.125rem; line-height: 1.5rem; }
+        .accounting-compact .text-lg { font-size: 1rem; line-height: 1.5rem; }
+        .accounting-compact .text-base { font-size: 0.875rem; line-height: 1.25rem; }
+        .accounting-compact .text-sm { font-size: 0.8125rem; line-height: 1.125rem; }
+        .accounting-compact .text-xs { font-size: 0.6875rem; line-height: 1rem; }
+      `}</style>
       <PageHeader
         eyebrow="Accounting department"
         title="Accounts"
@@ -1792,7 +1895,7 @@ export default function Accounting() {
         </div>
       )}
 
-      <div className="no-scrollbar -mx-1 flex gap-1.5 overflow-x-auto border-b border-border/75 px-1 pb-2.5">
+      <div className="no-scrollbar sticky top-14 z-20 -mx-1 flex gap-1.5 overflow-x-auto border-b border-border/75 bg-background/95 px-1 pb-2.5 backdrop-blur">
         {TABS.map((t) => {
           const Icon = t.icon;
           const active = tab === t.key;
@@ -1950,7 +2053,9 @@ export default function Accounting() {
         <ProfitAndLossTab
           balances={o.balances as Balance[]}
           salesTotal={totalCombinedSales}
-          purchasesList={purchasesList}
+          salesReturnsTotal={totalSalesReturns}
+          purchasesList={purchasesForFiscalYear}
+          purchaseReturnsTotal={totalPurchaseReturns}
           stockItems={stockItemsList}
           actualClosingStock={actualStockSummary}
           closingStockBalance={closingStockAmount}
@@ -2583,6 +2688,7 @@ export default function Accounting() {
           currency={currency}
           balances={o.balances as Balance[]}
           liabilityLedgers={liabilityLedgers}
+          onLedgerCreated={refresh}
           onClose={() => setAddExpense(false)}
           onDone={(voucher) => {
             setExpenseBanner(null);
@@ -3175,6 +3281,7 @@ export function ChartOfAccountsSection() {
   const [addLedgerModal, setAddLedgerModal] = useState<StandardLedgerType | "other" | null>(null);
   const [statementId, setStatementId] = useState<string | null>(null);
   const [voucherToPrint, setVoucherToPrint] = useState<PrintableVoucher | null>(null);
+  const [ledgerStatusError, setLedgerStatusError] = useState<string | null>(null);
 
   const balances = (overview.data?.balances ?? []) as Balance[];
 
@@ -3228,6 +3335,14 @@ export function ChartOfAccountsSection() {
     ]);
   }, [utils]);
 
+  const setLedgerBlocked = trpc.accounting.setLedgerBlocked.useMutation({
+    onSuccess: () => {
+      setLedgerStatusError(null);
+      refresh();
+    },
+    onError: (error) => setLedgerStatusError(error.message),
+  });
+
   return (
     <>
       <Panel
@@ -3241,6 +3356,11 @@ export function ChartOfAccountsSection() {
           ) : undefined
         }
       >
+        {ledgerStatusError && (
+          <p role="alert" className="mb-3 rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">
+            {ledgerStatusError}
+          </p>
+        )}
         {overview.isLoading && <SkeletonList rows={3} />}
         {overview.isError && <ErrorState message={overview.error.message} onRetry={() => overview.refetch()} />}
 
@@ -3276,11 +3396,11 @@ export function ChartOfAccountsSection() {
 
                 <ul className="divide-y divide-border/75">
                   {g.rows.map((b) => (
-                    <li key={b.id}>
+                    <li key={b.id} className="flex items-center gap-1">
                       <button
                         type="button"
                         onClick={() => setStatementId(b.id)}
-                        className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
+                        className="flex min-w-0 flex-1 items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
                       >
                         <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
                         <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
@@ -3294,6 +3414,11 @@ export function ChartOfAccountsSection() {
                             system
                           </span>
                         )}
+                        {b.isBlocked && (
+                          <span className="shrink-0 rounded bg-rose-100 px-1.5 py-0.5 text-[0.62rem] font-semibold text-rose-700">
+                            blocked
+                          </span>
+                        )}
                         <span
                           className={cn(
                             "shrink-0 text-sm font-bold tabular-nums",
@@ -3304,6 +3429,29 @@ export function ChartOfAccountsSection() {
                         </span>
                         <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
                       </button>
+                      {canEditSettings && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={b.isBlocked ? "outline" : "ghost"}
+                          disabled={setLedgerBlocked.isPending}
+                          onClick={() => {
+                            setLedgerStatusError(null);
+                            setLedgerBlocked.mutate({
+                              ledgerId: b.id,
+                              isBlocked: !b.isBlocked,
+                            });
+                          }}
+                          className={cn(
+                            "h-7 shrink-0 rounded-lg px-2 text-[0.68rem]",
+                            b.isBlocked
+                              ? "text-emerald-700 hover:text-emerald-800"
+                              : "text-muted-foreground hover:text-rose-700",
+                          )}
+                        >
+                          {b.isBlocked ? "Unblock" : "Block"}
+                        </Button>
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -3482,7 +3630,9 @@ function VoucherPrintModal({
 function ProfitAndLossTab({
   balances,
   salesTotal = 0,
+  salesReturnsTotal = 0,
   purchasesList = [],
+  purchaseReturnsTotal = 0,
   stockItems = [],
   actualClosingStock = null,
   closingStockBalance = 0,
@@ -3491,7 +3641,9 @@ function ProfitAndLossTab({
 }: {
   balances: Balance[];
   salesTotal?: number;
+  salesReturnsTotal?: number;
   purchasesList?: PurchaseRecord[];
+  purchaseReturnsTotal?: number;
   stockItems?: StockCatalogItem[];
   actualClosingStock?: ActualClosingStockSummary | null;
   closingStockBalance?: number;
@@ -3531,9 +3683,11 @@ function ProfitAndLossTab({
       }
     }
 
-    const salesAmount = roundMoney(
-      Number(salesTotal ?? 0) > 0 ? Number(salesTotal) : incomeLedgerTotal,
-    );
+    const grossSalesAmount =
+      Number(salesTotal ?? 0) > 0
+        ? Number(salesTotal)
+        : incomeLedgerTotal + salesReturnsTotal;
+    const salesAmount = roundMoney(grossSalesAmount - salesReturnsTotal);
 
     let closingStockQty = 0;
     let closingStockValue = 0;
@@ -3591,8 +3745,11 @@ function ProfitAndLossTab({
       }, 0),
     );
 
+    const grossPurchasesValue = roundMoney(
+      purchasesFromBills > 0 ? purchasesFromBills : purchaseFromLedger + purchaseReturnsTotal,
+    );
     const purchasesValue = roundMoney(
-      purchasesFromBills > 0 ? purchasesFromBills : purchaseFromLedger,
+      Math.max(0, grossPurchasesValue - purchaseReturnsTotal),
     );
     const grossProfitLoss = roundMoney(
       salesAmount + closingStockValue - openingStockValue - purchasesValue,
@@ -3605,17 +3762,30 @@ function ProfitAndLossTab({
     return {
       incomeRows,
       operatingExpenseRows,
+      grossSalesAmount,
+      salesReturnsTotal,
       salesAmount,
       closingStockQty,
       closingStockValue,
       openingStockValue,
+      grossPurchasesValue,
+      purchaseReturnsTotal,
       purchasesValue,
       grossProfitLoss,
       totalExpenses,
       netProfitLoss,
       marginPct,
     };
-  }, [balances, salesTotal, purchasesList, stockItems, actualClosingStock, closingStockBalance]);
+  }, [
+    balances,
+    salesTotal,
+    salesReturnsTotal,
+    purchasesList,
+    purchaseReturnsTotal,
+    stockItems,
+    actualClosingStock,
+    closingStockBalance,
+  ]);
 
   const isGrossProfit = pnl.grossProfitLoss >= 0;
   const isNetProfit = pnl.netProfitLoss >= 0;
@@ -3646,7 +3816,7 @@ function ProfitAndLossTab({
             {money(Math.abs(pnl.grossProfitLoss), currency)}
           </p>
           <p className="relative mt-1.5 text-[0.68rem] text-muted-foreground">
-            Sales + Closing Stock − Opening Stock − Purchases · {fiscalYearLabel}
+            Net Sales + Closing Stock − Opening Stock − Net Purchases · {fiscalYearLabel}
           </p>
         </div>
 
@@ -3710,7 +3880,7 @@ function ProfitAndLossTab({
 
       <Panel
         title="Trading Account"
-        hint={`Gross Profit / Loss = Sales + Closing Stock − Opening Stock − Purchases · ${fiscalYearLabel}`}
+        hint={`Gross Profit / Loss = Net Sales + Closing Stock − Opening Stock − Net Purchases · ${fiscalYearLabel}`}
         action={
           <span
             className={cn(
@@ -3727,8 +3897,18 @@ function ProfitAndLossTab({
           <div className="flex items-center justify-between py-1.5">
             <span className="text-muted-foreground">(+) Sales</span>
             <span className="font-semibold tabular-nums text-sky-700">
-              +{money(pnl.salesAmount, currency)}
+              +{money(pnl.grossSalesAmount, currency)}
             </span>
+          </div>
+          <div className="flex items-center justify-between py-1.5">
+            <span className="text-muted-foreground">(−) Sales Returns</span>
+            <span className="font-semibold tabular-nums text-rose-700">
+              −{money(pnl.salesReturnsTotal, currency)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between py-1.5 font-semibold">
+            <span>(=) Net Sales</span>
+            <span className="tabular-nums text-sky-700">{money(pnl.salesAmount, currency)}</span>
           </div>
           <div className="flex items-center justify-between py-1.5">
             <span className="text-muted-foreground">
@@ -3747,6 +3927,18 @@ function ProfitAndLossTab({
           <div className="flex items-center justify-between py-1.5">
             <span className="text-muted-foreground">(−) Purchases (Trading Cost Only)</span>
             <span className="font-semibold tabular-nums text-rose-700">
+              −{money(pnl.grossPurchasesValue, currency)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between py-1.5">
+            <span className="text-muted-foreground">(+) Purchase Returns</span>
+            <span className="font-semibold tabular-nums text-emerald-700">
+              +{money(pnl.purchaseReturnsTotal, currency)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between py-1.5 font-semibold">
+            <span>(=) Net Purchases</span>
+            <span className="tabular-nums text-rose-700">
               −{money(pnl.purchasesValue, currency)}
             </span>
           </div>
@@ -5065,44 +5257,239 @@ function AddLedgerDialog({
   );
 }
 
+function SearchableLedgerPicker({
+  id,
+  value,
+  options,
+  placeholder,
+  searchPlaceholder,
+  createLabel,
+  onChange,
+  onCreate,
+  creating = false,
+}: {
+  id: string;
+  value: string;
+  options: LedgerPickerOption[];
+  placeholder: string;
+  searchPlaceholder: string;
+  createLabel: string;
+  onChange: (ledgerId: string) => void;
+  onCreate: (name: string) => void;
+  creating?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const selected = options.find((option) => option.id === value);
+  const normalizedQuery = query.trim().toLowerCase();
+  const matches = options.filter((option) =>
+    `${option.name} ${option.code}`.toLowerCase().includes(normalizedQuery),
+  );
+  const canCreate = normalizedQuery.length >= 2 && matches.length === 0 && !creating;
+  const optionId = (index: number) => `${id}-option-${index}`;
+
+  const selectOption = (option: LedgerPickerOption) => {
+    onChange(option.id);
+    setOpen(false);
+    setQuery("");
+  };
+
+  const createOption = () => {
+    if (!canCreate) return;
+    setOpen(false);
+    onCreate(query.trim());
+    setQuery("");
+  };
+
+  return (
+    <div
+      className="space-y-1"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setOpen(false);
+        }
+      }}
+    >
+      <Input
+        id={id}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={open}
+        aria-controls={`${id}-listbox`}
+        aria-activedescendant={open && matches[activeIndex] ? optionId(activeIndex) : undefined}
+        autoComplete="off"
+        value={open ? query : selected ? `${selected.name} (${selected.code})` : ""}
+        placeholder={open ? searchPlaceholder : placeholder}
+        onFocus={() => {
+          setQuery("");
+          setActiveIndex(0);
+          setOpen(true);
+        }}
+        onChange={(event) => {
+          setQuery(event.target.value);
+          setActiveIndex(0);
+          setOpen(true);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            setOpen(false);
+            return;
+          }
+          if (event.key === "ArrowDown" && open) {
+            event.preventDefault();
+            setActiveIndex((index) => Math.min(index + 1, Math.max(matches.length - 1, 0)));
+          } else if (event.key === "ArrowUp" && open) {
+            event.preventDefault();
+            setActiveIndex((index) => Math.max(index - 1, 0));
+          } else if (event.key === "Enter" && open) {
+            event.preventDefault();
+            if (matches[activeIndex]) selectOption(matches[activeIndex]);
+            else createOption();
+          }
+        }}
+      />
+      {open && (
+        <div className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+          <div
+            id={`${id}-listbox`}
+            role="listbox"
+            className="max-h-40 overflow-y-auto p-1"
+            aria-label="Matching ledgers"
+          >
+            {matches.length > 0 ? (
+              matches.map((option, index) => (
+                <button
+                  key={option.id}
+                  id={optionId(index)}
+                  type="button"
+                  role="option"
+                  aria-selected={value === option.id}
+                  tabIndex={-1}
+                  onPointerDown={(event) => event.preventDefault()}
+                  onClick={() => selectOption(option)}
+                  className={cn(
+                    "flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
+                    activeIndex === index
+                      ? "bg-secondary text-foreground"
+                      : "text-muted-foreground hover:bg-secondary hover:text-foreground",
+                  )}
+                >
+                  <span className="min-w-0 truncate font-medium">{option.name}</span>
+                  <span className="shrink-0 font-mono text-[0.65rem]">{option.code}</span>
+                </button>
+              ))
+            ) : (
+              <p className="px-2.5 py-2 text-xs text-muted-foreground">No matching ledgers.</p>
+            )}
+          </div>
+          {normalizedQuery && matches.length === 0 && (
+            <button
+              type="button"
+              disabled={!canCreate}
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={createOption}
+              className="flex w-full items-center gap-2 border-t border-border px-2.5 py-2 text-left text-xs font-semibold text-primary hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {creating ? <Loader2 className="size-3.5 animate-spin" /> : <Plus className="size-3.5" />}
+              {creating ? "Creating ledger..." : `Create "${query.trim()}" as ${createLabel}`}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AddExpenseDialog({
   currency,
   balances,
   liabilityLedgers,
+  onLedgerCreated,
   onClose,
   onDone,
 }: {
   currency: string;
   balances: Balance[];
   liabilityLedgers: Balance[];
+  onLedgerCreated: () => void;
   onClose: () => void;
   onDone: (voucher?: PrintableVoucher) => void;
 }) {
   const [spentAt, setSpentAt] = useState(todayISO());
-  const [category, setCategory] = useState<string>(EXPENSE_CATEGORIES[0]);
   const [description, setDescription] = useState("");
   const [amount, setAmount] = useState("");
   const [expenseMode, setExpenseMode] = useState<"payment" | "credit">("payment");
   const [paidFrom, setPaidFrom] = useState<"cash" | "bank">("cash");
+  const [createdExpenseLedgers, setCreatedExpenseLedgers] = useState<LedgerPickerOption[]>([]);
+  const [createdLiabilityLedgers, setCreatedLiabilityLedgers] = useState<LedgerPickerOption[]>([]);
+  const expenseLedgerOptions = useMemo(() => {
+    const byId = new Map<string, LedgerPickerOption>();
+    for (const ledger of balances) {
+      if (ledger.type === "expense" && !ledger.isBlocked) byId.set(ledger.id, ledger);
+    }
+    for (const ledger of createdExpenseLedgers) byId.set(ledger.id, ledger);
+    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [balances, createdExpenseLedgers]);
+  const liabilityOptions = useMemo(() => {
+    const byId = new Map<string, LedgerPickerOption>();
+    for (const ledger of liabilityLedgers) byId.set(ledger.id, ledger);
+    for (const ledger of createdLiabilityLedgers) byId.set(ledger.id, ledger);
+    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [liabilityLedgers, createdLiabilityLedgers]);
+  const [expenseLedgerId, setExpenseLedgerId] = useState(
+    () =>
+      balances.find((ledger) => ledger.type === "expense" && ledger.code === EXPENSE_CODE)?.id ??
+      balances.find((ledger) => ledger.type === "expense")?.id ??
+      "",
+  );
   const [payeeLedgerId, setPayeeLedgerId] = useState<string>(
     () => liabilityLedgers[0]?.id ?? "",
   );
   const [error, setError] = useState<string | null>(null);
 
-  const liabilityById = useMemo(
-    () => new Map(liabilityLedgers.map((l) => [l.id, l])),
-    [liabilityLedgers],
-  );
+  const selectedExpenseLedger =
+    expenseLedgerOptions.find((ledger) => ledger.id === expenseLedgerId) ??
+    expenseLedgerOptions[0] ??
+    null;
+  const category = selectedExpenseLedger?.name ?? EXPENSE_CATEGORIES[0];
+  const liabilityById = useMemo(() => new Map(liabilityOptions.map((l) => [l.id, l])), [liabilityOptions]);
 
   const selectedPayee = useMemo(
-    () => liabilityById.get(payeeLedgerId) ?? liabilityLedgers[0] ?? null,
-    [liabilityById, liabilityLedgers, payeeLedgerId],
+    () => liabilityById.get(payeeLedgerId) ?? liabilityOptions[0] ?? null,
+    [liabilityById, liabilityOptions, payeeLedgerId],
   );
+
+  const createExpenseLedger = trpc.accounting.createLedger.useMutation({
+    onSuccess: (ledger) => {
+      setCreatedExpenseLedgers((current) => [...current.filter((item) => item.id !== ledger.id), ledger]);
+      setExpenseLedgerId(ledger.id);
+      setError(null);
+      onLedgerCreated();
+    },
+    onError: (mutationError) => setError(mutationError.message),
+  });
+  const createLiabilityLedger = trpc.accounting.createLiability.useMutation({
+    onSuccess: (ledger) => {
+      setCreatedLiabilityLedgers((current) => [
+        ...current.filter((item) => item.id !== ledger.id),
+        { ...ledger, type: "liability", group: "payable" },
+      ]);
+      setPayeeLedgerId(ledger.id);
+      setError(null);
+      onLedgerCreated();
+    },
+    onError: (mutationError) => setError(mutationError.message),
+  });
 
   const create = trpc.expenses.create.useMutation({
     onSuccess: (_res, variables) => {
       const varRec = variables as typeof variables & { paidFrom?: string };
-      const debitAccount = resolveExpenseVoucherAccount(variables.category, balances);
+      const debitAccount = resolveExpenseVoucherAccount(
+        variables.category,
+        expenseLedgerOptions,
+        varRec.expenseLedgerId,
+      );
       const creditAccount =
         varRec.paidFrom === "credit"
           ? {
@@ -5161,12 +5548,18 @@ function AddExpenseDialog({
           </Button>
           <Button
             className="flex-[1.5]"
-            disabled={create.isPending}
+            disabled={
+              create.isPending || createExpenseLedger.isPending || createLiabilityLedger.isPending
+            }
             onClick={() => {
               setError(null);
               const n = Number(amount);
               if (!Number.isFinite(n) || n <= 0) {
                 setError("Enter an amount greater than zero.");
+                return;
+              }
+              if (!selectedExpenseLedger) {
+                setError("Create or select an active expense ledger first.");
                 return;
               }
               if (expenseMode === "credit" && !selectedPayee) {
@@ -5190,6 +5583,7 @@ function AddExpenseDialog({
                       category,
                       description: mergedDescription,
                       amount: n,
+                      expenseLedgerId: selectedExpenseLedger?.id ?? null,
                       paidFrom: "credit" as const,
                       settlementType: "credit" as const,
                       liabilityLedgerId: selectedPayee!.id,
@@ -5201,6 +5595,7 @@ function AddExpenseDialog({
                       category,
                       description: mergedDescription,
                       amount: n,
+                      expenseLedgerId: selectedExpenseLedger?.id ?? null,
                       paidFrom,
                       settlementType: "payment" as const,
                     };
@@ -5263,14 +5658,30 @@ function AddExpenseDialog({
           </Field>
         </div>
 
-        <Field label="Category" htmlFor="ex-cat">
-          <Select id="ex-cat" value={category} onChange={(e) => setCategory(e.target.value)}>
-            {EXPENSE_CATEGORIES.map((c) => (
-              <option key={c} value={c}>
-                {c}
-              </option>
-            ))}
-          </Select>
+        <Field
+          label="Expense ledger"
+          htmlFor="ex-expense-ledger"
+          hint="Search existing ledgers or type a new name to create one."
+        >
+          <SearchableLedgerPicker
+            id="ex-expense-ledger"
+            value={selectedExpenseLedger?.id ?? ""}
+            options={expenseLedgerOptions}
+            placeholder="Choose an expense ledger"
+            searchPlaceholder="Search expense ledgers..."
+            createLabel="expense ledger"
+            onChange={setExpenseLedgerId}
+            onCreate={(name) =>
+              createExpenseLedger.mutate({
+                name,
+                type: "expense",
+                openingBalance: 0,
+                openedAt: todayISO(),
+                contraAccount: "equity",
+              })
+            }
+            creating={createExpenseLedger.isPending}
+          />
         </Field>
 
         {expenseMode === "payment" ? (
@@ -5284,25 +5695,27 @@ function AddExpenseDialog({
           <Field
             label="To whom"
             htmlFor="ex-to-whom"
-            hint="Select a party, staff member, or any ledger under Liability (adds to Total payable)."
+            hint="Search a liability ledger or type a new party, staff, or payable name to create one."
           >
-            {liabilityLedgers.length === 0 ? (
-              <p className="rounded-lg border border-dashed border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                No liability ledgers yet. Create a party, staff, or payable ledger first.
-              </p>
-            ) : (
-              <Select
-                id="ex-to-whom"
-                value={selectedPayee?.id ?? ""}
-                onChange={(e) => setPayeeLedgerId(e.target.value)}
-              >
-                {liabilityLedgers.map((l) => (
-                  <option key={l.id} value={l.id}>
-                    {l.name} ({l.code}) · {money(l.balance, currency)} payable
-                  </option>
-                ))}
-              </Select>
-            )}
+            <SearchableLedgerPicker
+              id="ex-to-whom"
+              value={selectedPayee?.id ?? ""}
+              options={liabilityOptions}
+              placeholder="Choose a liability ledger"
+              searchPlaceholder="Search liability ledgers..."
+              createLabel="liability ledger"
+              onChange={setPayeeLedgerId}
+              onCreate={(name) =>
+                createLiabilityLedger.mutate({
+                  name,
+                  kind: LIABILITY_KINDS[0],
+                  openingBalance: 0,
+                  openedAt: todayISO(),
+                  account: "cash",
+                })
+              }
+              creating={createLiabilityLedger.isPending}
+            />
           </Field>
         )}
 

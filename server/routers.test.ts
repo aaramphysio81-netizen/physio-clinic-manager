@@ -42,12 +42,13 @@ vi.mock("./db", () => ({
   listItemsByOwner: vi.fn(),
   createItem: vi.fn(),
   deleteItem: vi.fn(),
+  listSalesReturns: vi.fn(),
   createSalesReturn: vi.fn(),
   createPurchaseReturn: vi.fn(),
 }));
 
 const { sanitizeBasename } = await import("./routers");
-const { createPurchaseReturn, createSalesReturn } = await import("./db");
+const { createPurchaseReturn, createSalesReturn, listSalesReturns } = await import("./db");
 const { storageDeleteOwned, StorageError } = await import("./_core/storage");
 const { registerLocalUser, EmailTakenError } = await import("./_core/auth");
 
@@ -166,12 +167,13 @@ describe("salesPurchase.createSalesReturn", () => {
     const input = {
       salesId,
       returnedAt: "2026-12-20",
+      notes: "Item damaged",
       items: [{ salesItemId, quantity: 1 }],
       idempotencyKey: "return-test-1",
     };
     vi.mocked(createSalesReturn).mockResolvedValueOnce({
       id: "33333333-3333-4333-8333-333333333333",
-      returnNo: "RET-0001",
+      returnNo: "SR-001",
       salesId,
       salesNo: "SAL-0001",
       customerName: "Test customer",
@@ -184,7 +186,7 @@ describe("salesPurchase.createSalesReturn", () => {
     const result = await ownerCaller().salesPurchase.createSalesReturn(input);
 
     expect(createSalesReturn).toHaveBeenCalledWith("clinic-owner", input);
-    expect(result.returnNo).toBe("RET-0001");
+    expect(result.returnNo).toBe("SR-001");
     expect(result.refundMethod).toBe("cash");
   });
 
@@ -200,6 +202,44 @@ describe("salesPurchase.createSalesReturn", () => {
     expect(error).toBeInstanceOf(TRPCError);
     expect((error as TRPCError).code).toBe("BAD_REQUEST");
     expect(createSalesReturn).not.toHaveBeenCalled();
+  });
+});
+
+describe("salesPurchase.listSalesReturns", () => {
+  it("lists returns for the signed-in clinic owner", async () => {
+    const returns = [
+      {
+        id: "33333333-3333-4333-8333-333333333333",
+        returnNo: "SR-001",
+        salesId: "11111111-1111-4111-8111-111111111111",
+        salesNo: "SAL-0001",
+        customerName: "Test customer",
+        returnedAt: "2026-12-20",
+        soldAt: "2026-12-20",
+        refundMethod: "cash",
+        total: 250,
+        subtotal: 250,
+        entryKind: "return",
+        notes: "Item damaged",
+        items: [
+          {
+            returnId: "33333333-3333-4333-8333-333333333333",
+            itemName: "Bandage",
+            unit: "pcs",
+            quantity: 1,
+          },
+        ],
+      },
+    ];
+    vi.mocked(listSalesReturns).mockResolvedValueOnce(returns);
+    const caller = makeCaller({
+      c: {} as never,
+      db: {} as never,
+      user: { id: "clinic-owner", role: "owner" } as never,
+    });
+
+    await expect(caller.salesPurchase.listSalesReturns()).resolves.toEqual(returns);
+    expect(listSalesReturns).toHaveBeenCalledWith("clinic-owner");
   });
 });
 

@@ -835,7 +835,30 @@ export async function listLedgers(ownerId: string, tx?: LedgerExecutor) {
     group: l.group,
     isCashBank: l.isCashBank,
     isSystem: l.isSystem,
+    isBlocked: l.isBlocked,
   }));
+}
+
+export async function setLedgerBlocked(
+  ownerId: string,
+  ledgerId: string,
+  isBlocked: boolean,
+  tx?: LedgerExecutor,
+) {
+  return await withLedgerTx(tx, async (d) => {
+    await acquireOwnerLock(d, ownerId);
+    const [ledger] = await d
+      .update(ledgers)
+      .set({ isBlocked })
+      .where(and(eq(ledgers.id, ledgerId), eq(ledgers.ownerId, ownerId)))
+      .returning({ id: ledgers.id, isBlocked: ledgers.isBlocked });
+
+    if (!ledger) {
+      throw new Error("Ledger not found.");
+    }
+
+    return ledger;
+  });
 }
 
 function defaultCodeRangeForType(type: string): { start: number; defaultGroup: string } {
@@ -1151,6 +1174,7 @@ export async function createLedger(
       group: row.group,
       isCashBank: row.isCashBank,
       isSystem: row.isSystem,
+      isBlocked: row.isBlocked,
     };
   });
 }
@@ -1399,6 +1423,7 @@ export async function postExpense(
     description: string | null;
     spentAt: string;
     paidFrom: string;
+    expenseLedgerId?: string | null;
     liabilityLedgerId?: string | null;
   },
   tx?: LedgerExecutor,
@@ -1407,6 +1432,30 @@ export async function postExpense(
   if (amount <= 0) return null;
   return await withLedgerTx(tx, async (d) => {
     await ensureChart(ownerId, d);
+
+    let debitCode = EXPENSE_CODE;
+    if (expense.expenseLedgerId) {
+      const [expenseLedger] = await d
+        .select({
+          code: ledgers.code,
+          type: ledgers.type,
+          isBlocked: ledgers.isBlocked,
+        })
+        .from(ledgers)
+        .where(and(eq(ledgers.id, expense.expenseLedgerId), eq(ledgers.ownerId, ownerId)))
+        .limit(1);
+
+      if (!expenseLedger) {
+        throw new Error("Selected expense ledger was not found.");
+      }
+      if (expenseLedger.type !== "expense") {
+        throw new Error("Expense ledger must be under Expenses.");
+      }
+      if (expenseLedger.isBlocked) {
+        throw new Error("This expense ledger is blocked.");
+      }
+      debitCode = expenseLedger.code;
+    }
 
     const isCredit = expense.paidFrom === "credit";
     let creditCode: string;
@@ -1422,6 +1471,7 @@ export async function postExpense(
           code: ledgers.code,
           name: ledgers.name,
           type: ledgers.type,
+          isBlocked: ledgers.isBlocked,
         })
         .from(ledgers)
         .where(and(eq(ledgers.id, expense.liabilityLedgerId), eq(ledgers.ownerId, ownerId)))
@@ -1432,6 +1482,9 @@ export async function postExpense(
       }
       if (targetLedger.type !== "liability") {
         throw new Error("Credit expense payee must be a ledger under Liability.");
+      }
+      if (targetLedger.isBlocked) {
+        throw new Error("This liability ledger is blocked.");
       }
 
       creditCode = targetLedger.code;
@@ -1454,7 +1507,7 @@ export async function postExpense(
         sourceType: "expense",
         sourceId: expense.id,
         lines: [
-          { code: EXPENSE_CODE, debit: amount, memo: expense.category },
+          { code: debitCode, debit: amount, memo: expense.category },
           { code: creditCode, credit: amount, memo: payeeLabel ?? expense.category },
         ],
       },
@@ -1980,7 +2033,14 @@ export async function createLiability(
       );
     }
 
-    return { id: row.id, code: row.code, name: row.name };
+    return {
+      id: row.id,
+      code: row.code,
+      name: row.name,
+      type: "liability" as const,
+      group: row.group,
+      isBlocked: row.isBlocked,
+    };
   });
 }
 
@@ -2015,6 +2075,9 @@ export async function settleLiability(
     }
     if (target.type !== "liability") {
       throw new Error("Selected ledger is not a liability account.");
+    }
+    if (target.isBlocked) {
+      throw new Error("This liability ledger is blocked.");
     }
 
     const entryDate = toLocalDateISO(input.paidAt) ?? todayISO();
@@ -2426,6 +2489,7 @@ export type LedgerBalance = {
   group: string | null;
   isCashBank: boolean;
   isSystem: boolean;
+  isBlocked: boolean;
   debit: number;
   credit: number;
   balance: number;
@@ -2449,6 +2513,7 @@ export async function ledgerBalances(
       group: ledgers.group,
       isCashBank: ledgers.isCashBank,
       isSystem: ledgers.isSystem,
+      isBlocked: ledgers.isBlocked,
       debit: sql<string>`coalesce(sum(${journalLines.debit}), 0)`,
       credit: sql<string>`coalesce(sum(${journalLines.credit}), 0)`,
     })
@@ -2470,6 +2535,7 @@ export async function ledgerBalances(
       group: r.group,
       isCashBank: r.isCashBank,
       isSystem: r.isSystem,
+      isBlocked: r.isBlocked,
       debit,
       credit,
       balance: round2(signedBalance(type, debit, credit)),
