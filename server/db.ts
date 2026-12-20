@@ -14,6 +14,8 @@ import {
   opdServices,
   opdVisits,
   patients,
+  purchaseReturnItems,
+  purchaseReturns,
   provisionBillItems,
   provisionBills,
   purchaseBills,
@@ -49,6 +51,7 @@ import {
   postExpense,
   postInvoice,
   postPurchase,
+  postPurchaseReturn,
   postReceipt,
   postSale,
   postSalesReturn,
@@ -4558,6 +4561,15 @@ export async function updatePurchaseBillWithStock(
 
     if (!existing) return null;
 
+    const recordedReturns = await tx
+      .select({ id: purchaseReturns.id })
+      .from(purchaseReturns)
+      .where(and(eq(purchaseReturns.purchaseId, targetId), eq(purchaseReturns.ownerId, ownerId)))
+      .limit(1);
+    if (recordedReturns.length > 0) {
+      throw new Error("This purchase bill has returns recorded and can no longer be edited.");
+    }
+
     const existingItems = await tx
       .select()
       .from(purchaseItems)
@@ -4760,6 +4772,15 @@ export async function deletePurchaseBillWithStock(ownerId: string, purchaseId: s
 
     if (!existing) return null;
 
+    const recordedReturns = await tx
+      .select({ id: purchaseReturns.id })
+      .from(purchaseReturns)
+      .where(and(eq(purchaseReturns.purchaseId, targetId), eq(purchaseReturns.ownerId, ownerId)))
+      .limit(1);
+    if (recordedReturns.length > 0) {
+      throw new Error("This purchase bill has returns recorded and can no longer be deleted.");
+    }
+
     const lineRows = await tx
       .select()
       .from(purchaseItems)
@@ -4798,13 +4819,15 @@ export async function deletePurchaseBillWithStock(ownerId: string, purchaseId: s
 }
 
 export async function listPurchaseBills(ownerId: string) {
-  const [billsRows, itemRows] = await Promise.all([
+  const [billsRows, itemRows, returnRows, returnItemRows] = await Promise.all([
     db
       .select()
       .from(purchaseBills)
       .where(eq(purchaseBills.ownerId, ownerId))
       .orderBy(desc(purchaseBills.purchasedAt), desc(purchaseBills.createdAt)),
     db.select().from(purchaseItems).where(eq(purchaseItems.ownerId, ownerId)),
+    db.select().from(purchaseReturns).where(eq(purchaseReturns.ownerId, ownerId)),
+    db.select().from(purchaseReturnItems).where(eq(purchaseReturnItems.ownerId, ownerId)),
   ]);
 
   const itemsByPurchase = new Map<string, typeof itemRows>();
@@ -4814,27 +4837,273 @@ export async function listPurchaseBills(ownerId: string) {
     itemsByPurchase.set(it.purchaseId, list);
   }
 
-  return billsRows.map((b) => ({
-    id: b.id,
-    purchaseNo: b.purchaseNo,
-    supplierName: b.supplierName,
-    supplierPhone: b.supplierPhone,
-    supplierInvoiceNo: b.supplierInvoiceNo,
-    purchasedAt: b.purchasedAt,
-    paymentMethod: b.paymentMethod,
-    subtotal: num(b.subtotal),
-    discount: num(b.discount),
-    total: num(b.total),
-    notes: b.notes,
-    items: (itemsByPurchase.get(b.id) ?? []).map((it) => ({
-      id: it.id,
-      itemId: it.itemId,
-      itemName: it.itemName,
-      unit: it.unit,
-      quantity: it.quantity,
-      unitCost: num(it.unitCost),
-      lineTotal: num(it.lineTotal),
-    })),
+  const returnedQtyByPurchaseItem = new Map<string, number>();
+  for (const item of returnItemRows) {
+    returnedQtyByPurchaseItem.set(
+      item.purchaseItemId,
+      (returnedQtyByPurchaseItem.get(item.purchaseItemId) ?? 0) + item.quantity,
+    );
+  }
+  const returnedTotalByPurchase = new Map<string, number>();
+  const purchaseIdsWithReturns = new Set<string>();
+  for (const returned of returnRows) {
+    purchaseIdsWithReturns.add(returned.purchaseId);
+    returnedTotalByPurchase.set(
+      returned.purchaseId,
+      round2((returnedTotalByPurchase.get(returned.purchaseId) ?? 0) + num(returned.total)),
+    );
+  }
+
+  return billsRows.map((b) => {
+    const returnedAmount = returnedTotalByPurchase.get(b.id) ?? 0;
+    return {
+      id: b.id,
+      purchaseNo: b.purchaseNo,
+      supplierName: b.supplierName,
+      supplierPhone: b.supplierPhone,
+      supplierInvoiceNo: b.supplierInvoiceNo,
+      purchasedAt: b.purchasedAt,
+      paymentMethod: b.paymentMethod,
+      subtotal: num(b.subtotal),
+      discount: num(b.discount),
+      total: num(b.total),
+      returnedAmount,
+      hasReturns: purchaseIdsWithReturns.has(b.id),
+      notes: b.notes,
+      items: (itemsByPurchase.get(b.id) ?? []).map((it) => ({
+        id: it.id,
+        itemId: it.itemId,
+        itemName: it.itemName,
+        unit: it.unit,
+        quantity: it.quantity,
+        returnedQuantity: returnedQtyByPurchaseItem.get(it.id) ?? 0,
+        unitCost: num(it.unitCost),
+        lineTotal: num(it.lineTotal),
+      })),
+    };
+  });
+}
+
+export async function createPurchaseReturn(
+  ownerId: string,
+  input: {
+    purchaseId: string;
+    returnedAt?: string;
+    items: { purchaseItemId: string; quantity: number }[];
+  },
+) {
+  if (input.items.length === 0) throw new Error("Select at least one item to return.");
+
+  const returnId = crypto.randomUUID();
+  const returnedAt = input.returnedAt || todayISO();
+
+  return await runTx(async (tx) => {
+    const [purchase] = await tx
+      .select()
+      .from(purchaseBills)
+      .where(and(eq(purchaseBills.id, input.purchaseId), eq(purchaseBills.ownerId, ownerId)))
+      .for("update")
+      .limit(1);
+    if (!purchase) throw new Error("Purchase bill not found.");
+    if (returnedAt < purchase.purchasedAt) {
+      throw new Error("Return date cannot be before the original purchase bill.");
+    }
+
+    const originalItems = await tx
+      .select()
+      .from(purchaseItems)
+      .where(and(eq(purchaseItems.purchaseId, purchase.id), eq(purchaseItems.ownerId, ownerId)));
+    const priorReturns = await tx
+      .select({ id: purchaseReturns.id, total: purchaseReturns.total })
+      .from(purchaseReturns)
+      .where(and(eq(purchaseReturns.purchaseId, purchase.id), eq(purchaseReturns.ownerId, ownerId)));
+    const priorReturnItems =
+      priorReturns.length > 0
+        ? await tx
+            .select({
+              purchaseItemId: purchaseReturnItems.purchaseItemId,
+              quantity: purchaseReturnItems.quantity,
+            })
+            .from(purchaseReturnItems)
+            .where(
+              and(
+                eq(purchaseReturnItems.ownerId, ownerId),
+                inArray(
+                  purchaseReturnItems.returnId,
+                  priorReturns.map((row) => row.id),
+                ),
+              ),
+            )
+        : [];
+    const returnedQtyByPurchaseItem = new Map<string, number>();
+    for (const returned of priorReturnItems) {
+      returnedQtyByPurchaseItem.set(
+        returned.purchaseItemId,
+        (returnedQtyByPurchaseItem.get(returned.purchaseItemId) ?? 0) + returned.quantity,
+      );
+    }
+
+    const itemById = new Map(originalItems.map((item) => [item.id, item]));
+    const requestedIds = new Set<string>();
+    const selected = input.items.map((requested) => {
+      if (requestedIds.has(requested.purchaseItemId)) {
+        throw new Error("An invoice item can only be selected once per return.");
+      }
+      requestedIds.add(requested.purchaseItemId);
+      const original = itemById.get(requested.purchaseItemId);
+      if (!original) throw new Error("A selected item does not belong to this purchase bill.");
+      if (!original.itemId) {
+        throw new Error(`"${original.itemName}" is no longer linked to inventory and cannot be returned.`);
+      }
+
+      const quantity = Math.floor(Number(requested.quantity) || 0);
+      const remaining = original.quantity - (returnedQtyByPurchaseItem.get(original.id) ?? 0);
+      if (quantity <= 0 || quantity > remaining) {
+        throw new Error(
+          `Return quantity for "${original.itemName}" must be between 1 and ${Math.max(0, remaining)}.`,
+        );
+      }
+      return { original, quantity, unitCost: num(original.unitCost) };
+    });
+
+    const returnedGross = round2(
+      selected.reduce((sum, line) => sum + line.quantity * line.unitCost, 0),
+    );
+    const subtotal = num(purchase.subtotal);
+    const purchaseTotal = num(purchase.total);
+    const alreadyReturned = round2(priorReturns.reduce((sum, row) => sum + num(row.total), 0));
+    const returnTotal =
+      subtotal > 0
+        ? Math.min(
+            round2(Math.max(0, purchaseTotal - alreadyReturned)),
+            round2((returnedGross * purchaseTotal) / subtotal),
+          )
+        : 0;
+
+    let remainingReturnTotal = returnTotal;
+    let remainingGross = returnedGross;
+    const lineTotals = selected.map((line, index) => {
+      if (index === selected.length - 1) return remainingReturnTotal;
+      const gross = line.quantity * line.unitCost;
+      const amount =
+        remainingGross > 0
+          ? Math.min(remainingReturnTotal, round2((remainingReturnTotal * gross) / remainingGross))
+          : 0;
+      remainingReturnTotal = round2(remainingReturnTotal - amount);
+      remainingGross = round2(remainingGross - gross);
+      return amount;
+    });
+
+    const qtyDeltas = new Map<string, number>();
+    for (const { original, quantity } of selected) {
+      const itemId = original.itemId!;
+      qtyDeltas.set(itemId, (qtyDeltas.get(itemId) ?? 0) - quantity);
+    }
+    await lockCatalogAndAdjustStockWith(tx, ownerId, qtyDeltas, {
+      allowInactive: true,
+      enforceNonNegativeOnDeduct: true,
+    });
+
+    const returnRows = await tx
+      .select({ returnNo: purchaseReturns.returnNo })
+      .from(purchaseReturns)
+      .where(eq(purchaseReturns.ownerId, ownerId));
+    const returnNo = allocateNextFormattedCode(
+      returnRows.map((row) => row.returnNo),
+      "PR",
+      4,
+    );
+    const refundMethod =
+      purchase.paymentMethod === "credit"
+        ? "credit"
+        : purchase.paymentMethod === "bank"
+          ? "bank"
+          : "cash";
+
+    await tx.insert(purchaseReturns).values({
+      id: returnId,
+      ownerId,
+      returnNo,
+      purchaseId: purchase.id,
+      supplierName: purchase.supplierName,
+      returnedAt,
+      refundMethod,
+      total: str(returnTotal),
+      notes: `Return against ${purchase.purchaseNo}`,
+    });
+    await tx.insert(purchaseReturnItems).values(
+      selected.map(({ original, quantity }, index) => ({
+        ownerId,
+        returnId,
+        purchaseItemId: original.id,
+        itemId: original.itemId,
+        itemName: original.itemName,
+        unit: original.unit,
+        quantity,
+        unitCost: str(num(original.unitCost)),
+        lineTotal: str(lineTotals[index] ?? 0),
+      })),
+    );
+    await postPurchaseReturn(
+      ownerId,
+      {
+        id: returnId,
+        returnNo,
+        purchaseId: purchase.id,
+        purchaseNo: purchase.purchaseNo,
+        supplierName: purchase.supplierName,
+        total: returnTotal,
+        returnedAt,
+        refundMethod,
+      },
+      tx,
+    );
+
+    return {
+      id: returnId,
+      returnNo,
+      purchaseId: purchase.id,
+      purchaseNo: purchase.purchaseNo,
+      supplierName: purchase.supplierName,
+      returnedAt,
+      refundMethod,
+      total: returnTotal,
+      items: selected.map(({ original, quantity }, index) => ({
+        purchaseItemId: original.id,
+        itemName: original.itemName,
+        quantity,
+        lineTotal: lineTotals[index] ?? 0,
+      })),
+    };
+  }, ownerId);
+}
+
+export async function listPurchaseReturns(ownerId: string) {
+  const [returnRows, purchaseRows] = await Promise.all([
+    db
+      .select()
+      .from(purchaseReturns)
+      .where(eq(purchaseReturns.ownerId, ownerId))
+      .orderBy(desc(purchaseReturns.returnedAt), desc(purchaseReturns.createdAt)),
+    db
+      .select({ id: purchaseBills.id, purchaseNo: purchaseBills.purchaseNo })
+      .from(purchaseBills)
+      .where(eq(purchaseBills.ownerId, ownerId)),
+  ]);
+  const purchaseNoById = new Map(purchaseRows.map((purchase) => [purchase.id, purchase.purchaseNo]));
+  return returnRows.map((returned) => ({
+    id: returned.id,
+    returnNo: returned.returnNo,
+    purchaseId: returned.purchaseId,
+    purchaseNo: purchaseNoById.get(returned.purchaseId) ?? "",
+    supplierName: returned.supplierName,
+    returnedAt: returned.returnedAt,
+    purchasedAt: returned.returnedAt,
+    refundMethod: returned.refundMethod,
+    total: num(returned.total),
+    subtotal: num(returned.total),
+    entryKind: "return",
+    notes: returned.notes,
   }));
 }
 

@@ -50,6 +50,13 @@
       "when": 1797762151874,
       "tag": "0006_married_mauler",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797767417883,
+      "tag": "0007_high_mephistopheles",
+      "breakpoints": true
     }
   ]
 }

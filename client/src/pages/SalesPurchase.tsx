@@ -429,6 +429,10 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     enabled: showPurchaseSection || isStockMode,
     ...FAST_QUERY_OPTIONS,
   });
+  const purchaseReturnsQuery = trpc.salesPurchase.listPurchaseReturns.useQuery(undefined, {
+    enabled: showPurchaseSection,
+    ...FAST_QUERY_OPTIONS,
+  });
   const salesQuery = trpc.salesPurchase.listSales.useQuery(undefined, {
     enabled: showSalesSection || isStockMode,
     ...FAST_QUERY_OPTIONS,
@@ -460,6 +464,11 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
   const [returnQuantities, setReturnQuantities] = useState<Record<string, string>>({});
   const [returnDate, setReturnDate] = useState(() => todayISO());
   const [returnFormError, setReturnFormError] = useState<string | null>(null);
+  const [returningPurchaseId, setReturningPurchaseId] = useState<string | null>(null);
+  const [purchaseReturnPickerOpen, setPurchaseReturnPickerOpen] = useState(false);
+  const [purchaseReturnQuantities, setPurchaseReturnQuantities] = useState<Record<string, string>>({});
+  const [purchaseReturnDate, setPurchaseReturnDate] = useState(() => todayISO());
+  const [purchaseReturnFormError, setPurchaseReturnFormError] = useState<string | null>(null);
   const [deletingStockId, setDeletingStockId] = useState<string | null>(null);
 
   // ── Edit Stock Item modal state ──────────────────────────────────────────
@@ -519,6 +528,9 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     setSalesReturnPickerOpen(false);
     setReturningSalesId(null);
     setReturnFormError(null);
+    setPurchaseReturnPickerOpen(false);
+    setReturningPurchaseId(null);
+    setPurchaseReturnFormError(null);
     setEditingStockItem(null);
     setEditItemError(null);
     setActiveInvoice(null);
@@ -531,6 +543,8 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       !consolidateModalOpen &&
       !salesReturnPickerOpen &&
       !returningSalesId &&
+      !purchaseReturnPickerOpen &&
+      !returningPurchaseId &&
       !editingStockItem &&
       !activeInvoice
     )
@@ -547,6 +561,8 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     consolidateModalOpen,
     salesReturnPickerOpen,
     returningSalesId,
+    purchaseReturnPickerOpen,
+    returningPurchaseId,
     editingStockItem,
     activeInvoice,
     closeOverlays,
@@ -609,6 +625,27 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       ? Math.min(
           Math.max(0, returningSale.total - returningSale.returnedAmount),
           Math.round((returnGross * returningSale.total / returningSale.subtotal) * 100) / 100,
+        )
+      : 0;
+  const returningPurchase =
+    (purchasesQuery.data ?? []).find((purchase) => purchase.id === returningPurchaseId) ?? null;
+  const purchasesWithReturnableItems = (purchasesQuery.data ?? []).filter((bill) =>
+    bill.items.some(
+      (item) => Boolean(item.itemId) && item.quantity > item.returnedQuantity,
+    ),
+  );
+  const purchaseReturnGross = returningPurchase
+    ? returningPurchase.items.reduce(
+        (sum, line) =>
+          sum + line.unitCost * Math.max(0, Number(purchaseReturnQuantities[line.id]) || 0),
+        0,
+      )
+    : 0;
+  const purchaseReturnAmount =
+    returningPurchase && returningPurchase.subtotal > 0
+      ? Math.min(
+          Math.max(0, returningPurchase.total - returningPurchase.returnedAmount),
+          Math.round((purchaseReturnGross * returningPurchase.total / returningPurchase.subtotal) * 100) / 100,
         )
       : 0;
 
@@ -792,6 +829,10 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         if (party) creditParties.add(party);
       }
     }
+    const creditReturns = (purchaseReturnsQuery.data ?? [])
+      .filter((returned) => returned.refundMethod === "credit")
+      .reduce((sum, returned) => sum + Math.max(0, Number(returned.total) || 0), 0);
+    creditPurchaseDue = Math.max(0, creditPurchaseDue - creditReturns);
 
     let ledgerPayableTotal = 0;
     const ledgerParties = new Set<string>();
@@ -814,7 +855,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
       totalPayable,
       partyCount: unionParties.size,
     };
-  }, [showPurchaseSection, purchasesQuery.data, liabilityLedgers]);
+  }, [showPurchaseSection, purchasesQuery.data, purchaseReturnsQuery.data, liabilityLedgers]);
 
   const matchingPatients = useMemo(() => {
     const q = customerName.trim().toLowerCase();
@@ -883,6 +924,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     await Promise.all([
       utils.salesPurchase.listItems.invalidate(),
       utils.salesPurchase.listPurchases.invalidate(),
+      utils.salesPurchase.listPurchaseReturns.invalidate(),
       utils.accounting.ledgers.invalidate(),
       utils.accounting.overview.invalidate(),
     ]);
@@ -2177,6 +2219,57 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
     createSalesReturnMutation.mutate({
       salesId: returningSale.id,
       returnedAt: returnDate || undefined,
+      items,
+      idempotencyKey: crypto.randomUUID(),
+    });
+  }
+
+  const createPurchaseReturnMutation = trpc.salesPurchase.createPurchaseReturn.useMutation({
+    onSuccess: async (returned) => {
+      setReturningPurchaseId(null);
+      setPurchaseReturnQuantities({});
+      setPurchaseReturnFormError(null);
+      setNotice({
+        type: "success",
+        message:
+          returned.refundMethod === "credit"
+            ? `Return ${returned.returnNo} recorded. ${fmtMoney(returned.total, currency)} was credited to ${returned.supplierName}'s balance and removed from stock.`
+            : `Return ${returned.returnNo} recorded. ${fmtMoney(returned.total, currency)} was received back and removed from stock.`,
+      });
+      await invalidatePurchasesAndLedger();
+    },
+    onError: (e) => setPurchaseReturnFormError(e.message),
+  });
+
+  function openPurchaseReturn(bill: NonNullable<(typeof purchasesQuery.data)>[number]) {
+    setReturningPurchaseId(bill.id);
+    setPurchaseReturnQuantities({});
+    setPurchaseReturnDate(todayISO());
+    setPurchaseReturnFormError(null);
+  }
+
+  function choosePurchaseBillForReturn(bill: NonNullable<(typeof purchasesQuery.data)>[number]) {
+    setPurchaseReturnPickerOpen(false);
+    openPurchaseReturn(bill);
+  }
+
+  function submitPurchaseReturn() {
+    if (!returningPurchase || createPurchaseReturnMutation.isPending) return;
+    const items = returningPurchase.items
+      .map((line) => ({
+        purchaseItemId: line.id,
+        quantity: Math.floor(Number(purchaseReturnQuantities[line.id]) || 0),
+      }))
+      .filter((line) => line.quantity > 0);
+    if (items.length === 0) {
+      setPurchaseReturnFormError("Choose a quantity to return.");
+      return;
+    }
+
+    setPurchaseReturnFormError(null);
+    createPurchaseReturnMutation.mutate({
+      purchaseId: returningPurchase.id,
+      returnedAt: purchaseReturnDate || undefined,
       items,
       idempotencyKey: crypto.randomUUID(),
     });
@@ -4621,8 +4714,18 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
 
           {showPurchaseSection && (
             <Card>
-              <CardHeader className="px-3.5 py-2">
+              <CardHeader className="flex-row items-center justify-between gap-2 px-3.5 py-2">
                 <CardTitle className="text-xs font-semibold">Recent Purchase Bills</CardTitle>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 border-emerald-600/30 px-2.5 text-xs text-emerald-700 hover:bg-emerald-500/10 hover:text-emerald-800"
+                  onClick={() => setPurchaseReturnPickerOpen(true)}
+                >
+                  <RotateCcw className="mr-1.5 size-3.5" />
+                  Purchase Return
+                </Button>
               </CardHeader>
               <CardContent className="max-h-56 overflow-y-auto overflow-x-auto px-3.5 pt-0 pb-2.5">
                 <table className="w-full text-left text-xs">
@@ -4671,9 +4774,28 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                             </td>
                             <td className="py-1 pr-2 text-right font-semibold">
                               {fmtMoney(b.total, currency)}
+                              {b.returnedAmount > 0 && (
+                                <div className="text-[10px] font-medium text-emerald-700">
+                                  Returned {fmtMoney(b.returnedAmount, currency)}
+                                </div>
+                              )}
                             </td>
                             <td className="py-1 text-right">
                               <div className="inline-flex items-center gap-1">
+                                {b.items.some(
+                                  (item) =>
+                                    Boolean(item.itemId) && item.quantity > item.returnedQuantity,
+                                ) && (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-6 px-1.5 text-[11px] text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800"
+                                    onClick={() => choosePurchaseBillForReturn(b)}
+                                  >
+                                    <RotateCcw className="mr-1 size-3" /> Return
+                                  </Button>
+                                )}
                                 <Button
                                   type="button"
                                   variant="outline"
@@ -4689,8 +4811,12 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                                   size="sm"
                                   className="h-6 px-1.5 text-[11px]"
                                   aria-label={`Edit purchase bill ${b.purchaseNo}`}
-                                  title={`Edit ${b.purchaseNo}`}
-                                  disabled={isDeletingThis}
+                                  title={
+                                    b.hasReturns
+                                      ? "A purchase bill with returns cannot be edited"
+                                      : `Edit ${b.purchaseNo}`
+                                  }
+                                  disabled={isDeletingThis || b.hasReturns}
                                   onClick={() => handleStartEditPurchase(b)}
                                 >
                                   <Pencil className="mr-1 size-3" /> Edit
@@ -4700,10 +4826,16 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                                   variant="ghost"
                                   size="icon"
                                   aria-label={`Delete purchase bill ${b.purchaseNo}`}
-                                  title={`Delete ${b.purchaseNo}`}
+                                  title={
+                                    b.hasReturns
+                                      ? "A purchase bill with returns cannot be deleted"
+                                      : `Delete ${b.purchaseNo}`
+                                  }
                                   className="h-6 w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                                   disabled={
-                                    isDeletingThis || Boolean(deletePurchaseMutation?.isPending)
+                                    isDeletingThis ||
+                                    Boolean(deletePurchaseMutation?.isPending) ||
+                                    b.hasReturns
                                   }
                                   onClick={() => handleDeletePurchase(b)}
                                 >
@@ -4971,6 +5103,265 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
                 >
                   <RotateCcw className="mr-2 size-4" />
                   {createSalesReturnMutation.isPending ? "Recording return..." : "Confirm return"}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {purchaseReturnPickerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Choose a purchase bill to return"
+          onClick={() => setPurchaseReturnPickerOpen(false)}
+        >
+          <div
+            className="w-full max-w-xl overflow-hidden rounded-2xl border border-border bg-background shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4 bg-gradient-to-r from-emerald-500/15 via-teal-500/10 to-transparent px-5 py-4">
+              <div className="flex items-start gap-3">
+                <div className="rounded-xl bg-emerald-500/15 p-2.5 text-emerald-700">
+                  <RotateCcw className="size-5" />
+                </div>
+                <div>
+                  <h2 className="font-display text-lg font-bold">Start a purchase return</h2>
+                  <p className="mt-0.5 text-sm text-muted-foreground">
+                    Choose the original purchase bill to return items to the supplier.
+                  </p>
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="Close purchase bill picker"
+                className="h-8 w-8"
+                onClick={() => setPurchaseReturnPickerOpen(false)}
+              >
+                <X className="size-4" />
+              </Button>
+            </div>
+            <div className="max-h-[60vh] space-y-2 overflow-y-auto p-4">
+              {purchasesQuery.isLoading ? (
+                <p className="py-8 text-center text-sm text-muted-foreground">
+                  Loading purchase bills…
+                </p>
+              ) : (purchasesQuery.data ?? []).length === 0 ? (
+                <div className="rounded-xl border border-dashed border-emerald-600/30 bg-emerald-500/5 px-4 py-8 text-center">
+                  <p className="font-semibold">No purchase bills to return yet</p>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    Record an inventory purchase bill first. Then start a return here or from that
+                    bill’s Return action.
+                  </p>
+                </div>
+              ) : purchasesWithReturnableItems.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-border px-4 py-8 text-center">
+                  <p className="font-semibold">All bill items have been returned</p>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    There are no remaining returnable items on these purchase bills.
+                  </p>
+                </div>
+              ) : (
+                (purchasesQuery.data ?? []).map((bill) => {
+                  const canReturn = purchasesWithReturnableItems.some(
+                    (purchase) => purchase.id === bill.id,
+                  );
+                  return (
+                    <button
+                      key={bill.id}
+                      type="button"
+                      disabled={!canReturn}
+                      className={cn(
+                        "flex w-full items-center justify-between gap-4 rounded-xl border p-3 text-left transition-colors",
+                        canReturn
+                          ? "border-border hover:border-emerald-600/40 hover:bg-emerald-500/5"
+                          : "cursor-not-allowed border-border/50 opacity-50",
+                      )}
+                      onClick={() => canReturn && choosePurchaseBillForReturn(bill)}
+                    >
+                      <span className="min-w-0">
+                        <span className="block truncate text-sm font-semibold">
+                          {bill.purchaseNo} · {bill.supplierName}
+                        </span>
+                        <span className="mt-0.5 block text-xs text-muted-foreground">
+                          {formatNepaliDate(bill.purchasedAt, { withBsSuffix: false })} ·{" "}
+                          {bill.paymentMethod === "credit"
+                            ? "Credit"
+                            : bill.paymentMethod === "bank"
+                              ? "Bank / QR"
+                              : "Cash"}
+                          {bill.returnedAmount > 0
+                            ? ` · Already returned ${fmtMoney(bill.returnedAmount, currency)}`
+                            : ""}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-sm font-bold">
+                        {fmtMoney(bill.total, currency)}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {returningPurchase && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Return items from purchase bill ${returningPurchase.purchaseNo}`}
+          onClick={() => {
+            if (!createPurchaseReturnMutation.isPending) setReturningPurchaseId(null);
+          }}
+        >
+          <div
+            className="w-full max-w-2xl overflow-hidden rounded-2xl border border-border bg-background shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-gradient-to-r from-emerald-500/15 via-teal-500/10 to-transparent px-5 py-4">
+              <div className="flex items-start justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <div className="rounded-xl bg-emerald-500/15 p-2.5 text-emerald-700">
+                    <RotateCcw className="size-5" />
+                  </div>
+                  <div>
+                    <h2 className="font-display text-lg font-bold">Process a purchase return</h2>
+                    <p className="mt-0.5 text-sm text-muted-foreground">
+                      {returningPurchase.purchaseNo} · {returningPurchase.supplierName} ·{" "}
+                      {formatNepaliDate(returningPurchase.purchasedAt, { withBsSuffix: false })}
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Close purchase return"
+                  className="h-8 w-8"
+                  disabled={createPurchaseReturnMutation.isPending}
+                  onClick={() => setReturningPurchaseId(null)}
+                >
+                  <X className="size-4" />
+                </Button>
+              </div>
+            </div>
+
+            <div className="space-y-4 p-5">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+                <div className="space-y-1">
+                  <Label htmlFor="purchase-return-date" className="text-xs">
+                    Return date
+                  </Label>
+                  <Input
+                    id="purchase-return-date"
+                    type="date"
+                    value={purchaseReturnDate}
+                    onChange={(e) => setPurchaseReturnDate(e.target.value)}
+                    className="h-9 w-full sm:w-48"
+                    disabled={createPurchaseReturnMutation.isPending}
+                  />
+                </div>
+                <div className="rounded-lg border border-emerald-600/20 bg-emerald-500/5 px-3 py-2 text-xs text-muted-foreground">
+                  {returningPurchase.paymentMethod === "credit" ? (
+                    <span>
+                      Credit bill: the return reduces{" "}
+                      <strong className="text-foreground">{returningPurchase.supplierName}</strong>
+                      {"'"}s balance.
+                    </span>
+                  ) : (
+                    <span>
+                      {returningPurchase.paymentMethod === "bank" ? "Bank" : "Cash"} bill: refund
+                      is recorded back to {returningPurchase.paymentMethod === "bank" ? "bank" : "cash"}.
+                    </span>
+                  )}
+                  <span className="ml-1 font-medium text-rose-700">Items are removed from stock.</span>
+                </div>
+              </div>
+
+              <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                {returningPurchase.items.map((line) => {
+                  const remaining = line.itemId
+                    ? Math.max(0, line.quantity - line.returnedQuantity)
+                    : 0;
+                  return (
+                    <div
+                      key={line.id}
+                      className="grid grid-cols-[minmax(0,1fr)_5.5rem] items-center gap-3 rounded-xl border border-border/70 bg-card px-3 py-2.5 sm:grid-cols-[minmax(0,1fr)_7rem_6.5rem]"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-semibold">{line.itemName}</div>
+                        <div className="mt-0.5 text-xs text-muted-foreground">
+                          Purchased {line.quantity} {line.unit} · Already returned{" "}
+                          {line.returnedQuantity} · {fmtMoney(line.unitCost, currency)} each
+                          {!line.itemId && (
+                            <span className="ml-1 text-destructive">
+                              · Item no longer in stock list
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="hidden text-right text-xs text-muted-foreground sm:block">
+                        {line.itemId ? `${remaining} ${line.unit} available` : "Unavailable"}
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor={`purchase-return-qty-${line.id}`} className="text-[10px]">
+                          Return qty
+                        </Label>
+                        <Input
+                          id={`purchase-return-qty-${line.id}`}
+                          type="number"
+                          min="0"
+                          max={remaining}
+                          step="1"
+                          value={purchaseReturnQuantities[line.id] ?? "0"}
+                          onChange={(e) =>
+                            setPurchaseReturnQuantities((prev) => ({
+                              ...prev,
+                              [line.id]: e.target.value,
+                            }))
+                          }
+                          className="h-8 text-right text-sm"
+                          disabled={remaining === 0 || createPurchaseReturnMutation.isPending}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {purchaseReturnFormError && (
+                <p className="rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+                  {purchaseReturnFormError}
+                </p>
+              )}
+
+              <div className="flex flex-col gap-3 rounded-xl bg-muted/50 p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-xs text-muted-foreground">Return value</p>
+                  <p className="font-display text-xl font-bold">
+                    {fmtMoney(purchaseReturnAmount, currency)}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  className="bg-emerald-700 text-white hover:bg-emerald-800"
+                  disabled={
+                    createPurchaseReturnMutation.isPending ||
+                    !returningPurchase.items.some(
+                      (line) => (Number(purchaseReturnQuantities[line.id]) || 0) > 0,
+                    )
+                  }
+                  onClick={submitPurchaseReturn}
+                >
+                  <RotateCcw className="mr-2 size-4" />
+                  {createPurchaseReturnMutation.isPending ? "Recording return..." : "Confirm return"}
                 </Button>
               </div>
             </div>

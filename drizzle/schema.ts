@@ -393,6 +393,59 @@ export const purchaseItems = pgTable(
   ],
 );
 
+export const purchaseReturns = pgTable(
+  "purchase_returns",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerId: uuid("owner_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    returnNo: text("return_no").notNull(),
+    purchaseId: uuid("purchase_id")
+      .notNull()
+      .references(() => purchaseBills.id, { onDelete: "restrict" }),
+    supplierName: text("supplier_name").notNull(),
+    returnedAt: date("returned_at", { mode: "string" }).notNull(),
+    refundMethod: text("refund_method").notNull(), // cash | bank | credit
+    total: numeric("total", { precision: 12, scale: 2 }).notNull().default("0"),
+    notes: text("notes"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("purchase_returns_owner_idx").on(t.ownerId),
+    index("purchase_returns_purchase_idx").on(t.purchaseId),
+    index("purchase_returns_date_idx").on(t.ownerId, t.returnedAt),
+    uniqueIndex("purchase_returns_owner_no_uq").on(t.ownerId, t.returnNo),
+  ],
+);
+
+export const purchaseReturnItems = pgTable(
+  "purchase_return_items",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerId: uuid("owner_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    returnId: uuid("return_id")
+      .notNull()
+      .references(() => purchaseReturns.id, { onDelete: "cascade" }),
+    purchaseItemId: uuid("purchase_item_id")
+      .notNull()
+      .references(() => purchaseItems.id, { onDelete: "restrict" }),
+    itemId: uuid("item_id").references(() => tradeItems.id, { onDelete: "set null" }),
+    itemName: text("item_name").notNull(),
+    unit: text("unit").notNull().default("pcs"),
+    quantity: integer("quantity").notNull().default(1),
+    unitCost: numeric("unit_cost", { precision: 12, scale: 2 }).notNull().default("0"),
+    lineTotal: numeric("line_total", { precision: 12, scale: 2 }).notNull().default("0"),
+  },
+  (t) => [
+    index("purchase_return_items_owner_idx").on(t.ownerId),
+    index("purchase_return_items_return_idx").on(t.returnId),
+    index("purchase_return_items_purchase_item_idx").on(t.purchaseItemId),
+  ],
+);
+
 export const salesBills = pgTable(
   "sales_bills",
   {

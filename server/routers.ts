@@ -153,12 +153,24 @@ function computeSupplierDueSummary(purchaseRows: unknown): {
   unpaidSupplierCount: number;
 } {
   const list = Array.isArray(purchaseRows) ? purchaseRows : [];
-  let dueTotal = 0;
-  let unpaidCount = 0;
+  const dueBySupplier = new Map<string, number>();
 
   for (const raw of list) {
     if (!raw || typeof raw !== "object") continue;
     const row = raw as Record<string, unknown>;
+
+    const partyKey = String(row.supplierName ?? "").trim().toLowerCase() || "unknown";
+    const kind = String(row.entryKind ?? row.type ?? "purchase").toLowerCase();
+    if (kind.includes("return")) {
+      if (String(row.refundMethod ?? "").toLowerCase() === "credit") {
+        const returned = Math.max(0, Number(row.total ?? row.subtotal ?? 0) || 0);
+        dueBySupplier.set(
+          partyKey,
+          roundMoney((dueBySupplier.get(partyKey) ?? 0) - returned),
+        );
+      }
+      continue;
+    }
 
     const explicitDue =
       row.due ?? row.balanceDue ?? row.dueAmount ?? row.amountDue ?? row.payable ?? null;
@@ -175,16 +187,16 @@ function computeSupplierDueSummary(purchaseRows: unknown): {
       itemDue = Math.max(0, total - paid);
     }
 
-    const roundedDue = roundMoney(itemDue);
-    if (roundedDue > 0) {
-      dueTotal = roundMoney(dueTotal + roundedDue);
-      unpaidCount += 1;
-    }
+    dueBySupplier.set(
+      partyKey,
+      roundMoney((dueBySupplier.get(partyKey) ?? 0) + roundMoney(itemDue)),
+    );
   }
 
+  const positiveDues = [...dueBySupplier.values()].map((due) => Math.max(0, due));
   return {
-    suppliersDueTotal: dueTotal,
-    unpaidSupplierCount: unpaidCount,
+    suppliersDueTotal: roundMoney(positiveDues.reduce((sum, due) => sum + due, 0)),
+    unpaidSupplierCount: positiveDues.filter((due) => due > 0).length,
   };
 }
 
@@ -2857,6 +2869,39 @@ const salesPurchaseRouter = router({
     }),
 
   listPurchases: protectedProcedure.query(({ ctx }) => q.listPurchaseBills(ctx.clinicOwnerId)),
+  listPurchaseReturns: protectedProcedure.query(({ ctx }) =>
+    q.listPurchaseReturns(ctx.clinicOwnerId),
+  ),
+
+  createPurchaseReturn: activeMemberProcedure
+    .input(
+      z.object({
+        purchaseId: z.uuid(),
+        returnedAt: isoDate.optional(),
+        items: z
+          .array(
+            z.object({
+              purchaseItemId: z.uuid(),
+              quantity: z.number().int().min(1).max(1_000_000),
+            }),
+          )
+          .min(1, "Select at least one item to return."),
+        idempotencyKey: idempotencyKeySchema,
+      }),
+    )
+    .mutation(async ({ ctx, input }) =>
+      await runIdempotent(
+        `salesPurchase.createPurchaseReturn:${ctx.clinicOwnerId}:${input.purchaseId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.createPurchaseReturn(ctx.clinicOwnerId, input);
+          } catch (e) {
+            throw mapMutationError(e, "Could not record purchase return.");
+          }
+        },
+      ),
+    ),
 
   createPurchase: activeMemberProcedure
     .input(
@@ -3381,6 +3426,7 @@ const accountingRouter = router({
       saleRowsResult,
       salesReturnRowsResult,
       purchaseRowsResult,
+      purchaseReturnRowsResult,
       itemRowsResult,
     ] =
       await Promise.all([
@@ -3396,6 +3442,9 @@ const accountingRouter = router({
           : Promise.resolve([]),
         typeof q.listPurchaseBills === "function"
           ? q.listPurchaseBills(ctx.clinicOwnerId).catch(() => [])
+          : Promise.resolve([]),
+        typeof q.listPurchaseReturns === "function"
+          ? q.listPurchaseReturns(ctx.clinicOwnerId).catch(() => [])
           : Promise.resolve([]),
         typeof q.listTradeItems === "function"
           ? q.listTradeItems(ctx.clinicOwnerId).catch(() => [])
@@ -3418,7 +3467,10 @@ const accountingRouter = router({
     const stockSalesTotal = roundMoney(Math.max(0, stockSalesGross - stockSalesReturns));
     const combinedSalesTotal = roundMoney(clinicSalesTotal + stockSalesTotal);
 
-    const { suppliersDueTotal, unpaidSupplierCount } = computeSupplierDueSummary(purchaseRowsResult);
+    const { suppliersDueTotal, unpaidSupplierCount } = computeSupplierDueSummary([
+      ...(Array.isArray(purchaseRowsResult) ? purchaseRowsResult : []),
+      ...(Array.isArray(purchaseReturnRowsResult) ? purchaseReturnRowsResult : []),
+    ]);
     const { closingStockValue, closingStockUnits } = computeClosingStockSummary(itemRowsResult);
 
     const baseObj =
@@ -3459,12 +3511,21 @@ const accountingRouter = router({
       const fromDate = input?.fromDate ?? "2026-04-13";
       const toDate = input?.toDate ?? new Date().toISOString().slice(0, 10);
 
-      const [trialRows, journalRows, itemRows, purchaseRows, salesRows, salesReturnRows, expenseRows] =
-        await Promise.all([
+      const [
+        trialRows,
+        journalRows,
+        itemRows,
+        purchaseRows,
+        purchaseReturnRows,
+        salesRows,
+        salesReturnRows,
+        expenseRows,
+      ] = await Promise.all([
           q.trialBalance(ctx.clinicOwnerId).catch(() => []),
           q.journal(ctx.clinicOwnerId, 500).catch(() => []),
           q.listTradeItems(ctx.clinicOwnerId).catch(() => []),
           q.listPurchaseBills(ctx.clinicOwnerId).catch(() => []),
+          q.listPurchaseReturns(ctx.clinicOwnerId).catch(() => []),
           q.listSalesBills(ctx.clinicOwnerId).catch(() => []),
           typeof q.listSalesReturns === "function"
             ? q.listSalesReturns(ctx.clinicOwnerId).catch(() => [])
@@ -3478,7 +3539,7 @@ const accountingRouter = router({
         trialRows,
         journalRows,
         itemRows,
-        purchaseRows,
+        purchaseRows: [...purchaseRows, ...purchaseReturnRows],
         salesRows: [...salesRows, ...salesReturnRows],
         expenseRows,
         closingStockOverride: input?.closingStockOverride,
@@ -3505,12 +3566,21 @@ const accountingRouter = router({
       const fromDate = input?.fromDate ?? "2026-04-13";
       const toDate = input?.asOfDate ?? new Date().toISOString().slice(0, 10);
 
-      const [trialRows, journalRows, itemRows, purchaseRows, salesRows, salesReturnRows, expenseRows] =
-        await Promise.all([
+      const [
+        trialRows,
+        journalRows,
+        itemRows,
+        purchaseRows,
+        purchaseReturnRows,
+        salesRows,
+        salesReturnRows,
+        expenseRows,
+      ] = await Promise.all([
           q.trialBalance(ctx.clinicOwnerId).catch(() => []),
           q.journal(ctx.clinicOwnerId, 500).catch(() => []),
           q.listTradeItems(ctx.clinicOwnerId).catch(() => []),
           q.listPurchaseBills(ctx.clinicOwnerId).catch(() => []),
+          q.listPurchaseReturns(ctx.clinicOwnerId).catch(() => []),
           q.listSalesBills(ctx.clinicOwnerId).catch(() => []),
           typeof q.listSalesReturns === "function"
             ? q.listSalesReturns(ctx.clinicOwnerId).catch(() => [])
@@ -3524,7 +3594,7 @@ const accountingRouter = router({
         trialRows,
         journalRows,
         itemRows,
-        purchaseRows,
+        purchaseRows: [...purchaseRows, ...purchaseReturnRows],
         salesRows: [...salesRows, ...salesReturnRows],
         expenseRows,
         closingStockOverride: input?.closingStockOverride,

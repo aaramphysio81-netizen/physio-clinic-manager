@@ -43,10 +43,11 @@ vi.mock("./db", () => ({
   createItem: vi.fn(),
   deleteItem: vi.fn(),
   createSalesReturn: vi.fn(),
+  createPurchaseReturn: vi.fn(),
 }));
 
 const { sanitizeBasename } = await import("./routers");
-const { createSalesReturn } = await import("./db");
+const { createPurchaseReturn, createSalesReturn } = await import("./db");
 const { storageDeleteOwned, StorageError } = await import("./_core/storage");
 const { registerLocalUser, EmailTakenError } = await import("./_core/auth");
 
@@ -199,6 +200,57 @@ describe("salesPurchase.createSalesReturn", () => {
     expect(error).toBeInstanceOf(TRPCError);
     expect((error as TRPCError).code).toBe("BAD_REQUEST");
     expect(createSalesReturn).not.toHaveBeenCalled();
+  });
+});
+
+describe("salesPurchase.createPurchaseReturn", () => {
+  const ownerCaller = () =>
+    makeCaller({
+      c: {} as never,
+      db: {} as never,
+      user: { id: "clinic-owner", role: "owner" } as never,
+    });
+
+  it("records a validated return against the signed-in clinic owner", async () => {
+    const purchaseId = "11111111-1111-4111-8111-111111111111";
+    const purchaseItemId = "22222222-2222-4222-8222-222222222222";
+    const input = {
+      purchaseId,
+      returnedAt: "2026-12-20",
+      items: [{ purchaseItemId, quantity: 1 }],
+      idempotencyKey: "purchase-return-test-1",
+    };
+    vi.mocked(createPurchaseReturn).mockResolvedValueOnce({
+      id: "33333333-3333-4333-8333-333333333333",
+      returnNo: "PR-0001",
+      purchaseId,
+      purchaseNo: "PUR-0001",
+      supplierName: "Test supplier",
+      returnedAt: input.returnedAt,
+      refundMethod: "credit",
+      total: 250,
+      items: [{ purchaseItemId, itemName: "Bandage", quantity: 1, lineTotal: 250 }],
+    });
+
+    const result = await ownerCaller().salesPurchase.createPurchaseReturn(input);
+
+    expect(createPurchaseReturn).toHaveBeenCalledWith("clinic-owner", input);
+    expect(result.returnNo).toBe("PR-0001");
+    expect(result.refundMethod).toBe("credit");
+  });
+
+  it("rejects a return without item quantities before touching purchase data", async () => {
+    vi.mocked(createPurchaseReturn).mockClear();
+    const error = await ownerCaller()
+      .salesPurchase.createPurchaseReturn({
+        purchaseId: "11111111-1111-4111-8111-111111111111",
+        items: [],
+      })
+      .catch((e) => e);
+
+    expect(error).toBeInstanceOf(TRPCError);
+    expect((error as TRPCError).code).toBe("BAD_REQUEST");
+    expect(createPurchaseReturn).not.toHaveBeenCalled();
   });
 });
 
