@@ -3202,6 +3202,36 @@ const salesPurchaseRouter = router({
 
   listSales: protectedProcedure.query(({ ctx }) => q.listSalesBills(ctx.clinicOwnerId)),
 
+  createSalesReturn: activeMemberProcedure
+    .input(
+      z.object({
+        salesId: z.uuid(),
+        returnedAt: isoDate.optional(),
+        items: z
+          .array(
+            z.object({
+              salesItemId: z.uuid(),
+              quantity: z.number().int().min(1).max(1_000_000),
+            }),
+          )
+          .min(1, "Select at least one item to return."),
+        idempotencyKey: idempotencyKeySchema,
+      }),
+    )
+    .mutation(async ({ ctx, input }) =>
+      await runIdempotent(
+        `salesPurchase.createSalesReturn:${ctx.clinicOwnerId}:${input.salesId}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.createSalesReturn(ctx.clinicOwnerId, input);
+          } catch (e) {
+            throw mapMutationError(e, "Could not record sales return.");
+          }
+        },
+      ),
+    ),
+
   createSale: activeMemberProcedure
     .input(
       z.object({
@@ -3345,7 +3375,14 @@ const accountingRouter = router({
     }),
 
   overview: protectedProcedure.query(async ({ ctx }) => {
-    const [overviewData, billRowsResult, saleRowsResult, purchaseRowsResult, itemRowsResult] =
+    const [
+      overviewData,
+      billRowsResult,
+      saleRowsResult,
+      salesReturnRowsResult,
+      purchaseRowsResult,
+      itemRowsResult,
+    ] =
       await Promise.all([
         q.accountingOverview(ctx.clinicOwnerId),
         typeof q.listBills === "function"
@@ -3353,6 +3390,9 @@ const accountingRouter = router({
           : Promise.resolve([]),
         typeof q.listSalesBills === "function"
           ? q.listSalesBills(ctx.clinicOwnerId).catch(() => [])
+          : Promise.resolve([]),
+        typeof q.listSalesReturns === "function"
+          ? q.listSalesReturns(ctx.clinicOwnerId).catch(() => [])
           : Promise.resolve([]),
         typeof q.listPurchaseBills === "function"
           ? q.listPurchaseBills(ctx.clinicOwnerId).catch(() => [])
@@ -3366,10 +3406,16 @@ const accountingRouter = router({
       Array.isArray(billRowsResult) ? (billRowsResult as { total?: string | number | null }[]) : []
     ).reduce((sum, b) => sum + roundMoney(Number(b?.total ?? 0)), 0);
 
-    const stockSalesTotal = (
+    const stockSalesGross = (
       Array.isArray(saleRowsResult) ? (saleRowsResult as { total?: string | number | null }[]) : []
     ).reduce((sum, s) => sum + roundMoney(Number(s?.total ?? 0)), 0);
 
+    const stockSalesReturns = (
+      Array.isArray(salesReturnRowsResult)
+        ? (salesReturnRowsResult as { total?: string | number | null }[])
+        : []
+    ).reduce((sum, returned) => sum + roundMoney(Number(returned?.total ?? 0)), 0);
+    const stockSalesTotal = roundMoney(Math.max(0, stockSalesGross - stockSalesReturns));
     const combinedSalesTotal = roundMoney(clinicSalesTotal + stockSalesTotal);
 
     const { suppliersDueTotal, unpaidSupplierCount } = computeSupplierDueSummary(purchaseRowsResult);
@@ -3413,13 +3459,16 @@ const accountingRouter = router({
       const fromDate = input?.fromDate ?? "2026-04-13";
       const toDate = input?.toDate ?? new Date().toISOString().slice(0, 10);
 
-      const [trialRows, journalRows, itemRows, purchaseRows, salesRows, expenseRows] =
+      const [trialRows, journalRows, itemRows, purchaseRows, salesRows, salesReturnRows, expenseRows] =
         await Promise.all([
           q.trialBalance(ctx.clinicOwnerId).catch(() => []),
           q.journal(ctx.clinicOwnerId, 500).catch(() => []),
           q.listTradeItems(ctx.clinicOwnerId).catch(() => []),
           q.listPurchaseBills(ctx.clinicOwnerId).catch(() => []),
           q.listSalesBills(ctx.clinicOwnerId).catch(() => []),
+          typeof q.listSalesReturns === "function"
+            ? q.listSalesReturns(ctx.clinicOwnerId).catch(() => [])
+            : Promise.resolve([]),
           q.listExpenses(ctx.clinicOwnerId, fromDate, toDate).catch(() => []),
         ]);
 
@@ -3430,7 +3479,7 @@ const accountingRouter = router({
         journalRows,
         itemRows,
         purchaseRows,
-        salesRows,
+        salesRows: [...salesRows, ...salesReturnRows],
         expenseRows,
         closingStockOverride: input?.closingStockOverride,
       });
@@ -3456,13 +3505,16 @@ const accountingRouter = router({
       const fromDate = input?.fromDate ?? "2026-04-13";
       const toDate = input?.asOfDate ?? new Date().toISOString().slice(0, 10);
 
-      const [trialRows, journalRows, itemRows, purchaseRows, salesRows, expenseRows] =
+      const [trialRows, journalRows, itemRows, purchaseRows, salesRows, salesReturnRows, expenseRows] =
         await Promise.all([
           q.trialBalance(ctx.clinicOwnerId).catch(() => []),
           q.journal(ctx.clinicOwnerId, 500).catch(() => []),
           q.listTradeItems(ctx.clinicOwnerId).catch(() => []),
           q.listPurchaseBills(ctx.clinicOwnerId).catch(() => []),
           q.listSalesBills(ctx.clinicOwnerId).catch(() => []),
+          typeof q.listSalesReturns === "function"
+            ? q.listSalesReturns(ctx.clinicOwnerId).catch(() => [])
+            : Promise.resolve([]),
           q.listExpenses(ctx.clinicOwnerId, fromDate, toDate).catch(() => []),
         ]);
 
@@ -3473,7 +3525,7 @@ const accountingRouter = router({
         journalRows,
         itemRows,
         purchaseRows,
-        salesRows,
+        salesRows: [...salesRows, ...salesReturnRows],
         expenseRows,
         closingStockOverride: input?.closingStockOverride,
       });

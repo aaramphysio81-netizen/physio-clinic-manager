@@ -42,9 +42,11 @@ vi.mock("./db", () => ({
   listItemsByOwner: vi.fn(),
   createItem: vi.fn(),
   deleteItem: vi.fn(),
+  createSalesReturn: vi.fn(),
 }));
 
 const { sanitizeBasename } = await import("./routers");
+const { createSalesReturn } = await import("./db");
 const { storageDeleteOwned, StorageError } = await import("./_core/storage");
 const { registerLocalUser, EmailTakenError } = await import("./_core/auth");
 
@@ -146,6 +148,57 @@ describe("files.remove", () => {
 
     expect(err).toBeInstanceOf(TRPCError);
     expect((err as TRPCError).code).toBe("BAD_REQUEST");
+  });
+});
+
+describe("salesPurchase.createSalesReturn", () => {
+  const ownerCaller = () =>
+    makeCaller({
+      c: {} as never,
+      db: {} as never,
+      user: { id: "clinic-owner", role: "owner" } as never,
+    });
+
+  it("records a validated return against the signed-in clinic owner", async () => {
+    const salesId = "11111111-1111-4111-8111-111111111111";
+    const salesItemId = "22222222-2222-4222-8222-222222222222";
+    const input = {
+      salesId,
+      returnedAt: "2026-12-20",
+      items: [{ salesItemId, quantity: 1 }],
+      idempotencyKey: "return-test-1",
+    };
+    vi.mocked(createSalesReturn).mockResolvedValueOnce({
+      id: "33333333-3333-4333-8333-333333333333",
+      returnNo: "RET-0001",
+      salesId,
+      salesNo: "SAL-0001",
+      customerName: "Test customer",
+      returnedAt: input.returnedAt,
+      refundMethod: "cash",
+      total: 250,
+      items: [{ salesItemId, itemName: "Bandage", quantity: 1, lineTotal: 250 }],
+    });
+
+    const result = await ownerCaller().salesPurchase.createSalesReturn(input);
+
+    expect(createSalesReturn).toHaveBeenCalledWith("clinic-owner", input);
+    expect(result.returnNo).toBe("RET-0001");
+    expect(result.refundMethod).toBe("cash");
+  });
+
+  it("rejects a return without item quantities before touching sales data", async () => {
+    vi.mocked(createSalesReturn).mockClear();
+    const error = await ownerCaller()
+      .salesPurchase.createSalesReturn({
+        salesId: "11111111-1111-4111-8111-111111111111",
+        items: [],
+      })
+      .catch((e) => e);
+
+    expect(error).toBeInstanceOf(TRPCError);
+    expect((error as TRPCError).code).toBe("BAD_REQUEST");
+    expect(createSalesReturn).not.toHaveBeenCalled();
   });
 });
 

@@ -443,6 +443,59 @@ export const salesItems = pgTable(
   ],
 );
 
+export const salesReturns = pgTable(
+  "sales_returns",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerId: uuid("owner_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    returnNo: text("return_no").notNull(),
+    salesId: uuid("sales_id")
+      .notNull()
+      .references(() => salesBills.id, { onDelete: "restrict" }),
+    customerName: text("customer_name").notNull(),
+    returnedAt: date("returned_at", { mode: "string" }).notNull(),
+    refundMethod: text("refund_method").notNull(), // cash | bank | credit
+    total: numeric("total", { precision: 12, scale: 2 }).notNull().default("0"),
+    notes: text("notes"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("sales_returns_owner_idx").on(t.ownerId),
+    index("sales_returns_sales_idx").on(t.salesId),
+    index("sales_returns_date_idx").on(t.ownerId, t.returnedAt),
+    uniqueIndex("sales_returns_owner_no_uq").on(t.ownerId, t.returnNo),
+  ],
+);
+
+export const salesReturnItems = pgTable(
+  "sales_return_items",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerId: uuid("owner_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    returnId: uuid("return_id")
+      .notNull()
+      .references(() => salesReturns.id, { onDelete: "cascade" }),
+    salesItemId: uuid("sales_item_id")
+      .notNull()
+      .references(() => salesItems.id, { onDelete: "restrict" }),
+    itemId: uuid("item_id").references(() => tradeItems.id, { onDelete: "set null" }),
+    itemName: text("item_name").notNull(),
+    unit: text("unit").notNull().default("pcs"),
+    quantity: integer("quantity").notNull().default(1),
+    unitPrice: numeric("unit_price", { precision: 12, scale: 2 }).notNull().default("0"),
+    lineTotal: numeric("line_total", { precision: 12, scale: 2 }).notNull().default("0"),
+  },
+  (t) => [
+    index("sales_return_items_owner_idx").on(t.ownerId),
+    index("sales_return_items_return_idx").on(t.returnId),
+    index("sales_return_items_sales_item_idx").on(t.salesItemId),
+  ],
+);
+
 // Provision bills — holds IPD/patient item usage with stock deducted immediately until consolidated into a sales bill.
 export const provisionBills = pgTable(
   "provision_bills",

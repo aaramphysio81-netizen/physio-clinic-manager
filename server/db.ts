@@ -21,6 +21,8 @@ import {
   receipts,
   salesBills,
   salesItems,
+  salesReturnItems,
+  salesReturns,
   settings,
   tradeItems,
 } from "../drizzle/schema";
@@ -49,6 +51,7 @@ import {
   postPurchase,
   postReceipt,
   postSale,
+  postSalesReturn,
   settleLiability,
   transferCashBank,
   trialBalance,
@@ -192,7 +195,7 @@ async function lockCatalogAndAdjustStockWith(
   tx: DbExecutor,
   ownerId: string,
   deltasByItemId: Map<string, number>,
-  opts?: { enforceNonNegativeOnDeduct?: boolean },
+  opts?: { enforceNonNegativeOnDeduct?: boolean; allowInactive?: boolean },
 ) {
   const targetIds = [...deltasByItemId.keys()];
   const catalog =
@@ -213,7 +216,7 @@ async function lockCatalogAndAdjustStockWith(
           .where(
             and(
               eq(tradeItems.ownerId, ownerId),
-              eq(tradeItems.isActive, true),
+              ...(opts?.allowInactive ? [] : [eq(tradeItems.isActive, true)]),
               inArray(tradeItems.id, targetIds),
             ),
           )
@@ -5926,14 +5929,208 @@ export async function consolidateBill(
 
 export const consolidateProvisionBills = consolidateBill;
 
+export async function createSalesReturn(
+  ownerId: string,
+  input: {
+    salesId: string;
+    returnedAt?: string;
+    items: { salesItemId: string; quantity: number }[];
+  },
+) {
+  if (input.items.length === 0) throw new Error("Select at least one item to return.");
+
+  const returnId = crypto.randomUUID();
+  const returnedAt = input.returnedAt || todayISO();
+
+  return await runTx(async (tx) => {
+    const [sale] = await tx
+      .select()
+      .from(salesBills)
+      .where(and(eq(salesBills.id, input.salesId), eq(salesBills.ownerId, ownerId)))
+      .for("update")
+      .limit(1);
+    if (!sale) throw new Error("Sales bill not found.");
+    if (returnedAt < sale.soldAt) {
+      throw new Error("Return date cannot be before the original sales bill.");
+    }
+
+    const originalItems = await tx
+      .select()
+      .from(salesItems)
+      .where(and(eq(salesItems.salesId, sale.id), eq(salesItems.ownerId, ownerId)));
+    const priorReturns = await tx
+      .select({ id: salesReturns.id, total: salesReturns.total })
+      .from(salesReturns)
+      .where(and(eq(salesReturns.salesId, sale.id), eq(salesReturns.ownerId, ownerId)));
+    const priorReturnItems =
+      priorReturns.length > 0
+        ? await tx
+            .select({
+              salesItemId: salesReturnItems.salesItemId,
+              quantity: salesReturnItems.quantity,
+            })
+            .from(salesReturnItems)
+            .where(
+              and(
+                eq(salesReturnItems.ownerId, ownerId),
+                inArray(
+                  salesReturnItems.returnId,
+                  priorReturns.map((r) => r.id),
+                ),
+              ),
+            )
+        : [];
+
+    const returnedQtyBySaleItem = new Map<string, number>();
+    for (const returned of priorReturnItems) {
+      returnedQtyBySaleItem.set(
+        returned.salesItemId,
+        (returnedQtyBySaleItem.get(returned.salesItemId) ?? 0) + returned.quantity,
+      );
+    }
+
+    const saleItemById = new Map(originalItems.map((item) => [item.id, item]));
+    const requestedIds = new Set<string>();
+    const selected = input.items.map((requested) => {
+      if (requestedIds.has(requested.salesItemId)) {
+        throw new Error("An invoice item can only be selected once per return.");
+      }
+      requestedIds.add(requested.salesItemId);
+      const original = saleItemById.get(requested.salesItemId);
+      if (!original) throw new Error("A selected item does not belong to this sales bill.");
+      if (!original.itemId) {
+        throw new Error(`"${original.itemName}" is no longer linked to inventory and cannot be returned.`);
+      }
+
+      const quantity = Math.floor(Number(requested.quantity) || 0);
+      const remaining =
+        original.quantity - (returnedQtyBySaleItem.get(original.id) ?? 0);
+      if (quantity <= 0 || quantity > remaining) {
+        throw new Error(
+          `Return quantity for "${original.itemName}" must be between 1 and ${Math.max(0, remaining)}.`,
+        );
+      }
+      return { original, quantity, unitPrice: num(original.unitPrice) };
+    });
+
+    const returnedGross = round2(
+      selected.reduce((sum, line) => sum + line.quantity * line.unitPrice, 0),
+    );
+    const subtotal = num(sale.subtotal);
+    const saleTotal = num(sale.total);
+    const alreadyReturned = round2(priorReturns.reduce((sum, row) => sum + num(row.total), 0));
+    const returnTotal =
+      subtotal > 0
+        ? Math.min(
+            round2(Math.max(0, saleTotal - alreadyReturned)),
+            round2((returnedGross * saleTotal) / subtotal),
+          )
+        : 0;
+
+    let remainingReturnTotal = returnTotal;
+    let remainingGross = returnedGross;
+    const lineTotals = selected.map((line, index) => {
+      if (index === selected.length - 1) return remainingReturnTotal;
+      const gross = line.quantity * line.unitPrice;
+      const amount =
+        remainingGross > 0
+          ? Math.min(remainingReturnTotal, round2((remainingReturnTotal * gross) / remainingGross))
+          : 0;
+      remainingReturnTotal = round2(remainingReturnTotal - amount);
+      remainingGross = round2(remainingGross - gross);
+      return amount;
+    });
+
+    const qtyDeltas = new Map<string, number>();
+    for (const { original, quantity } of selected) {
+      const itemId = original.itemId!;
+      qtyDeltas.set(itemId, (qtyDeltas.get(itemId) ?? 0) + quantity);
+    }
+    await lockCatalogAndAdjustStockWith(tx, ownerId, qtyDeltas, { allowInactive: true });
+
+    const returnRows = await tx
+      .select({ returnNo: salesReturns.returnNo })
+      .from(salesReturns)
+      .where(eq(salesReturns.ownerId, ownerId));
+    const returnNo = allocateNextFormattedCode(
+      returnRows.map((row) => row.returnNo),
+      "RET",
+      4,
+    );
+    const refundMethod =
+      sale.paymentMethod === "credit"
+        ? "credit"
+        : sale.paymentMethod === "bank"
+          ? "bank"
+          : "cash";
+
+    await tx.insert(salesReturns).values({
+      id: returnId,
+      ownerId,
+      returnNo,
+      salesId: sale.id,
+      customerName: sale.customerName,
+      returnedAt,
+      refundMethod,
+      total: str(returnTotal),
+      notes: `Return against ${sale.salesNo}`,
+    });
+    await tx.insert(salesReturnItems).values(
+      selected.map(({ original, quantity }, index) => ({
+        ownerId,
+        returnId,
+        salesItemId: original.id,
+        itemId: original.itemId,
+        itemName: original.itemName,
+        unit: original.unit,
+        quantity,
+        unitPrice: str(num(original.unitPrice)),
+        lineTotal: str(lineTotals[index] ?? 0),
+      })),
+    );
+    await postSalesReturn(
+      ownerId,
+      {
+        id: returnId,
+        returnNo,
+        salesNo: sale.salesNo,
+        customerName: sale.customerName,
+        total: returnTotal,
+        returnedAt,
+        refundMethod,
+      },
+      tx,
+    );
+
+    return {
+      id: returnId,
+      returnNo,
+      salesId: sale.id,
+      salesNo: sale.salesNo,
+      customerName: sale.customerName,
+      returnedAt,
+      refundMethod,
+      total: returnTotal,
+      items: selected.map(({ original, quantity }, index) => ({
+        salesItemId: original.id,
+        itemName: original.itemName,
+        quantity,
+        lineTotal: lineTotals[index] ?? 0,
+      })),
+    };
+  }, ownerId);
+}
+
 export async function listSalesBills(ownerId: string) {
-  const [billsRows, itemRows] = await Promise.all([
+  const [billsRows, itemRows, returnRows, returnItemRows] = await Promise.all([
     db
       .select()
       .from(salesBills)
       .where(eq(salesBills.ownerId, ownerId))
       .orderBy(desc(salesBills.soldAt), desc(salesBills.createdAt)),
     db.select().from(salesItems).where(eq(salesItems.ownerId, ownerId)),
+    db.select().from(salesReturns).where(eq(salesReturns.ownerId, ownerId)),
+    db.select().from(salesReturnItems).where(eq(salesReturnItems.ownerId, ownerId)),
   ]);
 
   const itemsBySale = new Map<string, typeof itemRows>();
@@ -5943,9 +6140,25 @@ export async function listSalesBills(ownerId: string) {
     itemsBySale.set(it.salesId, list);
   }
 
+  const returnItemsBySalesItem = new Map<string, number>();
+  for (const item of returnItemRows) {
+    returnItemsBySalesItem.set(
+      item.salesItemId,
+      (returnItemsBySalesItem.get(item.salesItemId) ?? 0) + item.quantity,
+    );
+  }
+  const returnTotalsBySale = new Map<string, number>();
+  for (const returned of returnRows) {
+    returnTotalsBySale.set(
+      returned.salesId,
+      round2((returnTotalsBySale.get(returned.salesId) ?? 0) + num(returned.total)),
+    );
+  }
+
   return billsRows.map((b) => {
     const total = num(b.total);
     const paidAmount = num(b.paidAmount);
+    const returnedAmount = returnTotalsBySale.get(b.id) ?? 0;
     return {
       id: b.id,
       salesNo: b.salesNo,
@@ -5957,7 +6170,8 @@ export async function listSalesBills(ownerId: string) {
       discount: num(b.discount),
       total,
       paidAmount,
-      dueAmount: dueOf(total, paidAmount),
+      dueAmount: dueOf(Math.max(0, total - returnedAmount), paidAmount),
+      returnedAmount,
       notes: b.notes,
       items: (itemsBySale.get(b.id) ?? []).map((it) => ({
         id: it.id,
@@ -5965,11 +6179,41 @@ export async function listSalesBills(ownerId: string) {
         itemName: it.itemName,
         unit: it.unit,
         quantity: it.quantity,
+        returnedQuantity: returnItemsBySalesItem.get(it.id) ?? 0,
         unitPrice: num(it.unitPrice),
         lineTotal: num(it.lineTotal),
       })),
     };
   });
+}
+
+export async function listSalesReturns(ownerId: string) {
+  const [returnRows, saleRows] = await Promise.all([
+    db
+      .select()
+      .from(salesReturns)
+      .where(eq(salesReturns.ownerId, ownerId))
+      .orderBy(desc(salesReturns.returnedAt), desc(salesReturns.createdAt)),
+    db
+      .select({ id: salesBills.id, salesNo: salesBills.salesNo })
+      .from(salesBills)
+      .where(eq(salesBills.ownerId, ownerId)),
+  ]);
+  const salesNoById = new Map(saleRows.map((sale) => [sale.id, sale.salesNo]));
+  return returnRows.map((returned) => ({
+    id: returned.id,
+    returnNo: returned.returnNo,
+    salesId: returned.salesId,
+    salesNo: salesNoById.get(returned.salesId) ?? "",
+    customerName: returned.customerName,
+    returnedAt: returned.returnedAt,
+    soldAt: returned.returnedAt,
+    refundMethod: returned.refundMethod,
+    total: num(returned.total),
+    subtotal: num(returned.total),
+    entryKind: "return",
+    notes: returned.notes,
+  }));
 }
 
 export async function deleteSalesBill(ownerId: string, salesId: string) {
@@ -5990,6 +6234,15 @@ export async function deleteSalesBill(ownerId: string, salesId: string) {
       .limit(1);
 
     if (!sale) return null;
+
+    const existingReturns = await tx
+      .select({ id: salesReturns.id })
+      .from(salesReturns)
+      .where(and(eq(salesReturns.salesId, sale.id), eq(salesReturns.ownerId, ownerId)))
+      .limit(1);
+    if (existingReturns.length > 0) {
+      throw new Error("This sales bill has returns recorded and can no longer be deleted.");
+    }
 
     const linkedProvisionIds = Array.from(
       new Set([

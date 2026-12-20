@@ -43,6 +43,13 @@
       "when": 1797700697619,
       "tag": "0005_owner_password_reset_codes",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797762151874,
+      "tag": "0006_married_mauler",
+      "breakpoints": true
     }
   ]
 }

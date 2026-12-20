@@ -47,7 +47,6 @@ export default defineConfig({
         "**/drizzle/**",
         "**/.env",
         "**/.env.*",
-        "**/node_modules/**",
       ],
     },
     proxy: {

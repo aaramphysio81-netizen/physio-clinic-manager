@@ -20,6 +20,8 @@ import {
   receipts,
   salesBills,
   salesItems,
+  salesReturnItems,
+  salesReturns,
   tradeItems,
 } from "../drizzle/schema";
 import {
@@ -309,7 +311,17 @@ export async function computeActualClosingStock(
 ): Promise<ActualClosingStockSummary> {
   const runner = tx ?? db;
 
-  const [itemRows, pBills, pItems, sBills, sItems, openProvisions, provItems] = await Promise.all([
+  const [
+    itemRows,
+    pBills,
+    pItems,
+    sBills,
+    sItems,
+    openProvisions,
+    provItems,
+    returnRows,
+    returnItems,
+  ] = await Promise.all([
     runner.select().from(tradeItems).where(eq(tradeItems.ownerId, ownerId)),
     runner.select().from(purchaseBills).where(eq(purchaseBills.ownerId, ownerId)),
     runner.select().from(purchaseItems).where(eq(purchaseItems.ownerId, ownerId)),
@@ -320,6 +332,8 @@ export async function computeActualClosingStock(
       .from(provisionBills)
       .where(and(eq(provisionBills.ownerId, ownerId), eq(provisionBills.status, "open"))),
     runner.select().from(provisionBillItems).where(eq(provisionBillItems.ownerId, ownerId)),
+    runner.select().from(salesReturns).where(eq(salesReturns.ownerId, ownerId)),
+    runner.select().from(salesReturnItems).where(eq(salesReturnItems.ownerId, ownerId)),
   ]);
 
   const cleanStart = opts?.startDate ? toLocalDateISO(opts.startDate) : null;
@@ -357,6 +371,20 @@ export async function computeActualClosingStock(
     if (!si.itemId || !validSaleIds.has(si.salesId)) continue;
     const qty = Math.max(0, num(si.quantity));
     soldMap.set(si.itemId, round2((soldMap.get(si.itemId) ?? 0) + qty));
+  }
+
+  const validReturnIds = new Set(
+    returnRows
+      .filter((r) => inDateWindow(toLocalDateISO(r.returnedAt)))
+      .map((r) => r.id),
+  );
+  for (const returned of returnItems) {
+    if (!returned.itemId || !validReturnIds.has(returned.returnId)) continue;
+    const qty = Math.max(0, num(returned.quantity));
+    soldMap.set(
+      returned.itemId,
+      Math.max(0, round2((soldMap.get(returned.itemId) ?? 0) - qty)),
+    );
   }
 
   for (const prov of openProvisions) {
@@ -561,6 +589,70 @@ export async function deleteVoucherById(
               .where(and(eq(tradeItems.id, itemId), eq(tradeItems.ownerId, ownerId)));
           }
         }
+      }
+    } else if (entry.sourceType === "sales_return" && entry.sourceId) {
+      const [salesReturn] = await d
+        .select({ id: salesReturns.id })
+        .from(salesReturns)
+        .where(
+          and(
+            eq(salesReturns.id, entry.sourceId),
+            eq(salesReturns.ownerId, ownerId),
+          ),
+        )
+        .limit(1);
+      if (salesReturn) {
+        const returnLines = await d
+          .select({ itemId: salesReturnItems.itemId, quantity: salesReturnItems.quantity })
+          .from(salesReturnItems)
+          .where(
+            and(
+              eq(salesReturnItems.returnId, salesReturn.id),
+              eq(salesReturnItems.ownerId, ownerId),
+            ),
+          );
+        const qtyByItem = new Map<string, number>();
+        for (const line of returnLines) {
+          if (!line.itemId) continue;
+          const quantity = Math.max(0, num(line.quantity));
+          if (quantity > 0) {
+            qtyByItem.set(
+              line.itemId,
+              round2((qtyByItem.get(line.itemId) ?? 0) + quantity),
+            );
+          }
+        }
+
+        const itemIds = [...qtyByItem.keys()];
+        const catalog =
+          itemIds.length > 0
+            ? await d
+                .select({ id: tradeItems.id, stockQty: tradeItems.stockQty })
+                .from(tradeItems)
+                .where(and(eq(tradeItems.ownerId, ownerId), inArray(tradeItems.id, itemIds)))
+            : [];
+        const stockById = new Map(catalog.map((item) => [item.id, num(item.stockQty)]));
+        for (const [itemId, quantity] of qtyByItem.entries()) {
+          const current = stockById.get(itemId);
+          if (current !== undefined) {
+            await d
+              .update(tradeItems)
+              .set({ stockQty: round2(Math.max(0, current - quantity)), updatedAt: new Date() })
+              .where(and(eq(tradeItems.id, itemId), eq(tradeItems.ownerId, ownerId)));
+          }
+        }
+
+        await d
+          .delete(salesReturnItems)
+          .where(
+            and(
+              eq(salesReturnItems.returnId, salesReturn.id),
+              eq(salesReturnItems.ownerId, ownerId),
+            ),
+          );
+        await d
+          .delete(salesReturns)
+          .where(and(eq(salesReturns.id, salesReturn.id), eq(salesReturns.ownerId, ownerId)));
       }
     } else if (entry.sourceType === "sale_receipt" && entry.sourceId) {
       const saleId = entry.sourceId.split(":")[0]?.trim();
@@ -980,6 +1072,7 @@ export type PostInput = {
     | "opening"
     | "purchase"
     | "sale"
+    | "sales_return"
     | "sale_receipt";
   sourceId: string;
   lines: PostLine[];
@@ -1434,6 +1527,57 @@ export async function postSale(
     }
 
     return saleEntryId;
+  });
+}
+
+export async function postSalesReturn(
+  ownerId: string,
+  salesReturn: {
+    id: string;
+    returnNo: string;
+    salesNo: string;
+    customerName: string;
+    total: number;
+    returnedAt: string;
+    refundMethod: string;
+  },
+  tx?: LedgerExecutor,
+) {
+  const total = round2(salesReturn.total);
+  if (total <= 0) return null;
+
+  return await withLedgerTx(tx, async (d) => {
+    await acquireOwnerLock(d, ownerId);
+    const paymentCode =
+      salesReturn.refundMethod === "credit"
+        ? (await ensurePartyLedger(ownerId, salesReturn.customerName, d)).code
+        : accountForMethod(salesReturn.refundMethod);
+
+    return await postEntry(
+      ownerId,
+      {
+        entryDate: toLocalDateISO(salesReturn.returnedAt) ?? todayISO(),
+        description: `Sales Return ${salesReturn.returnNo} (${salesReturn.salesNo}) — ${salesReturn.customerName}`,
+        sourceType: "sales_return",
+        sourceId: salesReturn.id,
+        lines: [
+          {
+            code: REVENUE_CODE,
+            debit: total,
+            memo: `${salesReturn.returnNo} — ${salesReturn.salesNo}`,
+          },
+          {
+            code: paymentCode,
+            credit: total,
+            memo:
+              salesReturn.refundMethod === "credit"
+                ? `Reduce customer balance — ${salesReturn.customerName}`
+                : `Refund by ${salesReturn.refundMethod}`,
+          },
+        ],
+      },
+      d,
+    );
   });
 }
 
