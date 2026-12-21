@@ -3238,6 +3238,7 @@ function BalanceSheetTab({
 export function ChartOfAccountsSection() {
   const { user } = useAuth();
   const canEditSettings = canEditPostedEntries(user?.role);
+  const isOwner = user?.role === "owner";
 
   const utils = trpc.useUtils();
   const overview = trpc.accounting.overview.useQuery(undefined, STANDARD_QUERY_OPTIONS);
@@ -3303,6 +3304,14 @@ export function ChartOfAccountsSection() {
   }, [utils]);
 
   const setLedgerBlocked = trpc.accounting.setLedgerBlocked.useMutation({
+    onSuccess: () => {
+      setLedgerStatusError(null);
+      refresh();
+    },
+    onError: (error) => setLedgerStatusError(error.message),
+  });
+
+  const deleteCustomerLedger = trpc.accounting.deleteCustomerLedger.useMutation({
     onSuccess: () => {
       setLedgerStatusError(null);
       refresh();
@@ -3417,6 +3426,27 @@ export function ChartOfAccountsSection() {
                           )}
                         >
                           {b.isBlocked ? "Unblock" : "Block"}
+                        </Button>
+                      )}
+                      {isOwner && b.group === "customer" && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={deleteCustomerLedger.isPending}
+                          onClick={() => {
+                            const confirmed = window.confirm(
+                              `Delete registered customer "${b.name}"? Ledgers with accounting history cannot be deleted.`,
+                            );
+                            if (!confirmed) return;
+                            setLedgerStatusError(null);
+                            deleteCustomerLedger.mutate({ ledgerId: b.id });
+                          }}
+                          className="h-7 shrink-0 rounded-lg px-2 text-[0.68rem] text-muted-foreground hover:text-destructive"
+                          aria-label={`Delete registered customer ${b.name}`}
+                          title="Delete registered customer"
+                        >
+                          <Trash2 className="size-3.5" />
                         </Button>
                       )}
                     </li>

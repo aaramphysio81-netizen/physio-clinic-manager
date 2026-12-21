@@ -42,6 +42,7 @@ import {
   accountingOverview,
   createLedger,
   createLiability,
+  deleteCustomerLedger,
   deleteAllVouchersInBooks as deleteAllVouchersInBooksRaw,
   deleteVoucherById as deleteVoucherByIdRaw,
   ledgerBalances,
@@ -66,6 +67,7 @@ export {
   accountingOverview,
   createLedger,
   createLiability,
+  deleteCustomerLedger,
   ledgerBalances,
   ledgerStatement,
   listLedgers,
@@ -485,7 +487,9 @@ async function deleteEntryForWith(
     | "opening"
     | "purchase"
     | "sale"
-    | "sale_receipt",
+    | "sale_receipt"
+    | "sales_return"
+    | "purchase_return",
   sourceId: string,
 ) {
   const rows = await exec
@@ -5133,6 +5137,82 @@ export async function createPurchaseReturn(
   }, ownerId);
 }
 
+export async function deletePurchaseReturn(ownerId: string, returnId: string) {
+  const cleanId = returnId.trim();
+  if (!cleanId) return null;
+
+  return await runTx(async (tx) => {
+    const [existing] = await tx
+      .select({ purchaseId: purchaseReturns.purchaseId })
+      .from(purchaseReturns)
+      .where(and(eq(purchaseReturns.id, cleanId), eq(purchaseReturns.ownerId, ownerId)))
+      .limit(1);
+    if (!existing) return null;
+
+    const [purchase] = await tx
+      .select({ id: purchaseBills.id })
+      .from(purchaseBills)
+      .where(
+        and(
+          eq(purchaseBills.id, existing.purchaseId),
+          eq(purchaseBills.ownerId, ownerId),
+        ),
+      )
+      .for("update")
+      .limit(1);
+    if (!purchase) return null;
+
+    const [returned] = await tx
+      .select({ id: purchaseReturns.id, returnNo: purchaseReturns.returnNo })
+      .from(purchaseReturns)
+      .where(and(eq(purchaseReturns.id, cleanId), eq(purchaseReturns.ownerId, ownerId)))
+      .for("update")
+      .limit(1);
+    if (!returned) return null;
+
+    const returnedItems = await tx
+      .select({
+        itemId: purchaseReturnItems.itemId,
+        quantity: purchaseReturnItems.quantity,
+      })
+      .from(purchaseReturnItems)
+      .where(
+        and(
+          eq(purchaseReturnItems.ownerId, ownerId),
+          eq(purchaseReturnItems.returnId, returned.id),
+        ),
+      )
+      .orderBy(asc(purchaseReturnItems.id))
+      .for("update");
+
+    const stockDeltas = new Map<string, number>();
+    for (const item of returnedItems) {
+      if (!item.itemId) continue;
+      stockDeltas.set(
+        item.itemId,
+        (stockDeltas.get(item.itemId) ?? 0) + Math.max(0, Math.floor(Number(item.quantity) || 0)),
+      );
+    }
+    await lockCatalogAndAdjustStockWith(tx, ownerId, stockDeltas, { allowInactive: true });
+
+    await deleteEntryForWith(tx, ownerId, "purchase_return", returned.id);
+    await tx
+      .delete(purchaseReturnItems)
+      .where(
+        and(
+          eq(purchaseReturnItems.ownerId, ownerId),
+          eq(purchaseReturnItems.returnId, returned.id),
+        ),
+      );
+    const [deleted] = await tx
+      .delete(purchaseReturns)
+      .where(and(eq(purchaseReturns.id, returned.id), eq(purchaseReturns.ownerId, ownerId)))
+      .returning({ id: purchaseReturns.id, returnNo: purchaseReturns.returnNo });
+
+    return deleted ?? null;
+  }, ownerId);
+}
+
 export async function listPurchaseReturns(ownerId: string) {
   const [returnRows, purchaseRows, returnItemRows] = await Promise.all([
     db
@@ -6459,6 +6539,80 @@ export async function createSalesReturn(
         lineTotal: lineTotals[index] ?? 0,
       })),
     };
+  }, ownerId);
+}
+
+export async function deleteSalesReturn(ownerId: string, returnId: string) {
+  const cleanId = returnId.trim();
+  if (!cleanId) return null;
+
+  return await runTx(async (tx) => {
+    const [existing] = await tx
+      .select({ salesId: salesReturns.salesId })
+      .from(salesReturns)
+      .where(and(eq(salesReturns.id, cleanId), eq(salesReturns.ownerId, ownerId)))
+      .limit(1);
+    if (!existing) return null;
+
+    const [sale] = await tx
+      .select({ id: salesBills.id })
+      .from(salesBills)
+      .where(and(eq(salesBills.id, existing.salesId), eq(salesBills.ownerId, ownerId)))
+      .for("update")
+      .limit(1);
+    if (!sale) return null;
+
+    const [returned] = await tx
+      .select({ id: salesReturns.id, returnNo: salesReturns.returnNo })
+      .from(salesReturns)
+      .where(and(eq(salesReturns.id, cleanId), eq(salesReturns.ownerId, ownerId)))
+      .for("update")
+      .limit(1);
+    if (!returned) return null;
+
+    const returnedItems = await tx
+      .select({
+        itemId: salesReturnItems.itemId,
+        quantity: salesReturnItems.quantity,
+      })
+      .from(salesReturnItems)
+      .where(
+        and(
+          eq(salesReturnItems.ownerId, ownerId),
+          eq(salesReturnItems.returnId, returned.id),
+        ),
+      )
+      .orderBy(asc(salesReturnItems.id))
+      .for("update");
+
+    const stockDeltas = new Map<string, number>();
+    for (const item of returnedItems) {
+      if (!item.itemId) continue;
+      stockDeltas.set(
+        item.itemId,
+        (stockDeltas.get(item.itemId) ?? 0) - Math.max(0, Math.floor(Number(item.quantity) || 0)),
+      );
+    }
+    await lockCatalogAndAdjustStockWith(tx, ownerId, stockDeltas, {
+      allowInactive: true,
+      enforceNonNegativeOnDeduct: true,
+    });
+
+    await deleteEntryForWith(tx, ownerId, "sales_return", returned.id);
+    await tx
+      .delete(salesReturnItems)
+      .where(
+        and(
+          eq(salesReturnItems.ownerId, ownerId),
+          eq(salesReturnItems.returnId, returned.id),
+        ),
+      );
+    const [deleted] = await tx
+      .delete(salesReturns)
+      .where(and(eq(salesReturns.id, returned.id), eq(salesReturns.ownerId, ownerId)))
+      .returning({ id: salesReturns.id, returnNo: salesReturns.returnNo });
+
+    return deleted ?? null;
   }, ownerId);
 }
 

@@ -2918,6 +2918,20 @@ const salesPurchaseRouter = router({
       ),
     ),
 
+  deletePurchaseReturn: ownerProcedure
+    .input(z.object({ returnId: z.uuid() }))
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const deleted = await q.deletePurchaseReturn(ctx.clinicOwnerId, input.returnId);
+        if (!deleted) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Purchase return not found." });
+        }
+        return { ok: true, id: deleted.id, returnNo: deleted.returnNo };
+      } catch (e) {
+        throw mapMutationError(e, "Could not delete purchase return.");
+      }
+    }),
+
   createPurchase: activeMemberProcedure
     .input(
       z.object({
@@ -3295,6 +3309,20 @@ const salesPurchaseRouter = router({
         },
       ),
     ),
+
+  deleteSalesReturn: ownerProcedure
+    .input(z.object({ returnId: z.uuid() }))
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const deleted = await q.deleteSalesReturn(ctx.clinicOwnerId, input.returnId);
+        if (!deleted) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Sales return not found." });
+        }
+        return { ok: true, id: deleted.id, returnNo: deleted.returnNo };
+      } catch (e) {
+        throw mapMutationError(e, "Could not delete sales return.");
+      }
+    }),
 
   createSale: activeMemberProcedure
     .input(
@@ -3683,6 +3711,21 @@ const accountingRouter = router({
         return await q.setLedgerBlocked(ctx.clinicOwnerId, input.ledgerId, input.isBlocked);
       } catch (e) {
         throw mapMutationError(e, "Could not update ledger status.");
+      }
+    }),
+
+  deleteCustomerLedger: ownerProcedure
+    .input(z.object({ ledgerId: z.uuid() }))
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const deleted = await q.deleteCustomerLedger(ctx.clinicOwnerId, input.ledgerId);
+        if (!deleted) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Customer ledger not found." });
+        }
+        return { ok: true, ...deleted };
+      } catch (e) {
+        if (e instanceof TRPCError) throw e;
+        throw mapMutationError(e, "Could not delete customer ledger.");
       }
     }),
 

@@ -444,6 +444,7 @@ export default function SalesPurchase({
   const isStaffUser = activeRole === "staff";
   const canManageItems = activeRole === "owner" || activeRole === "admin";
   const canDeleteSalesBill = activeRole === "owner";
+  const canDeleteReturns = activeRole === "owner";
 
   const settingsQuery = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
   const currency = settingsQuery.data?.currency || "NPR";
@@ -497,6 +498,8 @@ export default function SalesPurchase({
   const [editingPurchaseId, setEditingPurchaseId] = useState<string | null>(null);
   const [deletingPurchaseId, setDeletingPurchaseId] = useState<string | null>(null);
   const [deletingSalesId, setDeletingSalesId] = useState<string | null>(null);
+  const [deletingSalesReturnId, setDeletingSalesReturnId] = useState<string | null>(null);
+  const [deletingPurchaseReturnId, setDeletingPurchaseReturnId] = useState<string | null>(null);
   const [returningSalesId, setReturningSalesId] = useState<string | null>(null);
   const [salesReturnSearch, setSalesReturnSearch] = useState("");
   const [salesReturnDropdownOpen, setSalesReturnDropdownOpen] = useState(false);
@@ -2293,6 +2296,33 @@ export default function SalesPurchase({
     onError: (e) => setReturnFormError(e.message),
   });
 
+  const deleteSalesReturnMutation = trpc.salesPurchase.deleteSalesReturn.useMutation({
+    onSuccess: async (returned) => {
+      setDeletingSalesReturnId(null);
+      setNotice({
+        type: "success",
+        message: `Deleted sales return ${returned.returnNo}; stock and accounting effects were reversed.`,
+      });
+      await invalidateSalesAndLedger();
+    },
+    onError: (e) => {
+      setDeletingSalesReturnId(null);
+      setNotice({ type: "error", message: e.message });
+    },
+  });
+
+  function handleDeleteSalesReturn(returned: (typeof salesReturnRows)[number]) {
+    if (!canDeleteReturns || deleteSalesReturnMutation.isPending) return;
+    const confirmed = window.confirm(
+      `Delete sales return ${returned.returnNo} for "${returned.customerName}" (${fmtMoney(returned.total, currency)})? This reverses the refund/credit and removes the returned items from stock.`,
+    );
+    if (!confirmed) return;
+
+    setNotice(null);
+    setDeletingSalesReturnId(returned.id);
+    deleteSalesReturnMutation.mutate({ returnId: returned.id });
+  }
+
   function handleSelectSalesReturnBill(salesId: string) {
     if (salesReturnBlurTimeoutRef.current) {
       window.clearTimeout(salesReturnBlurTimeoutRef.current);
@@ -2360,6 +2390,33 @@ export default function SalesPurchase({
     },
     onError: (e) => setPurchaseReturnFormError(e.message),
   });
+
+  const deletePurchaseReturnMutation = trpc.salesPurchase.deletePurchaseReturn.useMutation({
+    onSuccess: async (returned) => {
+      setDeletingPurchaseReturnId(null);
+      setNotice({
+        type: "success",
+        message: `Deleted purchase return ${returned.returnNo}; stock and accounting effects were reversed.`,
+      });
+      await invalidatePurchasesAndLedger();
+    },
+    onError: (e) => {
+      setDeletingPurchaseReturnId(null);
+      setNotice({ type: "error", message: e.message });
+    },
+  });
+
+  function handleDeletePurchaseReturn(returned: (typeof purchaseReturnRows)[number]) {
+    if (!canDeleteReturns || deletePurchaseReturnMutation.isPending) return;
+    const confirmed = window.confirm(
+      `Delete purchase return ${returned.returnNo} for "${returned.supplierName}" (${fmtMoney(returned.total, currency)})? This restores the returned items to stock and reverses the refund/credit adjustment.`,
+    );
+    if (!confirmed) return;
+
+    setNotice(null);
+    setDeletingPurchaseReturnId(returned.id);
+    deletePurchaseReturnMutation.mutate({ returnId: returned.id });
+  }
 
   function handleSelectPurchaseReturnBill(purchaseId: string) {
     if (purchaseReturnBlurTimeoutRef.current) {
@@ -4362,7 +4419,9 @@ export default function SalesPurchase({
                       No purchase returns have been recorded yet.
                     </p>
                   ) : (
-                    <table className="min-w-[640px] w-full text-left text-[10px]">
+                    <table
+                      className={`w-full ${canDeleteReturns ? "min-w-[680px]" : "min-w-[640px]"} text-left text-[10px]`}
+                    >
                       <thead>
                         <tr className="border-b text-[10px] uppercase tracking-wide text-muted-foreground">
                           <th className="py-1 pr-2">Serial No.</th>
@@ -4372,6 +4431,7 @@ export default function SalesPurchase({
                           <th className="py-1 pr-2">Items Returned</th>
                           <th className="py-1 pr-2">Refund</th>
                           <th className="py-1 pr-2 text-right">Amount</th>
+                          {canDeleteReturns && <th className="py-1 text-right">Action</th>}
                         </tr>
                       </thead>
                       <tbody>
@@ -4403,6 +4463,26 @@ export default function SalesPurchase({
                             <td className="py-1 pr-2 text-right font-semibold whitespace-nowrap">
                               {fmtMoney(returned.total, currency)}
                             </td>
+                            {canDeleteReturns && (
+                              <td className="py-1 text-right">
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon"
+                                  className="size-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                  aria-label={`Delete purchase return ${returned.returnNo}`}
+                                  title="Delete purchase return"
+                                  disabled={deletePurchaseReturnMutation.isPending}
+                                  onClick={() => handleDeletePurchaseReturn(returned)}
+                                >
+                                  <Trash2
+                                    className={`size-3 ${
+                                      deletingPurchaseReturnId === returned.id ? "animate-pulse" : ""
+                                    }`}
+                                  />
+                                </Button>
+                              </td>
+                            )}
                           </tr>
                         ))}
                       </tbody>
@@ -4728,7 +4808,9 @@ export default function SalesPurchase({
                     No sales returns have been recorded yet.
                   </p>
                 ) : (
-                  <table className="min-w-[680px] w-full text-left text-[10px]">
+                  <table
+                    className={`w-full ${canDeleteReturns ? "min-w-[720px]" : "min-w-[680px]"} text-left text-[10px]`}
+                  >
                     <thead>
                       <tr className="border-b text-[10px] uppercase tracking-wide text-muted-foreground">
                         <th className="py-1 pr-2">Serial No.</th>
@@ -4739,6 +4821,7 @@ export default function SalesPurchase({
                         <th className="py-1 pr-2">Refund</th>
                         <th className="py-1 pr-2 text-right">Amount</th>
                         <th className="py-1">Remarks</th>
+                        {canDeleteReturns && <th className="py-1 text-right">Action</th>}
                       </tr>
                     </thead>
                     <tbody>
@@ -4770,6 +4853,26 @@ export default function SalesPurchase({
                           <td className="max-w-48 py-1 text-muted-foreground">
                             {returned.notes || "—"}
                           </td>
+                          {canDeleteReturns && (
+                            <td className="py-1 text-right">
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                className="size-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                aria-label={`Delete sales return ${returned.returnNo}`}
+                                title="Delete sales return"
+                                disabled={deleteSalesReturnMutation.isPending}
+                                onClick={() => handleDeleteSalesReturn(returned)}
+                              >
+                                <Trash2
+                                  className={`size-3 ${
+                                    deletingSalesReturnId === returned.id ? "animate-pulse" : ""
+                                  }`}
+                                />
+                              </Button>
+                            </td>
+                          )}
                         </tr>
                       ))}
                     </tbody>

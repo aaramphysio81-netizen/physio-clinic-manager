@@ -46,7 +46,10 @@ vi.mock("./db", () => ({
   createSalesReturn: vi.fn(),
   createPurchaseReturn: vi.fn(),
   deleteClinicBill: vi.fn(),
+  deleteCustomerLedger: vi.fn(),
+  deletePurchaseReturn: vi.fn(),
   deleteSalesBill: vi.fn(),
+  deleteSalesReturn: vi.fn(),
 }));
 
 const { sanitizeBasename } = await import("./routers");
@@ -54,7 +57,10 @@ const {
   createPurchaseReturn,
   createSalesReturn,
   deleteClinicBill,
+  deleteCustomerLedger,
+  deletePurchaseReturn,
   deleteSalesBill,
+  deleteSalesReturn,
   listSalesReturns,
 } = await import("./db");
 const { storageDeleteOwned, StorageError } = await import("./_core/storage");
@@ -309,6 +315,104 @@ describe("invoice deletion permissions", () => {
     expect(error).toBeInstanceOf(TRPCError);
     expect((error as TRPCError).code).toBe("NOT_FOUND");
     expect(deleteSalesBill).toHaveBeenCalledWith("clinic-owner", billId);
+  });
+});
+
+describe("return deletion permissions", () => {
+  const returnId = "22222222-2222-4222-8222-222222222222";
+  const ownerCaller = () =>
+    makeCaller({
+      c: {} as never,
+      db: {} as never,
+      user: { id: "clinic-owner", role: "owner" } as never,
+    });
+  const adminCaller = () =>
+    makeCaller({
+      c: {} as never,
+      db: {} as never,
+      user: { id: "clinic-admin", role: "admin" } as never,
+    });
+
+  it("allows the owner to reach sales return deletion", async () => {
+    vi.mocked(deleteSalesReturn).mockResolvedValueOnce(null);
+    const error = await ownerCaller()
+      .salesPurchase.deleteSalesReturn({ returnId })
+      .catch((e) => e);
+
+    expect(error).toBeInstanceOf(TRPCError);
+    expect((error as TRPCError).code).toBe("NOT_FOUND");
+    expect(deleteSalesReturn).toHaveBeenCalledWith("clinic-owner", returnId);
+  });
+
+  it("denies admins from deleting sales returns before accessing the database", async () => {
+    vi.mocked(deleteSalesReturn).mockClear();
+    const error = await adminCaller()
+      .salesPurchase.deleteSalesReturn({ returnId })
+      .catch((e) => e);
+
+    expect(error).toBeInstanceOf(TRPCError);
+    expect((error as TRPCError).code).toBe("FORBIDDEN");
+    expect(deleteSalesReturn).not.toHaveBeenCalled();
+  });
+
+  it("allows the owner to reach purchase return deletion", async () => {
+    vi.mocked(deletePurchaseReturn).mockResolvedValueOnce(null);
+    const error = await ownerCaller()
+      .salesPurchase.deletePurchaseReturn({ returnId })
+      .catch((e) => e);
+
+    expect(error).toBeInstanceOf(TRPCError);
+    expect((error as TRPCError).code).toBe("NOT_FOUND");
+    expect(deletePurchaseReturn).toHaveBeenCalledWith("clinic-owner", returnId);
+  });
+
+  it("denies admins from deleting purchase returns before accessing the database", async () => {
+    vi.mocked(deletePurchaseReturn).mockClear();
+    const error = await adminCaller()
+      .salesPurchase.deletePurchaseReturn({ returnId })
+      .catch((e) => e);
+
+    expect(error).toBeInstanceOf(TRPCError);
+    expect((error as TRPCError).code).toBe("FORBIDDEN");
+    expect(deletePurchaseReturn).not.toHaveBeenCalled();
+  });
+});
+
+describe("customer ledger deletion permissions", () => {
+  const ledgerId = "33333333-3333-4333-8333-333333333333";
+  const ownerCaller = () =>
+    makeCaller({
+      c: {} as never,
+      db: {} as never,
+      user: { id: "clinic-owner", role: "owner" } as never,
+    });
+  const adminCaller = () =>
+    makeCaller({
+      c: {} as never,
+      db: {} as never,
+      user: { id: "clinic-admin", role: "admin" } as never,
+    });
+
+  it("allows the owner to reach customer ledger deletion", async () => {
+    vi.mocked(deleteCustomerLedger).mockResolvedValueOnce(null);
+    const error = await ownerCaller()
+      .accounting.deleteCustomerLedger({ ledgerId })
+      .catch((e) => e);
+
+    expect(error).toBeInstanceOf(TRPCError);
+    expect((error as TRPCError).code).toBe("NOT_FOUND");
+    expect(deleteCustomerLedger).toHaveBeenCalledWith("clinic-owner", ledgerId);
+  });
+
+  it("denies admins from deleting customer ledgers before accessing the database", async () => {
+    vi.mocked(deleteCustomerLedger).mockClear();
+    const error = await adminCaller()
+      .accounting.deleteCustomerLedger({ ledgerId })
+      .catch((e) => e);
+
+    expect(error).toBeInstanceOf(TRPCError);
+    expect((error as TRPCError).code).toBe("FORBIDDEN");
+    expect(deleteCustomerLedger).not.toHaveBeenCalled();
   });
 });
 

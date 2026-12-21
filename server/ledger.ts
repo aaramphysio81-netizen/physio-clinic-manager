@@ -861,6 +861,50 @@ export async function setLedgerBlocked(
   });
 }
 
+export async function deleteCustomerLedger(ownerId: string, ledgerId: string, tx?: LedgerExecutor) {
+  const cleanId = ledgerId.trim();
+  if (!cleanId) {
+    throw new Error("Customer ledger ID is required.");
+  }
+
+  return await withLedgerTx(tx, async (d) => {
+    await acquireOwnerLock(d, ownerId);
+    const [ledger] = await d
+      .select({
+        id: ledgers.id,
+        name: ledgers.name,
+        type: ledgers.type,
+        group: ledgers.group,
+        isSystem: ledgers.isSystem,
+      })
+      .from(ledgers)
+      .where(and(eq(ledgers.id, cleanId), eq(ledgers.ownerId, ownerId)))
+      .limit(1);
+
+    if (!ledger) return null;
+    if (ledger.isSystem || ledger.type !== "asset" || ledger.group !== "customer") {
+      throw new Error("Only registered customer ledgers can be deleted.");
+    }
+
+    const [activity] = await d
+      .select({ id: journalLines.id })
+      .from(journalLines)
+      .where(and(eq(journalLines.ownerId, ownerId), eq(journalLines.ledgerId, cleanId)))
+      .limit(1);
+    if (activity) {
+      throw new Error(
+        "This customer ledger has accounting history and cannot be deleted. Block it instead to preserve its records.",
+      );
+    }
+
+    const [deleted] = await d
+      .delete(ledgers)
+      .where(and(eq(ledgers.id, cleanId), eq(ledgers.ownerId, ownerId)))
+      .returning({ id: ledgers.id, name: ledgers.name });
+    return deleted ?? null;
+  });
+}
+
 function defaultCodeRangeForType(type: string): { start: number; defaultGroup: string } {
   switch (type.trim().toLowerCase()) {
     case "asset":
