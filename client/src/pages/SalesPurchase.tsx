@@ -14,6 +14,7 @@ import {
   ArrowUpRight,
   Boxes,
   Building2,
+  CalendarDays,
   CheckSquare,
   ClipboardList,
   Eye,
@@ -36,6 +37,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
+import { ErrorState, SkeletonList } from "@/components/clinic/ui";
 import { todayISO, formatNepaliDate } from "@shared/clinic";
 
 type DraftLine = {
@@ -422,6 +424,9 @@ export default function SalesPurchase({
 }) {
   const [location, navigate] = useLocation();
   const currentPath = location.split("?")[0] || "/";
+  const [editingPurchaseId, setEditingPurchaseId] = useState<string | null>(null);
+  const isPurchaseBillsPage = currentPath === "/purchase/bills";
+  const showPurchaseBills = isPurchaseBillsPage && !editingPurchaseId;
   const isStockMode = mode === "stock" || currentPath === "/stock";
   const isSalesReturnPage = currentPath === "/sales-return";
   const isPurchaseReturnPage = currentPath === "/purchase-return";
@@ -430,12 +435,13 @@ export default function SalesPurchase({
     ? new URLSearchParams(location.split("?")[1] ?? "").get("purchaseId")
     : null;
   const showSalesSection =
-    !isStockMode && currentPath !== "/purchase" && !isPurchaseReturnPage;
+    !isStockMode && currentPath !== "/purchase" && !isPurchaseReturnPage && !isPurchaseBillsPage;
   const showPurchaseSection =
     !isStockMode &&
     currentPath !== "/sales" &&
     !isSalesReturnPage &&
-    !isPurchaseReturnPage;
+    !isPurchaseReturnPage &&
+    (!isPurchaseBillsPage || Boolean(editingPurchaseId));
 
   const utils = trpc.useUtils();
   const { user } = useAuth();
@@ -461,11 +467,11 @@ export default function SalesPurchase({
   });
   const itemsQuery = trpc.salesPurchase.listItems.useQuery(undefined, FAST_QUERY_OPTIONS);
   const purchasesQuery = trpc.salesPurchase.listPurchases.useQuery(undefined, {
-    enabled: showPurchaseSection || isStockMode || isPurchaseReturnPage,
+    enabled: showPurchaseSection || showPurchaseBills || isStockMode || isPurchaseReturnPage,
     ...FAST_QUERY_OPTIONS,
   });
   const purchaseReturnsQuery = trpc.salesPurchase.listPurchaseReturns.useQuery(undefined, {
-    enabled: showPurchaseSection || isPurchaseReturnPage,
+    enabled: showPurchaseSection || showPurchaseBills || isPurchaseReturnPage,
     ...FAST_QUERY_OPTIONS,
   });
   const salesQuery = trpc.salesPurchase.listSales.useQuery(undefined, {
@@ -488,6 +494,9 @@ export default function SalesPurchase({
   const [notice, setNotice] = useState<BannerNotice>(null);
   const [activeInvoice, setActiveInvoice] = useState<PrintableInvoice | null>(null);
   const [printTarget, setPrintTarget] = useState<PrintTarget>(null);
+  const [purchaseBillSearch, setPurchaseBillSearch] = useState("");
+  const [purchaseBillsStartDate, setPurchaseBillsStartDate] = useState("");
+  const [purchaseBillsEndDate, setPurchaseBillsEndDate] = useState("");
   const [stockSearch, setStockSearch] = useState("");
   const [stockFilter, setStockFilter] = useState<StockFilter>("all");
   const [isBackfillingCustomers, setIsBackfillingCustomers] = useState(false);
@@ -495,7 +504,6 @@ export default function SalesPurchase({
   const [issuingProvisionId, setIssuingProvisionId] = useState<string | null>(null);
   const [editingProvisionId, setEditingProvisionId] = useState<string | null>(null);
   const [deletingProvisionId, setDeletingProvisionId] = useState<string | null>(null);
-  const [editingPurchaseId, setEditingPurchaseId] = useState<string | null>(null);
   const [deletingPurchaseId, setDeletingPurchaseId] = useState<string | null>(null);
   const [deletingSalesId, setDeletingSalesId] = useState<string | null>(null);
   const [deletingSalesReturnId, setDeletingSalesReturnId] = useState<string | null>(null);
@@ -716,6 +724,21 @@ export default function SalesPurchase({
     }));
     return buildChronologicalVoucherMap(rows, "PV");
   }, [purchasesQuery.data]);
+
+  const filteredPurchaseBills = useMemo(() => {
+    const query = purchaseBillSearch.trim().toLowerCase();
+    return (purchasesQuery.data ?? []).filter((bill) => {
+      const purchasedDate = String(bill.purchasedAt ?? "").slice(0, 10);
+      return (
+        (!query ||
+          `${bill.purchaseNo} ${bill.supplierInvoiceNo ?? ""} ${bill.supplierName} ${bill.supplierPhone ?? ""}`
+            .toLowerCase()
+            .includes(query)) &&
+        (!purchaseBillsStartDate || purchasedDate >= purchaseBillsStartDate) &&
+        (!purchaseBillsEndDate || purchasedDate <= purchaseBillsEndDate)
+      );
+    });
+  }, [purchasesQuery.data, purchaseBillSearch, purchaseBillsStartDate, purchaseBillsEndDate]);
 
   const provisionVoucherNoById = useMemo(() => {
     const rows = (provisionsQuery.data ?? []).map((p) => ({
@@ -3208,6 +3231,10 @@ export default function SalesPurchase({
     ? "Sales Returns"
     : isPurchaseReturnPage
       ? "Purchase Returns"
+      : isPurchaseBillsPage
+        ? editingPurchaseId
+          ? "Edit Purchase Bill"
+          : "Purchase Bills"
     : isStockMode
     ? "Stock & Inventory"
     : currentPath === "/sales"
@@ -3220,6 +3247,8 @@ export default function SalesPurchase({
     ? "Review the original bill, adjust returned quantities, and record the return."
     : isPurchaseReturnPage
       ? "Choose a purchase bill, adjust quantities, and record returned stock."
+      : isPurchaseBillsPage
+        ? "Review supplier invoices and filter purchase history by date or search."
     : isStockMode
     ? "Opening stock, live stock in/out, stock valuation, low/zero stock alerts & stock reports."
     : currentPath === "/sales"
@@ -3507,18 +3536,53 @@ export default function SalesPurchase({
         {!isStockMode && !isReturnEntryPage && (
           <div className="flex flex-wrap items-center gap-1.5">
             {currentPath === "/purchase" && (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  onClick={() => navigate("/purchase/bills")}
+                >
+                  <ClipboardList className="mr-1 size-3.5" />
+                  Purchase Bills
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 border-emerald-600/30 px-2.5 text-xs text-emerald-700 hover:bg-emerald-500/10 hover:text-emerald-800"
+                  onClick={() => navigate("/purchase-return")}
+                >
+                  <RotateCcw className="mr-1 size-3.5" />
+                  Purchase Return
+                </Button>
+              </>
+            )}
+            {isPurchaseBillsPage && (
               <Button
                 type="button"
-                variant="outline"
+                variant={editingPurchaseId ? "outline" : "default"}
                 size="sm"
-                className="h-7 border-emerald-600/30 px-2.5 text-xs text-emerald-700 hover:bg-emerald-500/10 hover:text-emerald-800"
-                onClick={() => navigate("/purchase-return")}
+                className="h-7 px-2.5 text-xs"
+                onClick={() =>
+                  editingPurchaseId ? resetPurchaseDraftForm(todayISO()) : navigate("/purchase")
+                }
               >
-                <RotateCcw className="mr-1 size-3.5" />
-                Purchase Return
+                {editingPurchaseId ? (
+                  <>
+                    <ArrowLeft className="mr-1 size-3.5" />
+                    Back to Bills
+                  </>
+                ) : (
+                  <>
+                    <Plus className="mr-1 size-3.5" />
+                    New Purchase
+                  </>
+                )}
               </Button>
             )}
-            {showPurchaseSection && (
+            {showPurchaseSection && !isPurchaseBillsPage && (
               <Button
                 type="button"
                 size="sm"
@@ -3618,7 +3682,7 @@ export default function SalesPurchase({
 
       {isStockMode && stockReportCard}
 
-      {!isStockMode && !isSalesReturnPage && (
+      {!isStockMode && !isSalesReturnPage && !isPurchaseBillsPage && (
         <div className="no-print grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
           {showSalesSection && (
             <>
@@ -5750,135 +5814,208 @@ export default function SalesPurchase({
             </Card>
           )}
 
-          {showPurchaseSection && (
+          {showPurchaseBills && (
             <Card>
-              <CardHeader className="flex-row items-center justify-between gap-2 px-3.5 py-2">
-                <CardTitle className="text-xs font-semibold">Recent Purchase Bills</CardTitle>
+              <CardHeader className="flex flex-col gap-2 px-3.5 py-2 sm:flex-row sm:items-end sm:justify-between">
+                <div className="shrink-0">
+                  <CardTitle className="text-xs font-semibold">Purchase Bills</CardTitle>
+                  <p className="mt-0.5 text-[10px] text-muted-foreground">
+                    {filteredPurchaseBills.length} of {(purchasesQuery.data ?? []).length} bills
+                  </p>
+                </div>
+                <div className="grid w-full grid-cols-2 items-end gap-1.5 sm:w-auto sm:grid-cols-[minmax(11rem,15rem)_8rem_8rem_auto]">
+                  <label className="relative col-span-2 block min-w-0 sm:col-span-1">
+                    <span className="sr-only">Search purchase bills</span>
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      value={purchaseBillSearch}
+                      onChange={(event) => setPurchaseBillSearch(event.currentTarget.value)}
+                      placeholder="Search purchase no., bill no. or party"
+                      className="h-8 rounded-lg bg-card pl-8 text-[0.68rem]"
+                      aria-label="Search purchase number, party bill number or party name"
+                    />
+                  </label>
+                  <label className="block min-w-0">
+                    <span className="mb-0.5 flex items-center gap-1 text-[9px] font-semibold text-muted-foreground">
+                      <CalendarDays className="size-3" /> From
+                    </span>
+                    <Input
+                      type="date"
+                      value={purchaseBillsStartDate}
+                      max={purchaseBillsEndDate || undefined}
+                      onChange={(event) => setPurchaseBillsStartDate(event.currentTarget.value)}
+                      className="h-8 rounded-lg bg-card px-2 text-[0.65rem]"
+                      aria-label="Purchase bills from date"
+                    />
+                  </label>
+                  <label className="block min-w-0">
+                    <span className="mb-0.5 block text-[9px] font-semibold text-muted-foreground">
+                      To
+                    </span>
+                    <Input
+                      type="date"
+                      value={purchaseBillsEndDate}
+                      min={purchaseBillsStartDate || undefined}
+                      onChange={(event) => setPurchaseBillsEndDate(event.currentTarget.value)}
+                      className="h-8 rounded-lg bg-card px-2 text-[0.65rem]"
+                      aria-label="Purchase bills to date"
+                    />
+                  </label>
+                  {(purchaseBillSearch || purchaseBillsStartDate || purchaseBillsEndDate) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPurchaseBillSearch("");
+                        setPurchaseBillsStartDate("");
+                        setPurchaseBillsEndDate("");
+                      }}
+                      className="col-span-2 inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border bg-card px-2 text-[10px] font-semibold text-muted-foreground transition-colors hover:text-foreground sm:col-span-1"
+                      aria-label="Clear purchase bill search and date range"
+                    >
+                      <X className="size-3" />
+                      Clear
+                    </button>
+                  )}
+                </div>
               </CardHeader>
-              <CardContent className="max-h-56 overflow-y-auto overflow-x-auto px-3.5 pt-0 pb-2.5">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b text-[11px] text-muted-foreground">
-                      <th className="py-1 pr-2">Bill / PV #</th>
-                      <th className="py-1 pr-2">Supplier</th>
-                      <th className="py-1 pr-2 text-right">Total</th>
-                      <th className="py-1 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(purchasesQuery.data ?? []).length === 0 ? (
-                      <tr>
-                        <td colSpan={4} className="py-3 text-center text-muted-foreground">
-                          No purchase bills yet.
-                        </td>
-                      </tr>
-                    ) : (
-                      (purchasesQuery.data ?? []).map((b) => {
-                        const pvNo =
-                          purchaseVoucherNoById.get(b.id) ?? formatTypedVoucherNo(b.purchaseNo, "PV");
-                        const isEditingThis = editingPurchaseId === b.id;
-                        const isDeletingThis =
-                          deletingPurchaseId === b.id &&
-                          Boolean(deletePurchaseMutation?.isPending);
+              <CardContent className="overflow-x-auto px-3.5 pt-0 pb-2.5">
+                {purchasesQuery.isLoading && (
+                  <div className="py-2">
+                    <SkeletonList rows={4} />
+                  </div>
+                )}
+                {purchasesQuery.isError && (
+                  <ErrorState message={purchasesQuery.error.message} onRetry={() => purchasesQuery.refetch()} />
+                )}
+                {purchasesQuery.data && (
+                  filteredPurchaseBills.length === 0 ? (
+                    <div className="py-8 text-center">
+                      <p className="text-xs font-semibold text-foreground">
+                        {purchasesQuery.data.length === 0
+                          ? "No purchase bills yet."
+                          : "No purchase bills match your filters."}
+                      </p>
+                      {purchasesQuery.data.length > 0 && (
+                        <p className="mt-1 text-[10px] text-muted-foreground">
+                          Try another search term or date range.
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <table className="w-full min-w-[880px] text-left text-xs">
+                      <thead>
+                        <tr className="border-b text-[11px] text-muted-foreground">
+                          <th className="py-1.5 pr-2">Date</th>
+                          <th className="py-1.5 pr-2">Purchase No.</th>
+                          <th className="py-1.5 pr-2">Party Bill No.</th>
+                          <th className="py-1.5 pr-2">Party Name</th>
+                          <th className="py-1.5 pr-2 text-right">Amount</th>
+                          <th className="py-1.5 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredPurchaseBills.map((b) => {
+                          const isEditingThis = editingPurchaseId === b.id;
+                          const isDeletingThis =
+                            deletingPurchaseId === b.id &&
+                            Boolean(deletePurchaseMutation?.isPending);
 
-                        return (
-                          <tr
-                            key={b.id}
-                            className={cn(
-                              "border-b border-border/50",
-                              isEditingThis && "bg-amber-500/10",
-                            )}
-                          >
-                            <td className="py-1 pr-2 font-mono text-[11px]">
-                              <div>{b.purchaseNo}</div>
-                              <div className="text-[10px] text-muted-foreground">{pvNo}</div>
-                            </td>
-                            <td className="py-1 pr-2 font-medium">
-                              <div>{b.supplierName}</div>
-                              <div className="text-[10px] uppercase text-muted-foreground">
-                                {formatNepaliDate(b.purchasedAt, { withBsSuffix: false })} ·{" "}
-                                {b.paymentMethod}
-                              </div>
-                            </td>
-                            <td className="py-1 pr-2 text-right font-semibold">
-                              {fmtMoney(b.total, currency)}
-                              {b.returnedAmount > 0 && (
-                                <div className="text-[10px] font-medium text-emerald-700">
-                                  Returned {fmtMoney(b.returnedAmount, currency)}
-                                </div>
+                          return (
+                            <tr
+                              key={b.id}
+                              className={cn(
+                                "border-b border-border/50",
+                                isEditingThis && "bg-amber-500/10",
                               )}
-                            </td>
-                            <td className="py-1 text-right">
-                              <div className="inline-flex items-center gap-1">
-                                {b.items.some(
-                                  (item) =>
-                                    Boolean(item.itemId) && item.quantity > item.returnedQuantity,
-                                ) && (
+                            >
+                              <td className="whitespace-nowrap py-1.5 pr-2 text-[11px]">
+                                {formatNepaliDate(b.purchasedAt, { withBsSuffix: true })}
+                              </td>
+                              <td className="py-1.5 pr-2 font-mono text-[11px]">{b.purchaseNo}</td>
+                              <td className="py-1.5 pr-2 font-mono text-[11px]">
+                                {b.supplierInvoiceNo || "—"}
+                              </td>
+                              <td className="py-1.5 pr-2 font-medium">{b.supplierName}</td>
+                              <td className="py-1.5 pr-2 text-right font-semibold">
+                                {fmtMoney(b.total, currency)}
+                                {b.returnedAmount > 0 && (
+                                  <div className="text-[10px] font-medium text-emerald-700">
+                                    Returned {fmtMoney(b.returnedAmount, currency)}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-1.5 text-right">
+                                <div className="inline-flex items-center gap-1">
+                                  {b.items.some(
+                                    (item) =>
+                                      Boolean(item.itemId) && item.quantity > item.returnedQuantity,
+                                  ) && (
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      size="sm"
+                                      className="h-6 px-1.5 text-[11px] text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800"
+                                      onClick={() => choosePurchaseBillForReturn(b)}
+                                    >
+                                      <RotateCcw className="mr-1 size-3" /> Return
+                                    </Button>
+                                  )}
                                   <Button
                                     type="button"
                                     variant="outline"
                                     size="sm"
-                                    className="h-6 px-1.5 text-[11px] text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800"
-                                    onClick={() => choosePurchaseBillForReturn(b)}
+                                    className="h-6 px-1.5 text-[11px]"
+                                    onClick={() => setActiveInvoice(buildPurchaseInvoice(b))}
                                   >
-                                    <RotateCcw className="mr-1 size-3" /> Return
+                                    <Eye className="mr-1 size-3" /> Bill
                                   </Button>
-                                )}
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="sm"
-                                  className="h-6 px-1.5 text-[11px]"
-                                  onClick={() => setActiveInvoice(buildPurchaseInvoice(b))}
-                                >
-                                  <Eye className="mr-1 size-3" /> Bill
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant={isEditingThis ? "secondary" : "outline"}
-                                  size="sm"
-                                  className="h-6 px-1.5 text-[11px]"
-                                  aria-label={`Edit purchase bill ${b.purchaseNo}`}
-                                  title={
-                                    b.hasReturns
-                                      ? "A purchase bill with returns cannot be edited"
-                                      : `Edit ${b.purchaseNo}`
-                                  }
-                                  disabled={isDeletingThis || b.hasReturns}
-                                  onClick={() => handleStartEditPurchase(b)}
-                                >
-                                  <Pencil className="mr-1 size-3" /> Edit
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon"
-                                  aria-label={`Delete purchase bill ${b.purchaseNo}`}
-                                  title={
-                                    b.hasReturns
-                                      ? "A purchase bill with returns cannot be deleted"
-                                      : `Delete ${b.purchaseNo}`
-                                  }
-                                  className="h-6 w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                                  disabled={
-                                    isDeletingThis ||
-                                    Boolean(deletePurchaseMutation?.isPending) ||
-                                    b.hasReturns
-                                  }
-                                  onClick={() => handleDeletePurchase(b)}
-                                >
-                                  <Trash2
-                                    className={cn("size-3", isDeletingThis && "animate-pulse")}
-                                  />
-                                </Button>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
+                                  <Button
+                                    type="button"
+                                    variant={isEditingThis ? "secondary" : "outline"}
+                                    size="sm"
+                                    className="h-6 px-1.5 text-[11px]"
+                                    aria-label={`Edit purchase bill ${b.purchaseNo}`}
+                                    title={
+                                      b.hasReturns
+                                        ? "A purchase bill with returns cannot be edited"
+                                        : `Edit ${b.purchaseNo}`
+                                    }
+                                    disabled={isDeletingThis || b.hasReturns}
+                                    onClick={() => handleStartEditPurchase(b)}
+                                  >
+                                    <Pencil className="mr-1 size-3" /> Edit
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon"
+                                    aria-label={`Delete purchase bill ${b.purchaseNo}`}
+                                    title={
+                                      b.hasReturns
+                                        ? "A purchase bill with returns cannot be deleted"
+                                        : `Delete ${b.purchaseNo}`
+                                    }
+                                    className="h-6 w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                    disabled={
+                                      isDeletingThis ||
+                                      Boolean(deletePurchaseMutation?.isPending) ||
+                                      b.hasReturns
+                                    }
+                                    onClick={() => handleDeletePurchase(b)}
+                                  >
+                                    <Trash2
+                                      className={cn("size-3", isDeletingThis && "animate-pulse")}
+                                    />
+                                  </Button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )
+                )}
               </CardContent>
             </Card>
           )}

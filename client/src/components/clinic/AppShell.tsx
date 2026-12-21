@@ -38,6 +38,7 @@ type LeftNavItem = {
   label: string;
   href: string;
   icon: typeof Activity;
+  children?: { label: string; href: string }[];
 };
 
 type LeftNavGroup = {
@@ -54,7 +55,13 @@ const LEFT_NAV_GROUPS: LeftNavGroup[] = [
     heading: "Commerce & Inventory",
     items: [
       { id: "sales", label: "Sales", href: "/sales", icon: TrendingUp },
-      { id: "purchase", label: "Purchase", href: "/purchase", icon: ShoppingBag },
+      {
+        id: "purchase",
+        label: "Purchase",
+        href: "/purchase",
+        icon: ShoppingBag,
+        children: [{ label: "Purchase Bills", href: "/purchase/bills" }],
+      },
       { id: "stock", label: "Stock", href: "/stock", icon: Boxes },
     ],
   },
@@ -475,7 +482,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     if (id === "sales") {
       return path === "/sales" || path === "/sales-return" || path.startsWith("/sales/");
     }
-    if (id === "purchase") return path === "/purchase" || path === "/purchase-return";
+    if (id === "purchase") {
+      return path === "/purchase" || path === "/purchase-return" || path.startsWith("/purchase/");
+    }
     if (id === "clinic") {
       return (
         path === "/clinic" ||
@@ -658,6 +667,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                             </button>
                           </div>
                         )}
+                        {item.id === "purchase" && active && item.children?.map((child) => {
+                          const childActive = path === child.href;
+                          return (
+                            <button
+                              key={child.href}
+                              type="button"
+                              onClick={() => {
+                                setDepartment("sales_purchase");
+                                startTransition(() => navigate(child.href));
+                              }}
+                              aria-current={childActive ? "page" : undefined}
+                              className={cn(
+                                "ml-5 mt-1 flex w-[calc(100%-1.25rem)] items-center gap-2 rounded-md border-l border-border/70 py-1.5 pr-2 pl-3 text-left text-[11px] font-medium",
+                                childActive
+                                  ? "bg-primary/10 text-primary"
+                                  : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
+                              )}
+                            >
+                              {child.label}
+                            </button>
+                          );
+                        })}
                         {item.id === "accounting" && active && canActInAccounting && (
                           <div className="ml-5 mt-1 space-y-0.5 border-l border-border/70 pl-2">
                             <button
