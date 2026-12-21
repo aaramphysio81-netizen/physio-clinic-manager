@@ -443,8 +443,7 @@ export default function SalesPurchase({
   const activeRole: string | undefined = (user ?? meQuery.data)?.role;
   const isStaffUser = activeRole === "staff";
   const canManageItems = activeRole === "owner" || activeRole === "admin";
-  const canDeleteSalesBill =
-    activeRole === "owner" || activeRole === "admin" || activeRole === "accountant";
+  const canDeleteSalesBill = activeRole === "owner";
 
   const settingsQuery = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
   const currency = settingsQuery.data?.currency || "NPR";

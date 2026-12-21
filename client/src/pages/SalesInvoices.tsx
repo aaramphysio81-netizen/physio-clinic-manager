@@ -1,11 +1,48 @@
+import { useState } from "react";
+import { Trash2 } from "lucide-react";
 import { trpc } from "@/_core/trpc";
+import { useAuth } from "@/_core/useAuth";
+import { Button } from "@/components/ui/button";
 import { ErrorState, SkeletonList } from "@/components/clinic/ui";
 import { formatNepaliDate, money } from "@shared/clinic";
 
 export default function SalesInvoices() {
+  const { user } = useAuth();
+  const utils = trpc.useUtils();
+  const isOwner = user?.role === "owner";
+  const [deletingInvoiceId, setDeletingInvoiceId] = useState<string | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<{ type: "success" | "error"; message: string } | null>(
+    null,
+  );
   const invoicesQuery = trpc.salesPurchase.listSales.useQuery();
   const settingsQuery = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
   const currency = settingsQuery.data?.currency ?? "NPR";
+  const deleteInvoiceMutation = trpc.salesPurchase.deleteSalesBill.useMutation({
+    onSuccess: async (result) => {
+      setDeletingInvoiceId(null);
+      setDeleteNotice({
+        type: "success",
+        message: `Sales invoice ${result.salesNo} deleted and its stock/accounting effects reversed.`,
+      });
+      await utils.invalidate();
+    },
+    onError: (error) => {
+      setDeletingInvoiceId(null);
+      setDeleteNotice({ type: "error", message: error.message });
+    },
+  });
+
+  function deleteSalesInvoice(invoice: NonNullable<typeof invoicesQuery.data>[number]) {
+    if (!isOwner || deleteInvoiceMutation.isPending) return;
+    const confirmed = window.confirm(
+      `Delete sales invoice ${invoice.salesNo} for ${invoice.customerName}? Stock and accounting effects will be reversed. Invoices with returns cannot be deleted.`,
+    );
+    if (!confirmed) return;
+
+    setDeleteNotice(null);
+    setDeletingInvoiceId(invoice.id);
+    deleteInvoiceMutation.mutate({ salesId: invoice.id });
+  }
 
   return (
     <div className="mx-auto max-w-[1440px] space-y-3">
@@ -19,6 +56,19 @@ export default function SalesInvoices() {
         </p>
       </header>
 
+      {deleteNotice && (
+        <p
+          role={deleteNotice.type === "error" ? "alert" : "status"}
+          className={`rounded-lg border px-3 py-2 text-xs ${
+            deleteNotice.type === "error"
+              ? "border-destructive/30 bg-destructive/5 text-destructive"
+              : "border-emerald-500/25 bg-emerald-500/5 text-emerald-700"
+          }`}
+        >
+          {deleteNotice.message}
+        </p>
+      )}
+
       <section className="overflow-hidden rounded-xl border border-border bg-card shadow-2xs">
         {invoicesQuery.isLoading && <div className="p-3"><SkeletonList rows={6} /></div>}
         {invoicesQuery.isError && (
@@ -28,7 +78,7 @@ export default function SalesInvoices() {
         )}
         {invoicesQuery.data && (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[620px] border-collapse text-left">
+            <table className={`w-full ${isOwner ? "min-w-[660px]" : "min-w-[620px]"} border-collapse text-left`}>
               <thead>
                 <tr className="bg-muted/35 text-[10px] font-semibold text-muted-foreground">
                   <th scope="col" className="px-3 py-2">Date</th>
@@ -36,12 +86,16 @@ export default function SalesInvoices() {
                   <th scope="col" className="px-3 py-2">Patient / customer</th>
                   <th scope="col" className="px-3 py-2 text-right">Amount</th>
                   <th scope="col" className="px-3 py-2 text-center">Status</th>
+                  {isOwner && <th scope="col" className="px-3 py-2 text-right">Action</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/70">
                 {invoicesQuery.data.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-3 py-10 text-center text-xs text-muted-foreground">
+                    <td
+                      colSpan={isOwner ? 6 : 5}
+                      className="px-3 py-10 text-center text-xs text-muted-foreground"
+                    >
                       No sales invoices yet.
                     </td>
                   </tr>
@@ -69,6 +123,26 @@ export default function SalesInvoices() {
                             {isPaid ? "Paid" : "Unpaid"}
                           </span>
                         </td>
+                        {isOwner && (
+                          <td className="px-3 py-2.5 text-right">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="size-7 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                              aria-label={`Delete sales invoice ${invoice.salesNo}`}
+                              title="Delete sales invoice"
+                              disabled={deleteInvoiceMutation.isPending}
+                              onClick={() => deleteSalesInvoice(invoice)}
+                            >
+                              <Trash2
+                                className={`size-3.5 ${
+                                  deletingInvoiceId === invoice.id ? "animate-pulse" : ""
+                                }`}
+                              />
+                            </Button>
+                          </td>
+                        )}
                       </tr>
                     );
                   })

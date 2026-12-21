@@ -3430,6 +3430,57 @@ export async function getBill(ownerId: string, billId: string) {
   };
 }
 
+export async function deleteClinicBill(ownerId: string, billId: string) {
+  const cleanId = billId.trim();
+  if (!cleanId) return null;
+
+  return await runTx(async (tx) => {
+    const [bill] = await tx
+      .select({ id: bills.id, billNo: bills.billNo })
+      .from(bills)
+      .where(and(eq(bills.id, cleanId), eq(bills.ownerId, ownerId)))
+      .for("update")
+      .limit(1);
+    if (!bill) return null;
+
+    const linkedReceipts = await tx
+      .select({ id: receipts.id })
+      .from(receipts)
+      .where(and(eq(receipts.billId, bill.id), eq(receipts.ownerId, ownerId)))
+      .for("update");
+
+    await deleteEntryForWith(tx, ownerId, "invoice", bill.id);
+    await tx
+      .update(opdPatientItems)
+      .set({ billId: null })
+      .where(
+        and(
+          eq(opdPatientItems.ownerId, ownerId),
+          eq(opdPatientItems.billId, bill.id),
+        ),
+      );
+
+    if (linkedReceipts.length > 0) {
+      await tx
+        .update(receipts)
+        .set({ billId: null, isAdvance: true })
+        .where(
+          and(
+            eq(receipts.ownerId, ownerId),
+            eq(receipts.billId, bill.id),
+          ),
+        );
+    }
+
+    const [deleted] = await tx
+      .delete(bills)
+      .where(and(eq(bills.id, bill.id), eq(bills.ownerId, ownerId)))
+      .returning({ id: bills.id, billNo: bills.billNo });
+
+    return deleted ?? null;
+  }, ownerId);
+}
+
 export async function addReceipt(
   ownerId: string,
   input: {

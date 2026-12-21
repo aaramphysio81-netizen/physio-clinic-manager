@@ -115,7 +115,7 @@ export const ownerProcedure = protectedProcedure.use(({ ctx, next }) => {
   if (!canManageOwnerRole(ctx.role)) {
     throw new TRPCError({
       code: "FORBIDDEN",
-      message: "Only the Owner can manage users, assign roles, or update owner settings.",
+      message: "Only the Owner can perform this action.",
     });
   }
   return next({ ctx });

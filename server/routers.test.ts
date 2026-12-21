@@ -45,10 +45,18 @@ vi.mock("./db", () => ({
   listSalesReturns: vi.fn(),
   createSalesReturn: vi.fn(),
   createPurchaseReturn: vi.fn(),
+  deleteClinicBill: vi.fn(),
+  deleteSalesBill: vi.fn(),
 }));
 
 const { sanitizeBasename } = await import("./routers");
-const { createPurchaseReturn, createSalesReturn, listSalesReturns } = await import("./db");
+const {
+  createPurchaseReturn,
+  createSalesReturn,
+  deleteClinicBill,
+  deleteSalesBill,
+  listSalesReturns,
+} = await import("./db");
 const { storageDeleteOwned, StorageError } = await import("./_core/storage");
 const { registerLocalUser, EmailTakenError } = await import("./_core/auth");
 
@@ -240,6 +248,67 @@ describe("salesPurchase.listSalesReturns", () => {
 
     await expect(caller.salesPurchase.listSalesReturns()).resolves.toEqual(returns);
     expect(listSalesReturns).toHaveBeenCalledWith("clinic-owner");
+  });
+});
+
+describe("invoice deletion permissions", () => {
+  const billId = "11111111-1111-4111-8111-111111111111";
+  const ownerCaller = () =>
+    makeCaller({
+      c: {} as never,
+      db: {} as never,
+      user: { id: "clinic-owner", role: "owner" } as never,
+    });
+  const adminCaller = () =>
+    makeCaller({
+      c: {} as never,
+      db: {} as never,
+      user: { id: "clinic-admin", role: "admin" } as never,
+    });
+
+  it("allows the owner to delete a clinic invoice", async () => {
+    vi.mocked(deleteClinicBill).mockResolvedValueOnce({
+      id: billId,
+      billNo: "INV-0001",
+    } as never);
+
+    await expect(ownerCaller().bills.delete({ id: billId })).resolves.toEqual({
+      ok: true,
+      id: billId,
+      billNo: "INV-0001",
+    });
+    expect(deleteClinicBill).toHaveBeenCalledWith("clinic-owner", billId);
+  });
+
+  it("denies admins from deleting clinic invoices before accessing the database", async () => {
+    vi.mocked(deleteClinicBill).mockClear();
+    const error = await adminCaller().bills.delete({ id: billId }).catch((e) => e);
+
+    expect(error).toBeInstanceOf(TRPCError);
+    expect((error as TRPCError).code).toBe("FORBIDDEN");
+    expect(deleteClinicBill).not.toHaveBeenCalled();
+  });
+
+  it("denies admins from deleting sales invoices before accessing the database", async () => {
+    vi.mocked(deleteSalesBill).mockClear();
+    const error = await adminCaller()
+      .salesPurchase.deleteSalesBill({ salesId: billId })
+      .catch((e) => e);
+
+    expect(error).toBeInstanceOf(TRPCError);
+    expect((error as TRPCError).code).toBe("FORBIDDEN");
+    expect(deleteSalesBill).not.toHaveBeenCalled();
+  });
+
+  it("allows the owner to reach the sales invoice deletion", async () => {
+    vi.mocked(deleteSalesBill).mockResolvedValueOnce(null);
+    const error = await ownerCaller()
+      .salesPurchase.deleteSalesBill({ salesId: billId })
+      .catch((e) => e);
+
+    expect(error).toBeInstanceOf(TRPCError);
+    expect((error as TRPCError).code).toBe("NOT_FOUND");
+    expect(deleteSalesBill).toHaveBeenCalledWith("clinic-owner", billId);
   });
 });
 

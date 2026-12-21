@@ -1,20 +1,43 @@
 import { useMemo, useState } from "react";
 import { Link } from "wouter";
-import { CalendarDays, ReceiptText, Search, X } from "lucide-react";
+import { CalendarDays, ReceiptText, Search, Trash2, X } from "lucide-react";
 import { trpc } from "@/_core/trpc";
+import { useAuth } from "@/_core/useAuth";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { ErrorState, SkeletonList } from "@/components/clinic/ui";
 import { formatDate, money } from "@shared/clinic";
 
 export default function Billing() {
+  const { user } = useAuth();
+  const utils = trpc.useUtils();
+  const isOwner = user?.role === "owner";
   const [search, setSearch] = useState("");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
+  const [deletingBillId, setDeletingBillId] = useState<string | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<{ type: "success" | "error"; message: string } | null>(
+    null,
+  );
 
   const bills = trpc.bills.list.useQuery();
   const settings = trpc.settings.get.useQuery(undefined, { staleTime: 5 * 60_000 });
   const currency = settings.data?.currency ?? "NPR";
+  const deleteBillMutation = trpc.bills.delete.useMutation({
+    onSuccess: async (result) => {
+      setDeletingBillId(null);
+      setDeleteNotice({
+        type: "success",
+        message: `Clinic bill ${result.billNo} deleted. Any payments were retained as patient advances.`,
+      });
+      await utils.invalidate();
+    },
+    onError: (error) => {
+      setDeletingBillId(null);
+      setDeleteNotice({ type: "error", message: error.message });
+    },
+  });
 
   const rows = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -28,6 +51,18 @@ export default function Billing() {
     });
   }, [bills.data, search, startDate, endDate]);
   const totalAmount = rows.reduce((total, bill) => total + bill.total, 0);
+
+  function deleteClinicBill(bill: (typeof rows)[number]) {
+    if (!isOwner || deleteBillMutation.isPending) return;
+    const confirmed = window.confirm(
+      `Delete clinic bill ${bill.billNo} for ${bill.patientName}? Any recorded payments will remain as patient advances, and linked OPD services will become unbilled again.`,
+    );
+    if (!confirmed) return;
+
+    setDeleteNotice(null);
+    setDeletingBillId(bill.id);
+    deleteBillMutation.mutate({ id: bill.id });
+  }
 
   return (
     <div className="mx-auto max-w-[1440px] space-y-2 px-3 pt-1 pb-3 sm:px-5">
@@ -100,6 +135,19 @@ export default function Billing() {
         </div>
       </header>
 
+      {deleteNotice && (
+        <p
+          role={deleteNotice.type === "error" ? "alert" : "status"}
+          className={`rounded-lg border px-3 py-2 text-xs ${
+            deleteNotice.type === "error"
+              ? "border-destructive/30 bg-destructive/5 text-destructive"
+              : "border-emerald-500/25 bg-emerald-500/5 text-emerald-700"
+          }`}
+        >
+          {deleteNotice.message}
+        </p>
+      )}
+
       <section className="overflow-hidden rounded-xl border border-border bg-card shadow-2xs">
         {bills.isLoading && <div className="p-3"><SkeletonList rows={6} /></div>}
         {bills.isError && (
@@ -125,7 +173,7 @@ export default function Billing() {
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[580px] border-collapse text-left">
+              <table className={`w-full ${isOwner ? "min-w-[620px]" : "min-w-[580px]"} border-collapse text-left`}>
                 <thead>
                   <tr className="bg-muted/35 text-[10px] font-semibold text-muted-foreground">
                     <th scope="col" className="px-3 py-2">Date issued</th>
@@ -133,6 +181,7 @@ export default function Billing() {
                     <th scope="col" className="px-3 py-2">Patient name</th>
                     <th scope="col" className="px-3 py-2 text-right">Amount</th>
                     <th scope="col" className="px-3 py-2 text-center">Status</th>
+                    {isOwner && <th scope="col" className="px-3 py-2 text-right">Action</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/70">
@@ -169,6 +218,22 @@ export default function Billing() {
                             {isPaid ? "Paid" : "Unpaid"}
                           </span>
                         </td>
+                        {isOwner && (
+                          <td className="px-3 py-2.5 text-right">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="size-7 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                              aria-label={`Delete clinic bill ${bill.billNo}`}
+                              title="Delete clinic bill"
+                              disabled={deleteBillMutation.isPending}
+                              onClick={() => deleteClinicBill(bill)}
+                            >
+                              <Trash2 className={`size-3.5 ${deletingBillId === bill.id ? "animate-pulse" : ""}`} />
+                            </Button>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}

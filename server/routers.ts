@@ -2325,6 +2325,20 @@ const billsRouter = router({
       };
     }),
 
+  delete: ownerProcedure
+    .input(z.object({ id: z.uuid() }))
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const deleted = await q.deleteClinicBill(ctx.clinicOwnerId, input.id);
+        if (!deleted) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Clinic bill not found." });
+        }
+        return { ok: true, id: deleted.id, billNo: deleted.billNo };
+      } catch (e) {
+        throw mapMutationError(e, "Could not delete clinic bill.");
+      }
+    }),
+
   createOpdBill: activeMemberProcedure
     .input(
       z.object({
@@ -3381,7 +3395,7 @@ const salesPurchaseRouter = router({
       );
     }),
 
-  deleteSalesBill: accountingEditorProcedure
+  deleteSalesBill: ownerProcedure
     .input(z.object({ salesId: z.uuid() }))
     .mutation(async ({ ctx, input }) => {
       try {
