@@ -1041,8 +1041,8 @@ export default function ClinicBoard() {
 
   return (
     <CompactAppShell>
-      <div className="space-y-2.5 text-[clamp(0.78rem,0.22vw+0.72rem,0.9rem)] sm:space-y-3">
-        <div className="[&>div]:mb-0 [&>div]:pb-0 [&_h1]:text-[clamp(1.15rem,1.15vw+0.85rem,1.5rem)] [&_h1]:leading-tight [&_p]:text-[clamp(0.72rem,0.22vw+0.65rem,0.82rem)]">
+      <div className="space-y-2 text-[clamp(0.75rem,0.18vw+0.7rem,0.84rem)] sm:space-y-2.5">
+        <div className="[&>div]:mb-0 [&>div]:pb-0 [&_h1]:text-[clamp(1rem,0.8vw+0.72rem,1.25rem)] [&_h1]:leading-tight [&_p]:text-[clamp(0.68rem,0.16vw+0.64rem,0.75rem)]">
           <PageHeader
             eyebrow="Clinic department"
             title="Patient board"
@@ -1055,7 +1055,7 @@ export default function ClinicBoard() {
             }
             action={
               canAct ? (
-                <Button asChild size="sm" className="h-8 rounded-lg px-3 text-xs">
+                <Button asChild size="sm" className="h-7 rounded-lg px-2.5 text-[0.68rem]">
                   <Link to="/patients/new">
                     <Plus className="size-3.5" /> Register patient
                   </Link>
@@ -1065,14 +1065,14 @@ export default function ClinicBoard() {
           />
         </div>
 
-        <div className="flex items-center gap-1.5 border-b border-border pb-2" role="tablist">
+        <div className="flex items-center gap-1.5 border-b border-border pb-1.5" role="tablist">
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === "board"}
             onClick={() => handleTabChange("board")}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors",
+              "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[0.68rem] font-semibold transition-colors",
               activeTab === "board"
                 ? "bg-primary text-primary-foreground"
                 : "border border-border bg-card text-muted-foreground hover:text-foreground",
@@ -1086,7 +1086,7 @@ export default function ClinicBoard() {
             aria-selected={activeTab === "report"}
             onClick={() => handleTabChange("report")}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors",
+              "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[0.68rem] font-semibold transition-colors",
               activeTab === "report"
                 ? "bg-primary text-primary-foreground"
                 : "border border-border bg-card text-muted-foreground hover:text-foreground",
@@ -1100,63 +1100,63 @@ export default function ClinicBoard() {
           <ClinicReportTab currency={currency} />
         ) : (
           <>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6 sm:gap-2.5">
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-6 sm:gap-2">
               <button
                 type="button"
                 onClick={() => openStagePatients("registered")}
-                className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition-colors hover:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-500/40 sm:p-3"
+                className="card-soft flex flex-col justify-between bg-card p-2 text-left transition-colors hover:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-500/40 sm:p-2.5"
               >
                 <div className="flex items-start justify-between gap-1.5">
                   <div className="min-w-0">
-                    <p className="truncate text-[clamp(0.58rem,0.2vw+0.52rem,0.68rem)] font-bold tracking-wider text-muted-foreground uppercase">
+                    <p className="truncate text-[clamp(0.56rem,0.16vw+0.51rem,0.62rem)] font-bold tracking-wider text-muted-foreground uppercase">
                       Registered today
                     </p>
-                    <p className="mt-0.5 font-display text-[clamp(1.1rem,1.2vw+0.82rem,1.55rem)] leading-none font-bold tracking-tight text-foreground">
+                    <p className="mt-0.5 font-display text-[clamp(1rem,0.8vw+0.72rem,1.3rem)] leading-none font-bold tracking-tight text-foreground">
                       {counts.registeredTodayCount}
                     </p>
-                    <p className="mt-1 truncate text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] text-muted-foreground">
+                    <p className="mt-0.5 truncate text-[clamp(0.58rem,0.16vw+0.53rem,0.66rem)] text-muted-foreground">
                       {stats?.totalPatients ?? allPatients.length} patients in total
                     </p>
                   </div>
-                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sky-100 text-sky-700">
-                    <UserPlus className="size-4" />
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-sky-100 text-sky-700">
+                    <UserPlus className="size-3.5" />
                   </span>
                 </div>
-                <div className="mt-2.5 flex items-center justify-between border-t border-border/60 pt-1.5 text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] font-semibold text-sky-700">
+                <div className="mt-1.5 flex items-center justify-between border-t border-border/60 pt-1 text-[clamp(0.58rem,0.16vw+0.53rem,0.66rem)] font-semibold text-sky-700">
                   <span>Registered list ({stagesMap.registered.length})</span>
-                  <ArrowRight className="size-3.5 shrink-0" />
+                  <ArrowRight className="size-3 shrink-0" />
                 </div>
               </button>
 
               <button
                 type="button"
                 onClick={() => openStagePatients("opd")}
-                className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition-colors hover:border-teal-300 focus:outline-none focus:ring-2 focus:ring-teal-500/40 sm:p-3"
+                className="card-soft flex flex-col justify-between bg-card p-2 text-left transition-colors hover:border-teal-300 focus:outline-none focus:ring-2 focus:ring-teal-500/40 sm:p-2.5"
               >
                 <div className="flex items-start justify-between gap-1.5">
                   <div className="min-w-0">
-                    <p className="truncate text-[clamp(0.58rem,0.2vw+0.52rem,0.68rem)] font-bold tracking-wider text-muted-foreground uppercase">
+                    <p className="truncate text-[clamp(0.56rem,0.16vw+0.51rem,0.62rem)] font-bold tracking-wider text-muted-foreground uppercase">
                       In OPD today
                     </p>
-                    <p className="mt-0.5 font-display text-[clamp(1.1rem,1.2vw+0.82rem,1.55rem)] leading-none font-bold tracking-tight text-foreground">
+                    <p className="mt-0.5 font-display text-[clamp(1rem,0.8vw+0.72rem,1.3rem)] leading-none font-bold tracking-tight text-foreground">
                       {counts.opdTodayCount}
                     </p>
-                    <p className="mt-1 truncate text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] text-muted-foreground">
+                    <p className="mt-0.5 truncate text-[clamp(0.58rem,0.16vw+0.53rem,0.66rem)] text-muted-foreground">
                       {counts.opdVisitsTodayCount}{" "}
                       {counts.opdVisitsTodayCount === 1 ? "activity" : "activities"} logged today
                     </p>
                   </div>
-                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-teal-100 text-teal-700">
-                    <Stethoscope className="size-4" />
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-teal-100 text-teal-700">
+                    <Stethoscope className="size-3.5" />
                   </span>
                 </div>
-                <div className="mt-2.5 flex items-center justify-between border-t border-border/60 pt-1.5 text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] font-semibold text-teal-700">
+                <div className="mt-1.5 flex items-center justify-between border-t border-border/60 pt-1 text-[clamp(0.58rem,0.16vw+0.53rem,0.66rem)] font-semibold text-teal-700">
                   <span>OPD list ({stagesMap.opd.length})</span>
-                  <ArrowRight className="size-3.5 shrink-0" />
+                  <ArrowRight className="size-3 shrink-0" />
                 </div>
               </button>
 
-              <div className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition-colors hover:border-amber-300 sm:p-3">
+              <div className="card-soft flex flex-col justify-between bg-card p-2 text-left transition-colors hover:border-amber-300 sm:p-2.5">
                 <button
                   type="button"
                   onClick={() => openStagePatients("ipd")}
@@ -1164,27 +1164,27 @@ export default function ClinicBoard() {
                 >
                   <div className="flex items-start justify-between gap-1.5">
                     <div className="min-w-0">
-                      <p className="truncate text-[clamp(0.58rem,0.2vw+0.52rem,0.68rem)] font-bold tracking-wider text-muted-foreground uppercase">
+                      <p className="truncate text-[clamp(0.56rem,0.16vw+0.51rem,0.62rem)] font-bold tracking-wider text-muted-foreground uppercase">
                         Admitted now
                       </p>
-                      <p className="mt-0.5 font-display text-[clamp(1.1rem,1.2vw+0.82rem,1.55rem)] leading-none font-bold tracking-tight text-foreground">
+                      <p className="mt-0.5 font-display text-[clamp(1rem,0.8vw+0.72rem,1.3rem)] leading-none font-bold tracking-tight text-foreground">
                         {counts.admittedNowCount}
                       </p>
-                      <p className="mt-1 truncate text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] text-muted-foreground">
+                      <p className="mt-0.5 truncate text-[clamp(0.58rem,0.16vw+0.53rem,0.66rem)] text-muted-foreground">
                         {stats?.admittedToday ?? 0} admitted today
                       </p>
                     </div>
-                    <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-amber-100 text-amber-700">
-                      <BedDouble className="size-4" />
+                    <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-amber-100 text-amber-700">
+                      <BedDouble className="size-3.5" />
                     </span>
                   </div>
                 </button>
 
-                <div className="mt-2.5 flex items-center justify-between gap-1.5 border-t border-border/60 pt-1.5">
+                <div className="mt-1.5 flex items-center justify-between gap-1.5 border-t border-border/60 pt-1">
                   <button
                     type="button"
                     onClick={() => openStagePatients("ipd")}
-                    className="flex items-center gap-1 text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] font-semibold text-amber-700 hover:underline"
+                    className="flex items-center gap-1 text-[clamp(0.58rem,0.16vw+0.53rem,0.66rem)] font-semibold text-amber-700 hover:underline"
                   >
                     <span>IPD list ({stagesMap.ipd.length})</span>
                     <ArrowRight className="size-3 shrink-0" />
@@ -1204,81 +1204,81 @@ export default function ClinicBoard() {
               <button
                 type="button"
                 onClick={() => openStagePatients("discharged")}
-                className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition-colors hover:border-emerald-300 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 sm:p-3"
+                className="card-soft flex flex-col justify-between bg-card p-2 text-left transition-colors hover:border-emerald-300 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 sm:p-2.5"
               >
                 <div className="flex items-start justify-between gap-1.5">
                   <div className="min-w-0">
-                    <p className="truncate text-[clamp(0.58rem,0.2vw+0.52rem,0.68rem)] font-bold tracking-wider text-muted-foreground uppercase">
+                    <p className="truncate text-[clamp(0.56rem,0.16vw+0.51rem,0.62rem)] font-bold tracking-wider text-muted-foreground uppercase">
                       Discharged
                     </p>
-                    <p className="mt-0.5 font-display text-[clamp(1.1rem,1.2vw+0.82rem,1.55rem)] leading-none font-bold tracking-tight text-foreground">
+                    <p className="mt-0.5 font-display text-[clamp(1rem,0.8vw+0.72rem,1.3rem)] leading-none font-bold tracking-tight text-foreground">
                       {counts.dischargedCount}
                     </p>
-                    <p className="mt-1 truncate text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] text-muted-foreground">
+                    <p className="mt-0.5 truncate text-[clamp(0.58rem,0.16vw+0.53rem,0.66rem)] text-muted-foreground">
                       {stats?.dischargedToday ?? 0} discharged today
                     </p>
                   </div>
-                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-emerald-100 text-emerald-700">
-                    <CheckCircle2 className="size-4" />
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-emerald-100 text-emerald-700">
+                    <CheckCircle2 className="size-3.5" />
                   </span>
                 </div>
-                <div className="mt-2.5 flex items-center justify-between border-t border-border/60 pt-1.5 text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] font-semibold text-emerald-700">
+                <div className="mt-1.5 flex items-center justify-between border-t border-border/60 pt-1 text-[clamp(0.58rem,0.16vw+0.53rem,0.66rem)] font-semibold text-emerald-700">
                   <span>Discharged list ({stagesMap.discharged.length})</span>
-                  <ArrowRight className="size-3.5 shrink-0" />
+                  <ArrowRight className="size-3 shrink-0" />
                 </div>
               </button>
 
               <button
                 type="button"
                 onClick={() => navigate("/billing")}
-                className="card-soft flex flex-col justify-between bg-card p-2.5 text-left transition-colors hover:border-indigo-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 sm:p-3"
+                className="card-soft flex flex-col justify-between bg-card p-2 text-left transition-colors hover:border-indigo-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 sm:p-2.5"
               >
                 <div className="flex items-start justify-between gap-1.5">
                   <div className="min-w-0">
-                    <p className="truncate text-[clamp(0.58rem,0.2vw+0.52rem,0.68rem)] font-bold tracking-wider text-muted-foreground uppercase">
+                    <p className="truncate text-[clamp(0.56rem,0.16vw+0.51rem,0.62rem)] font-bold tracking-wider text-muted-foreground uppercase">
                       Total sales
                     </p>
-                    <p className="mt-0.5 font-display text-[clamp(1.1rem,1.2vw+0.82rem,1.55rem)] leading-none font-bold tracking-tight text-foreground">
+                    <p className="mt-0.5 font-display text-[clamp(1rem,0.8vw+0.72rem,1.3rem)] leading-none font-bold tracking-tight text-foreground">
                       {money(counts.totalSales, currency)}
                     </p>
-                    <p className="mt-1 truncate text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] text-muted-foreground">
+                    <p className="mt-0.5 truncate text-[clamp(0.58rem,0.16vw+0.53rem,0.66rem)] text-muted-foreground">
                       {money(stats?.receivedToday ?? 0, currency)} received today
                     </p>
                   </div>
-                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-indigo-100 text-indigo-700">
-                    <ReceiptText className="size-4" />
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-indigo-100 text-indigo-700">
+                    <ReceiptText className="size-3.5" />
                   </span>
                 </div>
-                <div className="mt-2.5 flex items-center justify-between border-t border-border/60 pt-1.5 text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] font-semibold text-indigo-700">
+                <div className="mt-1.5 flex items-center justify-between border-t border-border/60 pt-1 text-[clamp(0.58rem,0.16vw+0.53rem,0.66rem)] font-semibold text-indigo-700">
                   <span>View billing</span>
-                  <ArrowRight className="size-3.5 shrink-0" />
+                  <ArrowRight className="size-3 shrink-0" />
                 </div>
               </button>
 
               <button
                 type="button"
                 onClick={() => setDuesModalOpen(true)}
-                className="col-span-2 card-soft flex flex-col justify-between bg-card p-2.5 text-left transition-colors hover:border-rose-300 focus:outline-none focus:ring-2 focus:ring-rose-500/40 sm:col-span-1 sm:p-3"
+                className="col-span-2 card-soft flex flex-col justify-between bg-card p-2 text-left transition-colors hover:border-rose-300 focus:outline-none focus:ring-2 focus:ring-rose-500/40 sm:col-span-1 sm:p-2.5"
               >
                 <div className="flex items-start justify-between gap-1.5">
                   <div className="min-w-0">
-                    <p className="truncate text-[clamp(0.58rem,0.2vw+0.52rem,0.68rem)] font-bold tracking-wider text-muted-foreground uppercase">
+                    <p className="truncate text-[clamp(0.56rem,0.16vw+0.51rem,0.62rem)] font-bold tracking-wider text-muted-foreground uppercase">
                       Outstanding dues
                     </p>
-                    <p className="mt-0.5 font-display text-[clamp(1.1rem,1.2vw+0.82rem,1.55rem)] leading-none font-bold tracking-tight text-foreground">
+                    <p className="mt-0.5 font-display text-[clamp(1rem,0.8vw+0.72rem,1.3rem)] leading-none font-bold tracking-tight text-foreground">
                       {money(stats?.totalDue ?? 0, currency)}
                     </p>
-                    <p className="mt-1 truncate text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] text-muted-foreground">
+                    <p className="mt-0.5 truncate text-[clamp(0.58rem,0.16vw+0.53rem,0.66rem)] text-muted-foreground">
                       {money(stats?.receivedToday ?? 0, currency)} received today
                     </p>
                   </div>
-                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-rose-100 text-rose-700">
-                    <Wallet className="size-4" />
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-rose-100 text-rose-700">
+                    <Wallet className="size-3.5" />
                   </span>
                 </div>
-                <div className="mt-2.5 flex items-center justify-between border-t border-border/60 pt-1.5 text-[clamp(0.62rem,0.2vw+0.56rem,0.72rem)] font-semibold text-rose-700">
+                <div className="mt-1.5 flex items-center justify-between border-t border-border/60 pt-1 text-[clamp(0.58rem,0.16vw+0.53rem,0.66rem)] font-semibold text-rose-700">
                   <span>View dues ({counts.duePatients.length})</span>
-                  <ArrowRight className="size-3.5 shrink-0" />
+                  <ArrowRight className="size-3 shrink-0" />
                 </div>
               </button>
             </div>

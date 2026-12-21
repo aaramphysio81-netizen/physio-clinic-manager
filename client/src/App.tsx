@@ -14,6 +14,8 @@ const NewPatient = lazy(() => import("./pages/NewPatient"));
 const PatientDetail = lazy(() => import("./pages/PatientDetail"));
 const BillView = lazy(() => import("./pages/BillView"));
 const Billing = lazy(() => import("./pages/Billing"));
+const ProvisionalBills = lazy(() => import("./pages/ProvisionalBills"));
+const SalesInvoices = lazy(() => import("./pages/SalesInvoices"));
 const Accounting = lazy(() => import("./pages/Accounting"));
 const SalesPurchase = lazy(() => import("./pages/SalesPurchase"));
 const Settings = lazy(() => import("./pages/Settings"));
@@ -154,9 +156,25 @@ export default function App() {
           </Shell>
         </Route>
 
+        <Route path="/sales/provisional-bills">
+          <Shell>
+            <ProvisionalBills />
+          </Shell>
+        </Route>
+
+        <Route path="/sales/invoices">
+          <Shell>
+            <SalesInvoices />
+          </Shell>
+        </Route>
+
         <Route path="/sales">
           <Shell>
-            <SalesPurchase mode="sales_purchase" />
+            <SalesPurchase
+              mode="sales_purchase"
+              hideProvisionBills
+              hideRecentSalesBills
+            />
           </Shell>
         </Route>
 

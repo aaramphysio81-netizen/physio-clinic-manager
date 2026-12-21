@@ -411,7 +411,15 @@ function BsDateInput({
   );
 }
 
-export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: PageMode }) {
+export default function SalesPurchase({
+  mode = "sales_purchase",
+  hideProvisionBills = false,
+  hideRecentSalesBills = false,
+}: {
+  mode?: PageMode;
+  hideProvisionBills?: boolean;
+  hideRecentSalesBills?: boolean;
+}) {
   const [location, navigate] = useLocation();
   const currentPath = location.split("?")[0] || "/";
   const isStockMode = mode === "stock" || currentPath === "/stock";
@@ -5134,7 +5142,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
         </div>
       )}
 
-      {showSalesSection && !isSalesReturnPage && (
+      {showSalesSection && !isSalesReturnPage && !hideProvisionBills && (
         <Card className="no-print">
           <CardHeader className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
             <CardTitle className="flex items-center gap-1.5 text-xs font-semibold">
@@ -5542,7 +5550,7 @@ export default function SalesPurchase({ mode = "sales_purchase" }: { mode?: Page
             isStockMode ? "lg:col-span-6" : "lg:col-span-12",
           )}
         >
-          {showSalesSection && !isSalesReturnPage && (
+          {showSalesSection && !isSalesReturnPage && !hideRecentSalesBills && (
             <Card>
               <CardHeader className="px-3.5 py-2">
                 <CardTitle className="text-xs font-semibold">Recent Sales Bills</CardTitle>

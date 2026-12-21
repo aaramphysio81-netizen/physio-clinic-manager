@@ -1,4 +1,4 @@
-import { useCallback, useDeferredValue, useMemo, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useState } from "react";
 import { Link } from "wouter";
 import {
   AlertTriangle,
@@ -19,8 +19,6 @@ import {
   Scale,
   ScrollText,
   Trash2,
-  TrendingDown,
-  TrendingUp,
   Users,
   Wallet,
 } from "lucide-react";
@@ -29,7 +27,7 @@ import { useAuth } from "@/_core/useAuth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { EmptyState, ErrorState, Field, PageHeader, Panel, Pill, SkeletonList } from "@/components/clinic/ui";
+import { EmptyState, ErrorState, Field, Panel, Pill, SkeletonList } from "@/components/clinic/ui";
 import { Select, Textarea } from "@/components/clinic/form";
 import { Modal } from "@/components/clinic/Modal";
 import {
@@ -1115,6 +1113,21 @@ export default function Accounting() {
   const [statementId, setStatementId] = useState<string | null>(null);
   const [voucherToPrint, setVoucherToPrint] = useState<PrintableVoucher | null>(null);
 
+  useEffect(() => {
+    const openTransfer = () => {
+      if (canAct) setTransfer(true);
+    };
+    const openExpense = () => {
+      if (canAct) setAddExpense(true);
+    };
+    window.addEventListener("accounting:open-transfer", openTransfer);
+    window.addEventListener("accounting:open-expense", openExpense);
+    return () => {
+      window.removeEventListener("accounting:open-transfer", openTransfer);
+      window.removeEventListener("accounting:open-expense", openExpense);
+    };
+  }, [canAct]);
+
   const o = overview.data;
   const overviewExt = o;
 
@@ -1835,7 +1848,7 @@ export default function Accounting() {
     activeFiscalYear === "ALL" ? "All Fiscal Years" : `FY ${activeFiscalYear} BS`;
 
   return (
-    <div className="accounting-compact space-y-4">
+    <div className="accounting-compact space-y-3">
       <style>{`
         .accounting-compact .text-2xl { font-size: 1.25rem; line-height: 1.75rem; }
         .accounting-compact .text-xl { font-size: 1.125rem; line-height: 1.5rem; }
@@ -1844,43 +1857,77 @@ export default function Accounting() {
         .accounting-compact .text-sm { font-size: 0.8125rem; line-height: 1.125rem; }
         .accounting-compact .text-xs { font-size: 0.6875rem; line-height: 1rem; }
       `}</style>
-      <PageHeader
-        eyebrow="Accounting department"
-        title="Accounts"
-        subtitle={`Double-entry books (${fyBadgeText}): every invoice, receipt, expense, liability and cash movement posts a balanced voucher entry.`}
-        action={
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label="Fiscal Year"
-              value={hasManualFySelection ? fiscalYear : "ALL"}
-              onChange={(e) => {
-                const val = e.target.value as FiscalYearOption;
-                setFiscalYear(val);
-                setHasManualFySelection(val !== "ALL");
-              }}
-              className="h-8 rounded-xl border border-border/85 bg-background px-2.5 text-xs font-semibold text-foreground shadow-2xs"
-            >
-              <option value="ALL">All Fiscal Years</option>
-              {AVAILABLE_FYS.map((fy) => (
-                <option key={fy} value={fy}>
-                  FY {fy} BS
-                </option>
-              ))}
-            </select>
-
-            {canAct && (
-              <>
-                <Button size="sm" variant="outline" className="rounded-xl" onClick={() => setTransfer(true)}>
-                  <ArrowLeftRight className="size-4" /> Transfer
-                </Button>
-                <Button size="sm" className="rounded-xl" onClick={() => setAddExpense(true)}>
-                  <Plus className="size-4" /> Expense
-                </Button>
-              </>
-            )}
-          </div>
-        }
-      />
+      <h1 className="sr-only">Accounts</h1>
+      <div className="no-scrollbar sticky top-14 z-20 -mx-1 flex flex-wrap items-center gap-x-1.5 gap-y-2 border-b border-border/75 bg-background/95 px-1 pb-2.5 backdrop-blur">
+        <div className="flex shrink-0 items-center gap-1.5 sm:hidden">
+          {canAct && (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 rounded-lg px-2.5 text-[0.68rem]"
+                onClick={() => setTransfer(true)}
+              >
+                <ArrowLeftRight className="size-3.5" /> Transfer
+              </Button>
+              <Button
+                size="sm"
+                className="h-7 rounded-lg px-2.5 text-[0.68rem]"
+                onClick={() => setAddExpense(true)}
+              >
+                <Plus className="size-3.5" /> Expense
+              </Button>
+            </>
+          )}
+        </div>
+        <div className="no-scrollbar order-3 flex w-full min-w-0 gap-1 overflow-x-auto lg:order-none lg:w-auto lg:flex-1">
+          {TABS.map((t) => {
+            const Icon = t.icon;
+            const active = tab === t.key;
+            return (
+              <button
+                key={t.key}
+                type="button"
+                onClick={() => setTab(t.key)}
+                aria-pressed={active}
+                className={cn(
+                  "flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-[0.68rem] font-semibold transition-colors",
+                  active
+                    ? "border-primary bg-primary text-primary-foreground shadow-2xs"
+                    : "border-border/85 bg-card text-muted-foreground hover:border-border hover:text-foreground",
+                )}
+              >
+                <Icon className="size-3" />
+                {t.label}
+              </button>
+            );
+          })}
+          <Link
+            to="/billing"
+            className="flex shrink-0 items-center gap-1 rounded-full border border-border/85 bg-card px-2.5 py-1 text-[0.68rem] font-semibold text-muted-foreground transition-colors hover:border-border hover:text-foreground"
+          >
+            <ReceiptText className="size-3" />
+            Bills &amp; receipts
+          </Link>
+        </div>
+        <select
+          aria-label="Fiscal Year"
+          value={hasManualFySelection ? fiscalYear : "ALL"}
+          onChange={(e) => {
+            const val = e.target.value as FiscalYearOption;
+            setFiscalYear(val);
+            setHasManualFySelection(val !== "ALL");
+          }}
+          className="order-2 ml-auto h-7 shrink-0 rounded-lg border border-border/85 bg-background px-2 text-[0.68rem] font-semibold text-foreground shadow-2xs lg:order-none lg:ml-0"
+        >
+          <option value="ALL">All Fiscal Years</option>
+          {AVAILABLE_FYS.map((fy) => (
+            <option key={fy} value={fy}>
+              FY {fy} BS
+            </option>
+          ))}
+        </select>
+      </div>
 
       {expenseBanner && (
         <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-medium text-emerald-800">
@@ -1895,30 +1942,6 @@ export default function Accounting() {
         </div>
       )}
 
-      <div className="no-scrollbar sticky top-14 z-20 -mx-1 flex gap-1.5 overflow-x-auto border-b border-border/75 bg-background/95 px-1 pb-2.5 backdrop-blur">
-        {TABS.map((t) => {
-          const Icon = t.icon;
-          const active = tab === t.key;
-          return (
-            <button
-              key={t.key}
-              type="button"
-              onClick={() => setTab(t.key)}
-              aria-pressed={active}
-              className={cn(
-                "flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors",
-                active
-                  ? "border-primary bg-primary text-primary-foreground shadow-2xs"
-                  : "border-border/85 bg-card text-muted-foreground hover:border-border hover:text-foreground",
-              )}
-            >
-              <Icon className="size-3.5" />
-              {t.label}
-            </button>
-          );
-        })}
-      </div>
-
       {overview.isLoading && <SkeletonList rows={3} />}
       {overview.isError && <ErrorState message={overview.error.message} onRetry={() => overview.refetch()} />}
 
@@ -1928,76 +1951,26 @@ export default function Accounting() {
             <FigureCard
               label="Sales"
               value={money(totalCombinedSales, currency)}
-              hint={
-                totalSalesAmount > 0 || totalClinicSales > 0
-                  ? `${totalSalesCount} bill${totalSalesCount === 1 ? "" : "s"} · Clinic ${money(totalClinicSales, currency)} + Sales ${money(totalSalesAmount, currency)}`
-                  : `${totalSalesCount} invoice${totalSalesCount === 1 ? "" : "s"} · ${fyBadgeText}`
-              }
-              icon={<TrendingUp className="size-4" />}
-              tone="bg-sky-100 text-sky-700"
-              accent="from-sky-500/12"
               onClick={() => setFigure("sales")}
             />
             <FigureCard
               label="Receivable"
               value={money(totalCombinedReceivable, currency)}
-              hint={
-                combinedReceivables.length > 0
-                  ? `${combinedReceivables.length} owing · Clinic ${money(totalClinicDue, currency)} + Sales ${money(totalSalesDue, currency)}`
-                  : `${combinedReceivables.length} owing · ${fyBadgeText}`
-              }
-              icon={<Users className="size-4" />}
-              tone="bg-amber-100 text-amber-700"
-              accent="from-amber-500/12"
               onClick={() => setFigure("receivable")}
             />
             <FigureCard
               label="Total expenses"
               value={money(totalFilteredExpenses, currency)}
-              hint={`${filteredExpenses.length} entr${filteredExpenses.length === 1 ? "y" : "ies"} · ${fyBadgeText}`}
-              icon={<ArrowUpRight className="size-4" />}
-              tone="bg-rose-100 text-rose-700"
-              accent="from-rose-500/12"
               onClick={() => setFigure("expenses")}
             />
             <FigureCard
               label="Total payable"
               value={money(combinedPayable, currency)}
-              hint={
-                <span className="tabular-nums">
-                  Liabilities {money(liabilitiesPayable, currency)} + Supplier Credit Due{" "}
-                  <strong className="font-semibold text-foreground">{money(suppliersDue, currency)}</strong>
-                  {unpaidSupplierCount > 0 ? ` (${unpaidSupplierCount} credit)` : ""}
-                </span>
-              }
-              icon={<Landmark className="size-4" />}
-              tone="bg-violet-100 text-violet-700"
-              accent="from-violet-500/12"
               onClick={() => setFigure("payable")}
-              action={
-                canAct ? (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const firstDue = liabilityOptions.find((l) => l.balance > 0) ?? liabilityOptions[0];
-                      setPayLiabilityId(firstDue?.ledgerId ?? null);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-violet-300/80 bg-background/90 px-2 py-0.5 text-[0.68rem] font-semibold text-violet-800 shadow-2xs transition-colors hover:bg-violet-100"
-                  >
-                    <Banknote className="size-3" />
-                    Payment
-                  </button>
-                ) : undefined
-              }
             />
             <FigureCard
               label="Cash–bank"
               value={money(o.figures.cashBankBalance, currency)}
-              hint={`${filteredCashMovements.length} movement${filteredCashMovements.length === 1 ? "" : "s"} · ${fyBadgeText}`}
-              icon={<Wallet className="size-4" />}
-              tone="bg-emerald-100 text-emerald-700"
-              accent="from-emerald-500/12"
               onClick={() => setFigure("cashbank")}
               wide
             />
@@ -2025,25 +1998,6 @@ export default function Accounting() {
                 <MiniStat label="Received today" value={money(o.todayIncome, currency)} />
                 <MiniStat label="Spent today" value={money(o.todayExpenses, currency)} />
               </div>
-              <div className="mt-3 flex flex-wrap gap-2 border-t border-border/70 pt-3">
-                <Button size="sm" variant="outline" className="rounded-lg text-xs" onClick={() => setTab("pnl")}>
-                  <PieChart className="size-3.5" /> Trading & P&L
-                </Button>
-                <Button size="sm" variant="outline" className="rounded-lg text-xs" onClick={() => setTab("balancesheet")}>
-                  <Landmark className="size-3.5" /> Balance Sheet
-                </Button>
-                <Button size="sm" variant="outline" className="rounded-lg text-xs" onClick={() => setTab("trial")}>
-                  <Scale className="size-3.5" /> Trial balance
-                </Button>
-                <Button size="sm" variant="outline" className="rounded-lg text-xs" onClick={() => setTab("vouchers")}>
-                  <ScrollText className="size-3.5" /> Vouchers
-                </Button>
-                <Button size="sm" variant="outline" className="rounded-lg text-xs" asChild>
-                  <Link to="/billing">
-                    <ReceiptText className="size-3.5" /> Bills & receipts
-                  </Link>
-                </Button>
-              </div>
             </Panel>
           )}
         </>
@@ -2060,7 +2014,6 @@ export default function Accounting() {
           actualClosingStock={actualStockSummary}
           closingStockBalance={closingStockAmount}
           currency={currency}
-          fiscalYearLabel={fyBadgeText}
         />
       )}
 
@@ -3028,32 +2981,42 @@ function BalanceSheetTab({
       : "Closing stock × weighted avg cost";
 
   return (
-    <div className="space-y-3">
+    <div className="balance-sheet-compact space-y-2">
+      <style>{`
+        .balance-sheet-compact .balance-sheet-summary { padding: .625rem .75rem; }
+        .balance-sheet-compact .balance-sheet-summary-value { margin-top: .5rem; font-size: 1.05rem; line-height: 1.25rem; }
+        .balance-sheet-compact .balance-sheet-summary-note { margin-top: .35rem; font-size: .625rem; line-height: .9rem; }
+        .balance-sheet-compact .balance-sheet-panel > header { padding: .625rem .875rem; }
+        .balance-sheet-compact .balance-sheet-panel > header h2 { font-size: .95rem; line-height: 1.25rem; }
+        .balance-sheet-compact .balance-sheet-panel > header p { font-size: .6875rem; line-height: 1rem; }
+        .balance-sheet-compact .balance-sheet-section-label { margin-bottom: .35rem; }
+      `}</style>
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-        <div className="card-soft relative overflow-hidden border border-border/85 p-3.5">
+        <div className="balance-sheet-summary card-soft relative overflow-hidden border border-border/85">
           <p className="text-caption">Total Assets</p>
-          <p className="font-display mt-2 text-xl leading-none font-bold tabular-nums text-sky-700">
+          <p className="balance-sheet-summary-value font-display leading-none font-bold tabular-nums text-sky-700">
             {money(sheet.totalAssets, currency)}
           </p>
-          <p className="mt-1.5 text-[0.68rem] text-muted-foreground">
+          <p className="balance-sheet-summary-note text-muted-foreground">
             Cash–bank, receivables, closing stock &amp; assets · {fiscalYearLabel}
           </p>
         </div>
 
-        <div className="card-soft relative overflow-hidden border border-border/85 p-3.5">
+        <div className="balance-sheet-summary card-soft relative overflow-hidden border border-border/85">
           <p className="text-caption">Total Liabilities</p>
-          <p className="font-display mt-2 text-xl leading-none font-bold tabular-nums text-rose-700">
+          <p className="balance-sheet-summary-value font-display leading-none font-bold tabular-nums text-rose-700">
             {money(sheet.totalLiabilities, currency)}
           </p>
-          <p className="mt-1.5 text-[0.68rem] text-muted-foreground">
+          <p className="balance-sheet-summary-note text-muted-foreground">
             Payables &amp; supplier credit dues · {fiscalYearLabel}
           </p>
         </div>
 
-        <div className="card-soft relative overflow-hidden border border-border/85 p-3.5">
+        <div className="balance-sheet-summary card-soft relative overflow-hidden border border-border/85">
           <div className="flex items-start justify-between gap-2">
             <p className="text-caption">Total Equity</p>
             <Pill
+              className="px-1.5 py-0.5 text-[0.62rem]"
               tone={
                 sheet.isBalanced
                   ? "bg-emerald-100 text-emerald-700 ring-emerald-200"
@@ -3063,17 +3026,19 @@ function BalanceSheetTab({
               {sheet.isBalanced ? "Balanced" : `Diff ${money(Math.abs(sheet.difference), currency)}`}
             </Pill>
           </div>
-          <p className="font-display mt-2 text-xl leading-none font-bold tabular-nums text-emerald-700">
+          <p className="balance-sheet-summary-value font-display leading-none font-bold tabular-nums text-emerald-700">
             {money(sheet.totalEquity, currency)}
           </p>
-          <p className="mt-1.5 text-[0.68rem] text-muted-foreground">
+          <p className="balance-sheet-summary-note text-muted-foreground">
             Owner capital &amp; equity ledgers · {fiscalYearLabel}
           </p>
         </div>
       </div>
 
-      <div className="grid gap-3 lg:grid-cols-2">
+      <div className="grid gap-2 lg:grid-cols-2">
         <Panel
+          className="balance-sheet-panel"
+          bodyClassName="p-2.5 sm:p-3"
           title="Assets"
           hint={`Financial position assets including closing stock (${fiscalYearLabel})`}
           action={
@@ -3084,22 +3049,22 @@ function BalanceSheetTab({
         >
           <ul className="divide-y divide-border/75">
             {hasNonZeroBalance(sheet.cashBankBalance) && (
-              <li className="flex items-center justify-between gap-3 py-2 first:pt-0">
+              <li className="flex items-center justify-between gap-3 py-1 first:pt-0">
                 <div>
-                  <p className="text-sm font-semibold">Cash &amp; Bank</p>
-                  <p className="text-[0.68rem] text-muted-foreground">Cash in hand &amp; bank accounts</p>
+                  <p className="text-xs font-semibold">Cash &amp; Bank</p>
+                  <p className="text-[0.62rem] leading-4 text-muted-foreground">Cash in hand &amp; bank accounts</p>
                 </div>
-                <span className="text-sm font-bold tabular-nums">{money(sheet.cashBankBalance, currency)}</span>
+                <span className="text-xs font-bold tabular-nums">{money(sheet.cashBankBalance, currency)}</span>
               </li>
             )}
 
             {hasNonZeroBalance(sheet.receivableBalance) && (
-              <li className="flex items-center justify-between gap-3 py-2">
+              <li className="flex items-center justify-between gap-3 py-1">
                 <div>
-                  <p className="text-sm font-semibold">Accounts Receivable</p>
-                  <p className="text-[0.68rem] text-muted-foreground">Clinic &amp; sales customer dues</p>
+                  <p className="text-xs font-semibold">Accounts Receivable</p>
+                  <p className="text-[0.62rem] leading-4 text-muted-foreground">Clinic &amp; sales customer dues</p>
                 </div>
-                <span className="text-sm font-bold tabular-nums text-amber-700">
+                <span className="text-xs font-bold tabular-nums text-amber-700">
                   {money(sheet.receivableBalance, currency)}
                 </span>
               </li>
@@ -3110,30 +3075,30 @@ function BalanceSheetTab({
                 <button
                   type="button"
                   onClick={() => onOpenLedger(sheet.primaryStockLedger!.id)}
-                  className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
+                  className="flex w-full items-center gap-3 py-1 text-left transition-colors hover:bg-secondary/40"
                 >
                   <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">
                     {sheet.primaryStockLedger.code}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-semibold">Closing Stock</p>
+                    <p className="truncate text-xs font-semibold">Closing Stock</p>
                     <p className="truncate text-[0.68rem] text-muted-foreground">
                       {stockSubtitle}
                     </p>
                   </div>
-                  <span className="shrink-0 text-sm font-bold tabular-nums text-sky-700">
+                  <span className="shrink-0 text-xs font-bold tabular-nums text-sky-700">
                     {money(sheet.closingStock, currency)}
                   </span>
                   <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
                 </button>
               </li>
             ) : (
-              <li className="flex items-center justify-between gap-3 py-2">
+              <li className="flex items-center justify-between gap-3 py-1">
                 <div>
-                  <p className="text-sm font-semibold">Closing Stock</p>
-                  <p className="text-[0.68rem] text-muted-foreground">{stockSubtitle}</p>
+                  <p className="text-xs font-semibold">Closing Stock</p>
+                  <p className="text-[0.62rem] leading-4 text-muted-foreground">{stockSubtitle}</p>
                 </div>
-                <span className="text-sm font-bold tabular-nums text-sky-700">
+                <span className="text-xs font-bold tabular-nums text-sky-700">
                   {money(sheet.closingStock, currency)}
                 </span>
               </li>
@@ -3144,11 +3109,11 @@ function BalanceSheetTab({
                 <button
                   type="button"
                   onClick={() => onOpenLedger(b.id)}
-                  className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
+                  className="flex w-full items-center gap-3 py-1 text-left transition-colors hover:bg-secondary/40"
                 >
                   <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
-                  <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
-                  <span className="shrink-0 text-sm font-bold tabular-nums">
+                  <span className="min-w-0 flex-1 truncate text-xs font-medium">{b.name}</span>
+                  <span className="shrink-0 text-xs font-bold tabular-nums">
                     {money(b.balance, currency)}
                   </span>
                   <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
@@ -3156,7 +3121,7 @@ function BalanceSheetTab({
               </li>
             ))}
 
-            <li className="flex items-center justify-between pt-2.5 text-xs font-bold">
+            <li className="flex items-center justify-between pt-1.5 text-[0.7rem] font-bold">
               <span>Total Assets</span>
               <span className="tabular-nums text-sky-700">{money(sheet.totalAssets, currency)}</span>
             </li>
@@ -3164,6 +3129,8 @@ function BalanceSheetTab({
         </Panel>
 
         <Panel
+          className="balance-sheet-panel"
+          bodyClassName="p-2.5 sm:p-3"
           title="Liabilities & Equity"
           hint={`Obligations and owner equity (${fiscalYearLabel})`}
           action={
@@ -3172,22 +3139,22 @@ function BalanceSheetTab({
             </span>
           }
         >
-          <div className="space-y-3">
+          <div className="space-y-2">
             <div>
-              <p className="mb-1.5 text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
+              <p className="balance-sheet-section-label text-[0.62rem] font-bold tracking-wide text-muted-foreground uppercase">
                 Liabilities
               </p>
-              <ul className="divide-y divide-border/75 rounded-xl border border-border/80 px-3">
+              <ul className="divide-y divide-border/75 rounded-xl border border-border/80 px-2.5">
                 {sheet.visibleLiabilityLedgers.map((b) => (
                   <li key={b.id}>
                     <button
                       type="button"
                       onClick={() => onOpenLedger(b.id)}
-                      className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
+                      className="flex w-full items-center gap-3 py-1 text-left transition-colors hover:bg-secondary/40"
                     >
                       <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
-                      <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
-                      <span className="shrink-0 text-sm font-bold tabular-nums text-rose-700">
+                      <span className="min-w-0 flex-1 truncate text-xs font-medium">{b.name}</span>
+                      <span className="shrink-0 text-xs font-bold tabular-nums text-rose-700">
                         {money(b.balance, currency)}
                       </span>
                       <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
@@ -3195,14 +3162,14 @@ function BalanceSheetTab({
                   </li>
                 ))}
                 {hasNonZeroBalance(sheet.suppliersDue) && (
-                  <li className="flex items-center justify-between gap-3 py-2 text-xs">
+                  <li className="flex items-center justify-between gap-3 py-1 text-[0.7rem]">
                     <span className="font-medium text-foreground">Supplier Credit Due</span>
                     <span className="font-bold tabular-nums text-amber-700">
                       {money(sheet.suppliersDue, currency)}
                     </span>
                   </li>
                 )}
-                <li className="flex items-center justify-between py-2 text-xs font-bold">
+                <li className="flex items-center justify-between py-1 text-[0.7rem] font-bold">
                   <span>Total Liabilities</span>
                   <span className="tabular-nums text-rose-700">
                     {money(sheet.totalLiabilities, currency)}
@@ -3212,20 +3179,20 @@ function BalanceSheetTab({
             </div>
 
             <div>
-              <p className="mb-1.5 text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
+              <p className="balance-sheet-section-label text-[0.62rem] font-bold tracking-wide text-muted-foreground uppercase">
                 Equity
               </p>
-              <ul className="divide-y divide-border/75 rounded-xl border border-border/80 px-3">
+              <ul className="divide-y divide-border/75 rounded-xl border border-border/80 px-2.5">
                 {sheet.visibleEquityLedgers.map((b) => (
                   <li key={b.id}>
                     <button
                       type="button"
                       onClick={() => onOpenLedger(b.id)}
-                      className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
+                      className="flex w-full items-center gap-3 py-1 text-left transition-colors hover:bg-secondary/40"
                     >
                       <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
-                      <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
-                      <span className="shrink-0 text-sm font-bold tabular-nums">
+                      <span className="min-w-0 flex-1 truncate text-xs font-medium">{b.name}</span>
+                      <span className="shrink-0 text-xs font-bold tabular-nums">
                         {money(b.balance, currency)}
                       </span>
                       <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
@@ -3233,7 +3200,7 @@ function BalanceSheetTab({
                   </li>
                 ))}
                 {hasNonZeroBalance(sheet.appliedProfitLoss) && (
-                  <li className="flex items-center justify-between gap-3 py-2 text-xs">
+                  <li className="flex items-center justify-between gap-3 py-1 text-[0.7rem]">
                     <span className="font-medium text-foreground">
                       {sheet.appliedProfitLoss >= 0 ? "Current Net Profit" : "Current Net Loss"}
                     </span>
@@ -3248,7 +3215,7 @@ function BalanceSheetTab({
                     </span>
                   </li>
                 )}
-                <li className="flex items-center justify-between py-2 text-xs font-bold">
+                <li className="flex items-center justify-between py-1 text-[0.7rem] font-bold">
                   <span>Total Equity</span>
                   <span className="tabular-nums text-emerald-700">
                     {money(sheet.totalEquity, currency)}
@@ -3257,7 +3224,7 @@ function BalanceSheetTab({
               </ul>
             </div>
 
-            <div className="flex items-center justify-between border-t border-border/85 pt-2.5 text-sm font-bold">
+            <div className="flex items-center justify-between border-t border-border/85 pt-1.5 text-xs font-bold">
               <span>Total Liabilities &amp; Equity</span>
               <span className="tabular-nums">{money(sheet.totalLiabilitiesAndEquity, currency)}</span>
             </div>
@@ -3637,7 +3604,6 @@ function ProfitAndLossTab({
   actualClosingStock = null,
   closingStockBalance = 0,
   currency,
-  fiscalYearLabel,
 }: {
   balances: Balance[];
   salesTotal?: number;
@@ -3648,11 +3614,8 @@ function ProfitAndLossTab({
   actualClosingStock?: ActualClosingStockSummary | null;
   closingStockBalance?: number;
   currency: string;
-  fiscalYearLabel: string;
 }) {
   const pnl = useMemo(() => {
-    const incomeRows: Balance[] = [];
-    const operatingExpenseRows: Balance[] = [];
     let incomeLedgerTotal = 0;
     let operatingExpenseTotal = 0;
     let openingStockFromLedger = 0;
@@ -3675,10 +3638,8 @@ function ProfitAndLossTab({
       }
 
       if (t === "income") {
-        incomeRows.push(b);
         incomeLedgerTotal += Number(b.balance ?? 0);
       } else if (t === "expense" && !isPurchaseLedger && !isStockLedger) {
-        operatingExpenseRows.push(b);
         operatingExpenseTotal += Math.max(0, Number(b.balance ?? 0));
       }
     }
@@ -3757,11 +3718,8 @@ function ProfitAndLossTab({
 
     const totalExpenses = roundMoney(operatingExpenseTotal);
     const netProfitLoss = roundMoney(grossProfitLoss - totalExpenses);
-    const marginPct = salesAmount > 0 ? (netProfitLoss / salesAmount) * 100 : 0;
 
     return {
-      incomeRows,
-      operatingExpenseRows,
       grossSalesAmount,
       salesReturnsTotal,
       salesAmount,
@@ -3774,7 +3732,6 @@ function ProfitAndLossTab({
       grossProfitLoss,
       totalExpenses,
       netProfitLoss,
-      marginPct,
     };
   }, [
     balances,
@@ -3791,126 +3748,35 @@ function ProfitAndLossTab({
   const isNetProfit = pnl.netProfitLoss >= 0;
 
   return (
-    <div className="space-y-3">
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-        <div className="card-soft relative overflow-hidden border border-border/85 p-3.5">
-          <span
-            className="pointer-events-none absolute inset-0 bg-gradient-to-br from-sky-500/12 to-transparent"
-            aria-hidden
-          />
-          <div className="relative flex items-start justify-between gap-2">
-            <p className="text-caption">
-              {isGrossProfit ? "Gross Profit (Trading)" : "Gross Loss (Trading)"}
-            </p>
-            <span className="grid size-7 place-items-center rounded-lg bg-sky-100 text-sky-700">
-              <TrendingUp className="size-4" />
-            </span>
-          </div>
-          <p
-            className={cn(
-              "font-display relative mt-2 text-xl leading-none font-bold tabular-nums",
-              isGrossProfit ? "text-sky-700" : "text-rose-700",
-            )}
-          >
-            {isGrossProfit ? "+" : "−"}
-            {money(Math.abs(pnl.grossProfitLoss), currency)}
-          </p>
-          <p className="relative mt-1.5 text-[0.68rem] text-muted-foreground">
-            Net Sales + Closing Stock − Opening Stock − Net Purchases · {fiscalYearLabel}
-          </p>
-        </div>
-
-        <div className="card-soft relative overflow-hidden border border-border/85 p-3.5">
-          <span
-            className="pointer-events-none absolute inset-0 bg-gradient-to-br from-rose-500/12 to-transparent"
-            aria-hidden
-          />
-          <div className="relative flex items-start justify-between gap-2">
-            <p className="text-caption">Total Expenses</p>
-            <span className="grid size-7 place-items-center rounded-lg bg-rose-100 text-rose-700">
-              <TrendingDown className="size-4" />
-            </span>
-          </div>
-          <p className="font-display relative mt-2 text-xl leading-none font-bold tabular-nums text-rose-700">
-            {money(pnl.totalExpenses, currency)}
-          </p>
-          <p className="relative mt-1.5 text-[0.68rem] text-muted-foreground">
-            {pnl.operatingExpenseRows.length} expense ledger{pnl.operatingExpenseRows.length === 1 ? "" : "s"} (purchases shown once in Trading) · {fiscalYearLabel}
-          </p>
-        </div>
-
-        <div className="card-soft relative overflow-hidden border border-border/85 p-3.5">
-          <span
-            className={cn(
-              "pointer-events-none absolute inset-0 bg-gradient-to-br to-transparent",
-              isNetProfit ? "from-emerald-500/12" : "from-rose-500/15",
-            )}
-            aria-hidden
-          />
-          <div className="relative flex items-start justify-between gap-2">
-            <p className="text-caption">{isNetProfit ? "Net Profit" : "Net Loss"}</p>
-            <Pill
-              tone={
-                isNetProfit
-                  ? "bg-emerald-100 text-emerald-700 ring-emerald-200"
-                  : "bg-rose-100 text-rose-700 ring-rose-200"
-              }
-            >
-              {pnl.salesAmount > 0
-                ? `${pnl.marginPct.toFixed(1)}% margin`
-                : isNetProfit
-                  ? "Surplus"
-                  : "Net Loss"}
-            </Pill>
-          </div>
-          <p
-            className={cn(
-              "font-display relative mt-2 text-xl leading-none font-bold tabular-nums",
-              isNetProfit ? "text-emerald-700" : "text-rose-700",
-            )}
-          >
-            {isNetProfit ? "+" : "−"}
-            {money(Math.abs(pnl.netProfitLoss), currency)}
-          </p>
-          <p className="relative mt-1.5 text-[0.68rem] text-muted-foreground">
-            Gross Profit/Loss minus Expenses · {fiscalYearLabel}
-          </p>
-        </div>
-      </div>
-
+    <div className="pnl-compact space-y-2">
+      <style>{`
+        .pnl-compact .pnl-panel > header { padding: .625rem .875rem; }
+        .pnl-compact .pnl-panel > header h2 { font-size: .95rem; line-height: 1.25rem; }
+      `}</style>
+      <div className="grid gap-3 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
       <Panel
+        className="pnl-panel"
+        bodyClassName="p-2.5 sm:p-3"
         title="Trading Account"
-        hint={`Gross Profit / Loss = Net Sales + Closing Stock − Opening Stock − Net Purchases · ${fiscalYearLabel}`}
-        action={
-          <span
-            className={cn(
-              "text-xs font-bold tabular-nums",
-              isGrossProfit ? "text-sky-700" : "text-rose-700",
-            )}
-          >
-            {isGrossProfit ? "+" : "−"}
-            {money(Math.abs(pnl.grossProfitLoss), currency)}
-          </span>
-        }
       >
         <div className="divide-y divide-border/75 text-xs">
-          <div className="flex items-center justify-between py-1.5">
+          <div className="flex items-center justify-between py-1">
             <span className="text-muted-foreground">(+) Sales</span>
             <span className="font-semibold tabular-nums text-sky-700">
               +{money(pnl.grossSalesAmount, currency)}
             </span>
           </div>
-          <div className="flex items-center justify-between py-1.5">
+          <div className="flex items-center justify-between py-1">
             <span className="text-muted-foreground">(−) Sales Returns</span>
             <span className="font-semibold tabular-nums text-rose-700">
               −{money(pnl.salesReturnsTotal, currency)}
             </span>
           </div>
-          <div className="flex items-center justify-between py-1.5 font-semibold">
+          <div className="flex items-center justify-between py-1 font-semibold">
             <span>(=) Net Sales</span>
             <span className="tabular-nums text-sky-700">{money(pnl.salesAmount, currency)}</span>
           </div>
-          <div className="flex items-center justify-between py-1.5">
+          <div className="flex items-center justify-between py-1">
             <span className="text-muted-foreground">
               (+) Closing Stock ({pnl.closingStockQty} units × weighted avg cost)
             </span>
@@ -3918,31 +3784,31 @@ function ProfitAndLossTab({
               +{money(pnl.closingStockValue, currency)}
             </span>
           </div>
-          <div className="flex items-center justify-between py-1.5">
+          <div className="flex items-center justify-between py-1">
             <span className="text-muted-foreground">(−) Opening Stock</span>
             <span className="font-semibold tabular-nums text-rose-700">
               −{money(pnl.openingStockValue, currency)}
             </span>
           </div>
-          <div className="flex items-center justify-between py-1.5">
+          <div className="flex items-center justify-between py-1">
             <span className="text-muted-foreground">(−) Purchases (Trading Cost Only)</span>
             <span className="font-semibold tabular-nums text-rose-700">
               −{money(pnl.grossPurchasesValue, currency)}
             </span>
           </div>
-          <div className="flex items-center justify-between py-1.5">
+          <div className="flex items-center justify-between py-1">
             <span className="text-muted-foreground">(+) Purchase Returns</span>
             <span className="font-semibold tabular-nums text-emerald-700">
               +{money(pnl.purchaseReturnsTotal, currency)}
             </span>
           </div>
-          <div className="flex items-center justify-between py-1.5 font-semibold">
+          <div className="flex items-center justify-between py-1 font-semibold">
             <span>(=) Net Purchases</span>
             <span className="tabular-nums text-rose-700">
               −{money(pnl.purchasesValue, currency)}
             </span>
           </div>
-          <div className="flex items-center justify-between pt-2 text-sm font-bold">
+          <div className="flex items-center justify-between pt-1.5 text-xs font-bold">
             <span>{isGrossProfit ? "Gross Profit" : "Gross Loss"}</span>
             <span className={cn("tabular-nums", isGrossProfit ? "text-sky-700" : "text-rose-700")}>
               {isGrossProfit ? "+" : "−"}
@@ -3952,118 +3818,13 @@ function ProfitAndLossTab({
         </div>
       </Panel>
 
-      <div className="grid gap-3 lg:grid-cols-2">
-        {/* <Panel
-          title="Income Ledgers"
-          hint={`Revenue ledgers (${fiscalYearLabel})`}
-          action={
-            <span className="text-xs font-bold tabular-nums text-emerald-700">
-              {money(pnl.salesAmount, currency)}
-            </span>
-          }
-        >
-          {pnl.incomeRows.length === 0 ? (
-            <EmptyState
-              compact
-              icon={<TrendingUp className="size-5" />}
-              title="No income ledgers"
-              body="Income appears here when OPD visits, discharge bills, or sales are posted."
-            />
-          ) : (
-            <ul className="divide-y divide-border/75">
-              {pnl.incomeRows.map((b) => (
-                <li key={b.id}>
-                  <button
-                    type="button"
-                    onClick={() => onOpenLedger(b.id)}
-                    className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
-                  >
-                    <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
-                    <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
-                    <span className="shrink-0 text-sm font-bold tabular-nums text-emerald-700">
-                      {money(b.balance, currency)}
-                    </span>
-                    <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-                  </button>
-                </li>
-              ))}
-              <li className="flex items-center justify-between pt-2.5 text-xs font-bold">
-                <span>Total Sales / Income</span>
-                <span className="tabular-nums text-emerald-700">{money(pnl.salesAmount, currency)}</span>
-              </li>
-            </ul>
-          )}
-        </Panel> */}
-
-        {/* <Panel
-          title="Expenses"
-          hint={`Clinic / operating expenses after Gross Profit · ${fiscalYearLabel}`}
-          action={
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs font-bold tabular-nums text-rose-700">
-                {money(pnl.totalExpenses, currency)}
-              </span>
-              {canClearExpenses && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="h-7 rounded-lg border-rose-200 px-2 text-xs text-rose-700 hover:bg-rose-50 hover:text-rose-800"
-                  onClick={onClearExpenses}
-                >
-                  <Trash2 className="size-3" /> Clear All
-                </Button>
-              )}
-              {canAct && (
-                <Button type="button" size="sm" variant="outline" className="h-7 rounded-lg px-2 text-xs" onClick={onAddExpense}>
-                  <Plus className="size-3" /> Expense
-                </Button>
-              )}
-            </div>
-          }
-        >
-          {pnl.operatingExpenseRows.length === 0 ? (
-            <EmptyState
-              compact
-              icon={<TrendingDown className="size-5" />}
-              title="No expense ledgers"
-              body="Purchases are counted only once in the Trading Account. Record rent, salaries, utilities, or other clinic costs here."
-            />
-          ) : (
-            <ul className="divide-y divide-border/75">
-              {pnl.operatingExpenseRows.map((b) => (
-                <li key={b.id}>
-                  <button
-                    type="button"
-                    onClick={() => onOpenLedger(b.id)}
-                    className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
-                  >
-                    <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
-                    <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
-                    <span className="shrink-0 text-sm font-bold tabular-nums text-rose-700">
-                      {money(b.balance, currency)}
-                    </span>
-                    <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-                  </button>
-                </li>
-              ))}
-              <li className="flex items-center justify-between pt-2.5 text-xs font-bold">
-                <span>Total Expenses</span>
-                <span className="tabular-nums text-rose-700">
-                  {money(pnl.totalExpenses, currency)}
-                </span>
-              </li>
-            </ul>
-          )}
-        </Panel> */}
-      </div>
-
       <Panel
+        className="pnl-panel"
+        bodyClassName="p-2.5 sm:p-3"
         title="Profit & Loss Summary"
-        hint={`Gross Profit/Loss minus clinic expenses · ${fiscalYearLabel}`}
       >
         <div className="divide-y divide-border/75 text-xs">
-          <div className="flex items-center justify-between py-2">
+          <div className="flex items-center justify-between py-1">
             <span className="font-medium text-muted-foreground">
               {isGrossProfit ? "Gross Profit (from Trading)" : "Gross Loss (from Trading)"}
             </span>
@@ -4072,13 +3833,13 @@ function ProfitAndLossTab({
               {money(Math.abs(pnl.grossProfitLoss), currency)}
             </span>
           </div>
-          <div className="flex items-center justify-between py-2">
+          <div className="flex items-center justify-between py-1">
             <span className="font-medium text-muted-foreground">Less: Expenses</span>
             <span className="font-semibold tabular-nums text-rose-700">
               −{money(pnl.totalExpenses, currency)}
             </span>
           </div>
-          <div className="flex items-center justify-between pt-2.5 text-sm font-bold">
+          <div className="flex items-center justify-between pt-1.5 text-xs font-bold">
             <span>{isNetProfit ? "Net Profit" : "Net Loss"}</span>
             <span className={cn("tabular-nums", isNetProfit ? "text-emerald-700" : "text-rose-700")}>
               {isNetProfit ? "+" : "−"}
@@ -4087,6 +3848,7 @@ function ProfitAndLossTab({
           </div>
         </div>
       </Panel>
+      </div>
     </div>
   );
 }
@@ -4094,22 +3856,12 @@ function ProfitAndLossTab({
 function FigureCard({
   label,
   value,
-  hint,
-  icon,
-  tone,
-  accent,
   onClick,
-  action,
   wide,
 }: {
   label: string;
   value: string;
-  hint: React.ReactNode;
-  icon: React.ReactNode;
-  tone: string;
-  accent: string;
   onClick: () => void;
-  action?: React.ReactNode;
   wide?: boolean;
 }) {
   return (
@@ -4124,25 +3876,16 @@ function FigureCard({
         }
       }}
       className={cn(
-        "card-soft group relative cursor-pointer overflow-hidden border border-border/85 p-3.5 text-left transition-colors hover:border-primary/45 focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none",
+        "card-soft relative cursor-pointer overflow-hidden border border-border/85 p-2.5 text-left transition-colors hover:border-primary/45 focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none",
         wide && "col-span-2 lg:col-span-1",
       )}
     >
-      <span className={cn("pointer-events-none absolute inset-0 bg-gradient-to-br to-transparent", accent)} aria-hidden />
-      <div className="relative flex items-start justify-between gap-2">
+      <div>
         <p className="text-caption">{label}</p>
-        <div className="flex items-center gap-1.5">
-          {action}
-          <span className={cn("grid size-7 shrink-0 place-items-center rounded-lg", tone)}>{icon}</span>
-        </div>
+        <p className="font-display mt-1 text-base leading-tight font-bold tracking-tight tabular-nums">
+          {value}
+        </p>
       </div>
-      <p className="font-display relative mt-2 text-lg leading-none font-bold tracking-tight tabular-nums sm:text-xl">
-        {value}
-      </p>
-      <p className="relative mt-1.5 flex items-center gap-0.5 text-[0.68rem] text-muted-foreground">
-        {hint}
-        <ChevronRight className="size-3 opacity-0 transition-opacity group-hover:opacity-100" />
-      </p>
     </div>
   );
 }

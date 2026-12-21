@@ -3,16 +3,19 @@ import { Link, Redirect, useLocation } from "wouter";
 import {
   Activity,
   ArrowLeft,
+  ArrowLeftRight,
   Boxes,
   Calculator,
   Check,
   ClipboardList,
+  FilePlus2,
   LayoutGrid,
   Loader2,
   LogOut,
   ReceiptText,
   RefreshCw,
   Rocket,
+  Plus,
   Settings as SettingsIcon,
   ShoppingBag,
   Stethoscope,
@@ -24,6 +27,7 @@ import { trpc } from "@/_core/trpc";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { formatNepaliDate } from "@shared/clinic";
+import { canPerformActivity } from "@shared/constants";
 import { isViewerDashboardPath } from "@/lib/viewerAccess";
 import { useDepartment, type Department } from "./department";
 
@@ -335,6 +339,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     activeUser?.email?.split("@")[0]?.trim() ||
     "";
   const isViewer = activeUser?.role?.trim().toLowerCase() === "viewer";
+  const canActInAccounting = canPerformActivity(activeUser?.role);
 
   const homeHref = isViewer
     ? path === "/accounting"
@@ -467,7 +472,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   );
 
   function isNavActive(id: NavTabId, href: string) {
-    if (id === "sales") return path === "/sales" || path === "/sales-return";
+    if (id === "sales") {
+      return path === "/sales" || path === "/sales-return" || path.startsWith("/sales/");
+    }
     if (id === "purchase") return path === "/purchase" || path === "/purchase-return";
     if (id === "clinic") {
       return (
@@ -604,21 +611,74 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     const Icon = item.icon;
                     const active = isNavActive(item.id, item.href);
                     return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => handleSelectNav(item.id, item.href)}
-                        aria-pressed={active}
-                        className={cn(
-                          "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold !transition-none",
-                          active
-                            ? "bg-primary text-primary-foreground shadow-2xs"
-                            : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
+                      <div key={item.id}>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectNav(item.id, item.href)}
+                          aria-pressed={active}
+                          className={cn(
+                            "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold !transition-none",
+                            active
+                              ? "bg-primary text-primary-foreground shadow-2xs"
+                              : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
+                          )}
+                        >
+                          <Icon className="size-4 shrink-0" />
+                          <span className="truncate">{item.label}</span>
+                        </button>
+                        {item.id === "sales" && active && (
+                          <div className="ml-5 mt-1 space-y-0.5 border-l border-border/70 pl-2">
+                            <button
+                              type="button"
+                              onClick={() => handleSelectNav("sales", "/sales/provisional-bills")}
+                              aria-current={path === "/sales/provisional-bills" ? "page" : undefined}
+                              className={cn(
+                                "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11px] font-medium",
+                                path === "/sales/provisional-bills"
+                                  ? "bg-primary/10 text-primary"
+                                  : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
+                              )}
+                            >
+                              <ClipboardList className="size-3.5 shrink-0" />
+                              <span>Provisional Bills</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSelectNav("sales", "/sales/invoices")}
+                              aria-current={path === "/sales/invoices" ? "page" : undefined}
+                              className={cn(
+                                "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11px] font-medium",
+                                path === "/sales/invoices"
+                                  ? "bg-primary/10 text-primary"
+                                  : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
+                              )}
+                            >
+                              <FilePlus2 className="size-3.5 shrink-0" />
+                              <span>Sales Invoices</span>
+                            </button>
+                          </div>
                         )}
-                      >
-                        <Icon className="size-4 shrink-0" />
-                        <span className="truncate">{item.label}</span>
-                      </button>
+                        {item.id === "accounting" && active && canActInAccounting && (
+                          <div className="ml-5 mt-1 space-y-0.5 border-l border-border/70 pl-2">
+                            <button
+                              type="button"
+                              onClick={() => window.dispatchEvent(new Event("accounting:open-transfer"))}
+                              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11px] font-medium text-muted-foreground hover:bg-secondary/70 hover:text-foreground"
+                            >
+                              <ArrowLeftRight className="size-3.5 shrink-0" />
+                              <span>Transfer</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => window.dispatchEvent(new Event("accounting:open-expense"))}
+                              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11px] font-medium text-muted-foreground hover:bg-secondary/70 hover:text-foreground"
+                            >
+                              <Plus className="size-3.5 shrink-0" />
+                              <span>Expense</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
@@ -656,6 +716,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <span>Back</span>
               </button>
             </div>
+          )}
+          {(path === "/sales" || path.startsWith("/sales/")) && (
+            <nav aria-label="Sales pages" className="no-print mb-3 flex gap-1 overflow-x-auto sm:hidden">
+              {[
+                { href: "/sales", label: "Sales" },
+                { href: "/sales/provisional-bills", label: "Provisional Bills" },
+                { href: "/sales/invoices", label: "Sales Invoices" },
+              ].map((item) => (
+                <button
+                  key={item.href}
+                  type="button"
+                  onClick={() => handleSelectNav("sales", item.href)}
+                  aria-current={path === item.href ? "page" : undefined}
+                  className={cn(
+                    "shrink-0 rounded-full border px-2.5 py-1 text-[10px] font-semibold",
+                    path === item.href
+                      ? "border-primary/30 bg-primary/10 text-primary"
+                      : "border-border bg-card text-muted-foreground",
+                  )}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </nav>
           )}
           {children}
         </main>
