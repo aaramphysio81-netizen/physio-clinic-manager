@@ -1209,7 +1209,7 @@ export default function PatientDetail({
               className="h-6 gap-1 px-2 text-[0.68rem] disabled:cursor-not-allowed disabled:opacity-50"
               onClick={handleNewOpdIpdPackage}
             >
-              <PackagePlus className="size-3" /> New OPD / IPD package
+              <PackagePlus className="size-3" /> New OPD Package
             </Button>
           )}
           {canAct && (

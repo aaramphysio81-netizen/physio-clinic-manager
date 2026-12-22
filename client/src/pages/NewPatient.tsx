@@ -253,7 +253,7 @@ export default function NewPatient() {
               Register a patient
             </h1>
             <p className="text-[11px] text-muted-foreground">
-              Only Full name is required — fill the rest as you have it, or select an existing patient to register a new OPD / IPD package.
+              Only Full name is required — fill the rest as you have it, or select an existing patient to register a new OPD package.
             </p>
           </div>
         </div>
@@ -358,7 +358,7 @@ export default function NewPatient() {
                                   openFreshPackagePage(match);
                                 }}
                               >
-                                New OPD / IPD <ArrowUpRight className="size-3" />
+                                New OPD Package <ArrowUpRight className="size-3" />
                               </Button>
                             </li>
                           );
@@ -541,7 +541,7 @@ export default function NewPatient() {
                       className="h-6 gap-1 px-2 text-[10.5px]"
                       onClick={() => openFreshPackagePage(primaryMatchedPatient)}
                     >
-                      New OPD / IPD <ArrowUpRight className="size-3" />
+                      New OPD Package <ArrowUpRight className="size-3" />
                     </Button>
                   )}
                 </div>

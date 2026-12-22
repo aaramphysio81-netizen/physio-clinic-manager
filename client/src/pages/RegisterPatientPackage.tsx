@@ -252,7 +252,7 @@ export default function RegisterPatientPackage() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="font-display text-lg font-bold leading-tight tracking-tight text-foreground sm:text-[19px]">
-            New OPD / IPD package registration
+            New OPD Package registration
           </h1>
           <p className="text-xs leading-snug text-muted-foreground">
             Fresh enrollment for an existing patient — profile and billing history stay unified.
