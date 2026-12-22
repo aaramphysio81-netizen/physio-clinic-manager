@@ -1234,7 +1234,7 @@ export default function PatientDetail({
               <Plus className="size-3" /> {stage === "registered" ? "OPD" : "Add services"}
             </Button>
           )}
-          {canAct && !hasAdmission && stage !== "discharged" && (
+          {canAct && !hasAdmission && (
             <Button
               type="button"
               variant="outline"

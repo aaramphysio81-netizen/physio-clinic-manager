@@ -7,6 +7,7 @@ import { useAuth } from "@/_core/useAuth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { EmptyState, ErrorState, Pill, SkeletonList } from "@/components/clinic/ui";
+import { AdmitDialog } from "@/components/clinic/actions";
 import { evaluateOpdPackageCompletion } from "@/lib/opdPackageCompletion";
 import { buildRegisterPackageHref } from "@/lib/patientLinks";
 import { STAGE_META, STAGES, formatDate, money, type Stage } from "@shared/clinic";
@@ -128,6 +129,10 @@ export default function Patients() {
     resolveInitialStage(search),
   );
   const [queryText, setQueryText] = useState("");
+  const [admitPatient, setAdmitPatient] = useState<{
+    id: string;
+    fullName: string;
+  } | null>(null);
 
   useEffect(() => {
     const nextStage = resolveInitialStage(search);
@@ -363,6 +368,22 @@ export default function Patients() {
                       )}
                     </Button>
                   )}
+                  {canAct && effectiveStage !== "ipd" && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 gap-1 px-2 text-xs"
+                      onClick={() =>
+                        setAdmitPatient({
+                          id: String(patient.id),
+                          fullName: String(patient.fullName ?? "Patient"),
+                        })
+                      }
+                    >
+                      <Plus className="size-3" /> Admit IPD
+                    </Button>
+                  )}
                   <Button asChild size="sm" variant="outline" className="h-6 px-2 text-xs">
                     <Link to={`/patients/${patient.id}`}>Open</Link>
                   </Button>
@@ -371,6 +392,22 @@ export default function Patients() {
             );
           })}
         </div>
+      )}
+      {canAct && admitPatient && (
+        <AdmitDialog
+          open
+          onClose={() => setAdmitPatient(null)}
+          patientId={admitPatient.id}
+          patientName={admitPatient.fullName}
+          currency={currency}
+          defaultRateWithFood={Number(settings.data?.defaultRateWithFood ?? 0)}
+          defaultRateWithoutFood={Number(settings.data?.defaultRateWithoutFood ?? 0)}
+          canManageRoomOptions={user?.role === "owner"}
+          onDone={() => {
+            patientsQuery.refetch();
+            setAdmitPatient(null);
+          }}
+        />
       )}
     </div>
   );

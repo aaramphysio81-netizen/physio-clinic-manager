@@ -37,7 +37,17 @@ self.addEventListener("fetch", (event) => {
   // Navigations: network first, fall back to the cached shell when offline.
   if (req.mode === "navigate") {
     event.respondWith(
-      fetch(req).catch(() => caches.match("/").then((r) => r || Response.error())),
+      caches.match("/").then((cachedShell) =>
+        cachedShell
+          ? Promise.race([
+              fetch(req).then((res) => {
+                if (res.ok) caches.open(CACHE).then((cache) => cache.put("/", res.clone())).catch(() => undefined);
+                return res;
+              }),
+              new Promise((resolve) => setTimeout(() => resolve(cachedShell), 700)),
+            ])
+          : fetch(req).catch(() => Response.error()),
+      ),
     );
     return;
   }

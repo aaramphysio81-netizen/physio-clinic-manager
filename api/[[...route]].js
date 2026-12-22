@@ -930,7 +930,7 @@ var ownerProcedure = protectedProcedure.use(({ ctx, next }) => {
   if (!canManageOwnerRole(ctx.role)) {
     throw new TRPCError({
       code: "FORBIDDEN",
-      message: "Only the Owner can manage users, assign roles, or update owner settings."
+      message: "Only the Owner can perform this action."
     });
   }
   return next({ ctx });
@@ -1503,12 +1503,16 @@ __export(db_exports, {
   createSalesReturn: () => createSalesReturn,
   createTradeItem: () => createTradeItem,
   deleteAllVouchersInBooks: () => deleteAllVouchersInBooks2,
+  deleteClinicBill: () => deleteClinicBill,
+  deleteCustomerLedger: () => deleteCustomerLedger,
   deleteOpdPackage: () => deleteOpdPackage,
   deleteOpdService: () => deleteOpdService,
   deletePatient: () => deletePatient,
   deleteProvisionBillWithStock: () => deleteProvisionBillWithStock,
   deletePurchaseBillWithStock: () => deletePurchaseBillWithStock,
+  deletePurchaseReturn: () => deletePurchaseReturn,
   deleteSalesBill: () => deleteSalesBill,
+  deleteSalesReturn: () => deleteSalesReturn,
   deleteVoucherById: () => deleteVoucherById2,
   dischargeAndBill: () => dischargeAndBill,
   getBill: () => getBill,
@@ -1559,6 +1563,34 @@ __export(db_exports, {
 });
 import crypto3 from "node:crypto";
 import { and as and4, asc as asc3, desc as desc3, eq as eq6, ilike, inArray as inArray2, isNull as isNull3, or as or2, sql as sql4 } from "drizzle-orm";
+
+// server/read-cache.ts
+var entries = /* @__PURE__ */ new Map();
+var inFlight = /* @__PURE__ */ new Map();
+function readCached(key, ttlMs, loader) {
+  const now = Date.now();
+  const hit = entries.get(key);
+  if (hit && hit.expiresAt > now) return Promise.resolve(hit.value);
+  if (hit) entries.delete(key);
+  const pending = inFlight.get(key);
+  if (pending) return pending;
+  const promise = loader().then((value) => {
+    entries.set(key, { value, expiresAt: Date.now() + ttlMs });
+    return value;
+  }).finally(() => {
+    inFlight.delete(key);
+  });
+  inFlight.set(key, promise);
+  return promise;
+}
+function invalidateReadCache(ownerId) {
+  for (const key of entries.keys()) {
+    if (key.startsWith(`${ownerId}:`) || key === ownerId) entries.delete(key);
+  }
+  for (const key of inFlight.keys()) {
+    if (key.startsWith(`${ownerId}:`) || key === ownerId) inFlight.delete(key);
+  }
+}
 
 // shared/clinic.ts
 function safeNum(value, fallback = 0) {
@@ -1674,6 +1706,7 @@ __export(ledger_exports, {
   createLedger: () => createLedger,
   createLiability: () => createLiability,
   deleteAllVouchersInBooks: () => deleteAllVouchersInBooks,
+  deleteCustomerLedger: () => deleteCustomerLedger,
   deleteVoucherById: () => deleteVoucherById,
   ensureChart: () => ensureChart,
   formatAdvanceLabel: () => formatAdvanceLabel,
@@ -2333,6 +2366,34 @@ async function setLedgerBlocked(ownerId, ledgerId, isBlocked, tx) {
       throw new Error("Ledger not found.");
     }
     return ledger;
+  });
+}
+async function deleteCustomerLedger(ownerId, ledgerId, tx) {
+  const cleanId = ledgerId.trim();
+  if (!cleanId) {
+    throw new Error("Customer ledger ID is required.");
+  }
+  return await withLedgerTx(tx, async (d) => {
+    await acquireOwnerLock(d, ownerId);
+    const [ledger] = await d.select({
+      id: ledgers.id,
+      name: ledgers.name,
+      type: ledgers.type,
+      group: ledgers.group,
+      isSystem: ledgers.isSystem
+    }).from(ledgers).where(and3(eq5(ledgers.id, cleanId), eq5(ledgers.ownerId, ownerId))).limit(1);
+    if (!ledger) return null;
+    if (ledger.isSystem || ledger.type !== "asset" || ledger.group !== "customer") {
+      throw new Error("Only registered customer ledgers can be deleted.");
+    }
+    const [activity] = await d.select({ id: journalLines.id }).from(journalLines).where(and3(eq5(journalLines.ownerId, ownerId), eq5(journalLines.ledgerId, cleanId))).limit(1);
+    if (activity) {
+      throw new Error(
+        "This customer ledger has accounting history and cannot be deleted. Block it instead to preserve its records."
+      );
+    }
+    const [deleted] = await d.delete(ledgers).where(and3(eq5(ledgers.id, cleanId), eq5(ledgers.ownerId, ownerId))).returning({ id: ledgers.id, name: ledgers.name });
+    return deleted ?? null;
   });
 }
 function defaultCodeRangeForType(type) {
@@ -3479,12 +3540,12 @@ async function trialBalance(ownerId, tx, opts) {
 }
 async function journal(ownerId, limit = 200, tx) {
   const runner = tx ?? db;
-  const entries = await runner.select().from(journalEntries).where(eq5(journalEntries.ownerId, ownerId)).orderBy(
+  const entries2 = await runner.select().from(journalEntries).where(eq5(journalEntries.ownerId, ownerId)).orderBy(
     desc2(journalEntries.entryDate),
     desc2(journalEntries.entryNo),
     desc2(journalEntries.createdAt)
   ).limit(limit);
-  if (entries.length === 0) return [];
+  if (entries2.length === 0) return [];
   const lines = await runner.select({
     entryId: journalLines.entryId,
     debit: journalLines.debit,
@@ -3497,7 +3558,7 @@ async function journal(ownerId, limit = 200, tx) {
       eq5(journalLines.ownerId, ownerId),
       inArray(
         journalLines.entryId,
-        entries.map((e) => e.id)
+        entries2.map((e) => e.id)
       )
     )
   ).orderBy(asc2(ledgers.code));
@@ -3507,7 +3568,7 @@ async function journal(ownerId, limit = 200, tx) {
     list.push(l);
     byEntry.set(l.entryId, list);
   }
-  return entries.map((e) => ({
+  return entries2.map((e) => ({
     id: e.id,
     entryNo: e.entryNo,
     entryDate: e.entryDate,
@@ -3884,14 +3945,18 @@ async function acquireOwnerLock2(runner, ownerId) {
 async function runTx(fn, ownerId) {
   const dbWithTx = db;
   if (typeof dbWithTx.transaction === "function") {
-    return await dbWithTx.transaction(async (tx) => {
+    const result2 = await dbWithTx.transaction(async (tx) => {
       if (ownerId) {
         await acquireOwnerLock2(tx, ownerId);
       }
       return await fn(tx);
     });
+    if (ownerId) invalidateReadCache(ownerId);
+    return result2;
   }
-  return await fn(db);
+  const result = await fn(db);
+  if (ownerId) invalidateReadCache(ownerId);
+  return result;
 }
 async function lockCatalogAndAdjustStockWith(tx, ownerId, deltasByItemId, opts) {
   const targetIds = [...deltasByItemId.keys()];
@@ -4568,12 +4633,14 @@ async function assertPackageBillingAllowed(ownerId, patientId, fallbackStartDate
   }
 }
 async function getSettings(ownerId) {
-  await db.insert(settings).values({ ownerId }).onConflictDoNothing();
-  const [row] = await db.select().from(settings).where(eq6(settings.ownerId, ownerId)).limit(1);
-  return row;
+  return readCached(`${ownerId}:settings`, 6e4, async () => {
+    await db.insert(settings).values({ ownerId }).onConflictDoNothing();
+    const [row] = await db.select().from(settings).where(eq6(settings.ownerId, ownerId)).limit(1);
+    return row;
+  });
 }
 async function saveSettings(ownerId, input) {
-  return await runTx(async (tx) => {
+  const updated = await runTx(async (tx) => {
     await tx.insert(settings).values({ ownerId }).onConflictDoNothing();
     const [current] = await tx.select().from(settings).where(eq6(settings.ownerId, ownerId)).limit(1);
     const existingNotes = current?.notes;
@@ -4599,9 +4666,11 @@ async function saveSettings(ownerId, input) {
         updatedAt: /* @__PURE__ */ new Date()
       }
     });
-    const [updated] = await tx.select().from(settings).where(eq6(settings.ownerId, ownerId)).limit(1);
-    return updated;
+    const [updated2] = await tx.select().from(settings).where(eq6(settings.ownerId, ownerId)).limit(1);
+    return updated2;
   }, ownerId);
+  invalidateReadCache(ownerId);
+  return updated;
 }
 function resolveAdmissionRoomType(roomType, bedWard) {
   const normalized = (roomType ?? "").trim().toLowerCase();
@@ -4678,6 +4747,10 @@ async function listUnbilledOpdItemsWith(exec, ownerId, patientId) {
   return [...merged.values()];
 }
 async function listPatients(ownerId, opts = {}) {
+  const cacheKey = `${ownerId}:patients:${opts.stage ?? "all"}:${opts.search?.trim() ?? ""}`;
+  return readCached(cacheKey, 15e3, () => listPatientsUncached(ownerId, opts));
+}
+async function listPatientsUncached(ownerId, opts = {}) {
   const clauses = [eq6(patients.ownerId, ownerId)];
   const q = opts.search?.trim();
   if (q) {
@@ -6012,6 +6085,32 @@ async function getBill(ownerId, billId) {
     settings: s
   };
 }
+async function deleteClinicBill(ownerId, billId) {
+  const cleanId = billId.trim();
+  if (!cleanId) return null;
+  return await runTx(async (tx) => {
+    const [bill] = await tx.select({ id: bills.id, billNo: bills.billNo }).from(bills).where(and4(eq6(bills.id, cleanId), eq6(bills.ownerId, ownerId))).for("update").limit(1);
+    if (!bill) return null;
+    const linkedReceipts = await tx.select({ id: receipts.id }).from(receipts).where(and4(eq6(receipts.billId, bill.id), eq6(receipts.ownerId, ownerId))).for("update");
+    await deleteEntryForWith(tx, ownerId, "invoice", bill.id);
+    await tx.update(opdPatientItems).set({ billId: null }).where(
+      and4(
+        eq6(opdPatientItems.ownerId, ownerId),
+        eq6(opdPatientItems.billId, bill.id)
+      )
+    );
+    if (linkedReceipts.length > 0) {
+      await tx.update(receipts).set({ billId: null, isAdvance: true }).where(
+        and4(
+          eq6(receipts.ownerId, ownerId),
+          eq6(receipts.billId, bill.id)
+        )
+      );
+    }
+    const [deleted] = await tx.delete(bills).where(and4(eq6(bills.id, bill.id), eq6(bills.ownerId, ownerId))).returning({ id: bills.id, billNo: bills.billNo });
+    return deleted ?? null;
+  }, ownerId);
+}
 async function addReceipt(ownerId, input) {
   const receiptAmount = round2(Number(input.amount) || 0);
   if (receiptAmount <= 0) {
@@ -7167,6 +7266,50 @@ async function createPurchaseReturn(ownerId, input) {
     };
   }, ownerId);
 }
+async function deletePurchaseReturn(ownerId, returnId) {
+  const cleanId = returnId.trim();
+  if (!cleanId) return null;
+  return await runTx(async (tx) => {
+    const [existing] = await tx.select({ purchaseId: purchaseReturns.purchaseId }).from(purchaseReturns).where(and4(eq6(purchaseReturns.id, cleanId), eq6(purchaseReturns.ownerId, ownerId))).limit(1);
+    if (!existing) return null;
+    const [purchase] = await tx.select({ id: purchaseBills.id }).from(purchaseBills).where(
+      and4(
+        eq6(purchaseBills.id, existing.purchaseId),
+        eq6(purchaseBills.ownerId, ownerId)
+      )
+    ).for("update").limit(1);
+    if (!purchase) return null;
+    const [returned] = await tx.select({ id: purchaseReturns.id, returnNo: purchaseReturns.returnNo }).from(purchaseReturns).where(and4(eq6(purchaseReturns.id, cleanId), eq6(purchaseReturns.ownerId, ownerId))).for("update").limit(1);
+    if (!returned) return null;
+    const returnedItems = await tx.select({
+      itemId: purchaseReturnItems.itemId,
+      quantity: purchaseReturnItems.quantity
+    }).from(purchaseReturnItems).where(
+      and4(
+        eq6(purchaseReturnItems.ownerId, ownerId),
+        eq6(purchaseReturnItems.returnId, returned.id)
+      )
+    ).orderBy(asc3(purchaseReturnItems.id)).for("update");
+    const stockDeltas = /* @__PURE__ */ new Map();
+    for (const item of returnedItems) {
+      if (!item.itemId) continue;
+      stockDeltas.set(
+        item.itemId,
+        (stockDeltas.get(item.itemId) ?? 0) + Math.max(0, Math.floor(Number(item.quantity) || 0))
+      );
+    }
+    await lockCatalogAndAdjustStockWith(tx, ownerId, stockDeltas, { allowInactive: true });
+    await deleteEntryForWith(tx, ownerId, "purchase_return", returned.id);
+    await tx.delete(purchaseReturnItems).where(
+      and4(
+        eq6(purchaseReturnItems.ownerId, ownerId),
+        eq6(purchaseReturnItems.returnId, returned.id)
+      )
+    );
+    const [deleted] = await tx.delete(purchaseReturns).where(and4(eq6(purchaseReturns.id, returned.id), eq6(purchaseReturns.ownerId, ownerId))).returning({ id: purchaseReturns.id, returnNo: purchaseReturns.returnNo });
+    return deleted ?? null;
+  }, ownerId);
+}
 async function listPurchaseReturns(ownerId) {
   const [returnRows, purchaseRows, returnItemRows] = await Promise.all([
     db.select().from(purchaseReturns).where(eq6(purchaseReturns.ownerId, ownerId)).orderBy(desc3(purchaseReturns.returnedAt), desc3(purchaseReturns.createdAt)),
@@ -8102,6 +8245,48 @@ async function createSalesReturn(ownerId, input) {
     };
   }, ownerId);
 }
+async function deleteSalesReturn(ownerId, returnId) {
+  const cleanId = returnId.trim();
+  if (!cleanId) return null;
+  return await runTx(async (tx) => {
+    const [existing] = await tx.select({ salesId: salesReturns.salesId }).from(salesReturns).where(and4(eq6(salesReturns.id, cleanId), eq6(salesReturns.ownerId, ownerId))).limit(1);
+    if (!existing) return null;
+    const [sale] = await tx.select({ id: salesBills.id }).from(salesBills).where(and4(eq6(salesBills.id, existing.salesId), eq6(salesBills.ownerId, ownerId))).for("update").limit(1);
+    if (!sale) return null;
+    const [returned] = await tx.select({ id: salesReturns.id, returnNo: salesReturns.returnNo }).from(salesReturns).where(and4(eq6(salesReturns.id, cleanId), eq6(salesReturns.ownerId, ownerId))).for("update").limit(1);
+    if (!returned) return null;
+    const returnedItems = await tx.select({
+      itemId: salesReturnItems.itemId,
+      quantity: salesReturnItems.quantity
+    }).from(salesReturnItems).where(
+      and4(
+        eq6(salesReturnItems.ownerId, ownerId),
+        eq6(salesReturnItems.returnId, returned.id)
+      )
+    ).orderBy(asc3(salesReturnItems.id)).for("update");
+    const stockDeltas = /* @__PURE__ */ new Map();
+    for (const item of returnedItems) {
+      if (!item.itemId) continue;
+      stockDeltas.set(
+        item.itemId,
+        (stockDeltas.get(item.itemId) ?? 0) - Math.max(0, Math.floor(Number(item.quantity) || 0))
+      );
+    }
+    await lockCatalogAndAdjustStockWith(tx, ownerId, stockDeltas, {
+      allowInactive: true,
+      enforceNonNegativeOnDeduct: true
+    });
+    await deleteEntryForWith(tx, ownerId, "sales_return", returned.id);
+    await tx.delete(salesReturnItems).where(
+      and4(
+        eq6(salesReturnItems.ownerId, ownerId),
+        eq6(salesReturnItems.returnId, returned.id)
+      )
+    );
+    const [deleted] = await tx.delete(salesReturns).where(and4(eq6(salesReturns.id, returned.id), eq6(salesReturns.ownerId, ownerId))).returning({ id: salesReturns.id, returnNo: salesReturns.returnNo });
+    return deleted ?? null;
+  }, ownerId);
+}
 async function listSalesBills(ownerId) {
   const [billsRows, itemRows, returnRows, returnItemRows] = await Promise.all([
     db.select().from(salesBills).where(eq6(salesBills.ownerId, ownerId)).orderBy(desc3(salesBills.soldAt), desc3(salesBills.createdAt)),
@@ -8253,6 +8438,9 @@ async function deleteSalesBill(ownerId, salesId) {
   }, ownerId);
 }
 async function getDashboard(ownerId) {
+  return readCached(`${ownerId}:dashboard`, 15e3, () => getDashboardUncached(ownerId));
+}
+async function getDashboardUncached(ownerId) {
   const [rows, admRows, opdVisitRows, opdItemRows, billRows, receiptsToday] = await Promise.all([
     listPatients(ownerId),
     db.select().from(admissions).where(eq6(admissions.ownerId, ownerId)),
@@ -9953,6 +10141,17 @@ var billsRouter = router({
       opdVisits: opdVisits2
     };
   }),
+  delete: ownerProcedure.input(z.object({ id: z.uuid() })).mutation(async ({ ctx, input }) => {
+    try {
+      const deleted = await deleteClinicBill(ctx.clinicOwnerId, input.id);
+      if (!deleted) {
+        throw new TRPCError3({ code: "NOT_FOUND", message: "Clinic bill not found." });
+      }
+      return { ok: true, id: deleted.id, billNo: deleted.billNo };
+    } catch (e) {
+      throw mapMutationError(e, "Could not delete clinic bill.");
+    }
+  }),
   createOpdBill: activeMemberProcedure.input(
     z.object({
       patientId: z.uuid(),
@@ -10452,6 +10651,17 @@ var salesPurchaseRouter = router({
       }
     )
   ),
+  deletePurchaseReturn: ownerProcedure.input(z.object({ returnId: z.uuid() })).mutation(async ({ ctx, input }) => {
+    try {
+      const deleted = await deletePurchaseReturn(ctx.clinicOwnerId, input.returnId);
+      if (!deleted) {
+        throw new TRPCError3({ code: "NOT_FOUND", message: "Purchase return not found." });
+      }
+      return { ok: true, id: deleted.id, returnNo: deleted.returnNo };
+    } catch (e) {
+      throw mapMutationError(e, "Could not delete purchase return.");
+    }
+  }),
   createPurchase: activeMemberProcedure.input(
     z.object({
       supplierName: z.string().trim().min(2, "Enter supplier name").max(140),
@@ -10766,6 +10976,17 @@ var salesPurchaseRouter = router({
       }
     )
   ),
+  deleteSalesReturn: ownerProcedure.input(z.object({ returnId: z.uuid() })).mutation(async ({ ctx, input }) => {
+    try {
+      const deleted = await deleteSalesReturn(ctx.clinicOwnerId, input.returnId);
+      if (!deleted) {
+        throw new TRPCError3({ code: "NOT_FOUND", message: "Sales return not found." });
+      }
+      return { ok: true, id: deleted.id, returnNo: deleted.returnNo };
+    } catch (e) {
+      throw mapMutationError(e, "Could not delete sales return.");
+    }
+  }),
   createSale: activeMemberProcedure.input(
     z.object({
       customerName: z.string().trim().min(2, "Enter customer name").max(140),
@@ -10855,7 +11076,7 @@ var salesPurchaseRouter = router({
       }
     );
   }),
-  deleteSalesBill: accountingEditorProcedure.input(z.object({ salesId: z.uuid() })).mutation(async ({ ctx, input }) => {
+  deleteSalesBill: ownerProcedure.input(z.object({ salesId: z.uuid() })).mutation(async ({ ctx, input }) => {
     try {
       const deleted = await deleteSalesBill(ctx.clinicOwnerId, input.salesId);
       if (!deleted) {
@@ -11069,6 +11290,18 @@ var accountingRouter = router({
       return await setLedgerBlocked(ctx.clinicOwnerId, input.ledgerId, input.isBlocked);
     } catch (e) {
       throw mapMutationError(e, "Could not update ledger status.");
+    }
+  }),
+  deleteCustomerLedger: ownerProcedure.input(z.object({ ledgerId: z.uuid() })).mutation(async ({ ctx, input }) => {
+    try {
+      const deleted = await deleteCustomerLedger(ctx.clinicOwnerId, input.ledgerId);
+      if (!deleted) {
+        throw new TRPCError3({ code: "NOT_FOUND", message: "Customer ledger not found." });
+      }
+      return { ok: true, ...deleted };
+    } catch (e) {
+      if (e instanceof TRPCError3) throw e;
+      throw mapMutationError(e, "Could not delete customer ledger.");
     }
   }),
   createLiability: activeMemberProcedure.input(

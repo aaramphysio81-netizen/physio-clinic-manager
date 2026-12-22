@@ -501,12 +501,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
-      <header className="no-print sticky top-0 z-30 border-b border-border/80 bg-background/95 backdrop-blur">
+    <div className="min-h-screen bg-transparent text-foreground">
+      <header className="no-print sticky top-0 z-30 border-b border-border/70 bg-white/85 shadow-[0_1px_12px_rgba(13,148,136,0.06)] backdrop-blur-xl dark:bg-card/90">
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-3 px-3 sm:px-5">
           <div className="flex min-w-0 items-center gap-3">
             <Link to={homeHref} className="flex min-w-0 shrink-0 items-center gap-2.5">
-              <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-primary text-primary-foreground shadow-2xs">
+              <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-teal-500 to-blue-600 text-primary-foreground shadow-md shadow-teal-700/20">
                 <Stethoscope className="size-4" />
               </span>
               <span className="min-w-0">
@@ -607,7 +607,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <div className="mx-auto flex w-full max-w-7xl flex-col sm:flex-row sm:items-start">
         <aside
           aria-label="Primary navigation"
-          className="no-print hidden shrink-0 border-r border-border/70 bg-card/60 sm:sticky sm:top-14 sm:flex sm:h-[calc(100vh-3.5rem)] sm:w-52 sm:flex-col sm:justify-between sm:p-3 lg:w-56"
+          className="no-print hidden shrink-0 border-r border-border/70 bg-gradient-to-b from-white/90 via-teal-50/50 to-blue-50/40 sm:sticky sm:top-14 sm:flex sm:h-[calc(100vh-3.5rem)] sm:w-52 sm:flex-col sm:justify-between sm:p-3 lg:w-56 dark:from-card/95 dark:via-teal-950/20 dark:to-blue-950/20"
         >
           <div className="space-y-4">
             {leftNavGroups.map((group) => (
@@ -628,7 +628,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           className={cn(
                             "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold !transition-none",
                             active
-                              ? "bg-primary text-primary-foreground shadow-2xs"
+                              ? "bg-gradient-to-r from-teal-600 to-blue-600 text-white shadow-md shadow-blue-700/15"
                               : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
                           )}
                         >
@@ -776,7 +776,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </main>
       </div>
 
-      <nav className="no-print safe-bottom fixed inset-x-0 bottom-0 z-30 border-t border-border/80 bg-background/95 backdrop-blur sm:hidden">
+      <nav className="no-print safe-bottom fixed inset-x-0 bottom-0 z-30 border-t border-border/70 bg-white/95 shadow-[0_-4px_18px_rgba(13,148,136,0.08)] backdrop-blur-xl sm:hidden dark:bg-card/95">
         <div className="mx-auto flex max-w-lg items-stretch">
           {tabs.map((t) => {
             const active =

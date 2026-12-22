@@ -108,7 +108,7 @@ export default function DepartmentChooser() {
   return (
     <main className="relative mx-auto flex min-h-screen w-full max-w-5xl flex-col justify-center px-4 py-10 sm:px-8">
       <div className="mb-8 text-center sm:mb-10">
-        <span className="mb-4 inline-flex items-center gap-2 rounded-full border border-primary/20 bg-primary/5 px-3 py-1 text-[0.7rem] font-semibold tracking-wide text-primary uppercase">
+        <span className="mb-4 inline-flex items-center gap-2 rounded-full border border-teal-200 bg-gradient-to-r from-teal-50 to-blue-50 px-3 py-1 text-[0.7rem] font-semibold tracking-wide text-teal-700 uppercase shadow-sm">
           <Activity className="size-3.5" />
           {clinicName}
         </span>

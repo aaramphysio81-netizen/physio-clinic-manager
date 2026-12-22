@@ -2,6 +2,7 @@
 import crypto from "node:crypto";
 import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "./_core/db";
+import { invalidateReadCache, readCached } from "./read-cache";
 import {
   admissions,
   bills,
@@ -183,15 +184,19 @@ async function runTx<T>(fn: (tx: DbExecutor) => Promise<T>, ownerId?: string): P
   };
 
   if (typeof dbWithTx.transaction === "function") {
-    return await dbWithTx.transaction(async (tx) => {
+    const result = await dbWithTx.transaction(async (tx) => {
       if (ownerId) {
         await acquireOwnerLock(tx, ownerId);
       }
       return await fn(tx);
     });
+    if (ownerId) invalidateReadCache(ownerId);
+    return result;
   }
 
-  return await fn(db as unknown as DbExecutor);
+  const result = await fn(db as unknown as DbExecutor);
+  if (ownerId) invalidateReadCache(ownerId);
+  return result;
 }
 
 /**
@@ -1207,9 +1212,11 @@ async function assertPackageBillingAllowed(
 }
 
 export async function getSettings(ownerId: string) {
-  await db.insert(settings).values({ ownerId }).onConflictDoNothing();
-  const [row] = await db.select().from(settings).where(eq(settings.ownerId, ownerId)).limit(1);
-  return row;
+  return readCached(`${ownerId}:settings`, 60_000, async () => {
+    await db.insert(settings).values({ ownerId }).onConflictDoNothing();
+    const [row] = await db.select().from(settings).where(eq(settings.ownerId, ownerId)).limit(1);
+    return row;
+  });
 }
 
 export async function saveSettings(
@@ -1221,7 +1228,7 @@ export async function saveSettings(
     defaultRateWithoutFood?: number;
   },
 ) {
-  return await runTx(async (tx) => {
+  const updated = await runTx(async (tx) => {
     await tx.insert(settings).values({ ownerId }).onConflictDoNothing();
     const [current] = await tx
       .select()
@@ -1273,6 +1280,8 @@ export async function saveSettings(
       .limit(1);
     return updated;
   }, ownerId);
+  invalidateReadCache(ownerId);
+  return updated;
 }
 
 export type PatientRow = {
@@ -1413,6 +1422,14 @@ async function listUnbilledOpdItemsWith(exec: DbExecutor, ownerId: string, patie
 }
 
 export async function listPatients(
+  ownerId: string,
+  opts: { stage?: Stage; search?: string } = {},
+): Promise<PatientRow[]> {
+  const cacheKey = `${ownerId}:patients:${opts.stage ?? "all"}:${opts.search?.trim() ?? ""}`;
+  return readCached(cacheKey, 15_000, () => listPatientsUncached(ownerId, opts));
+}
+
+async function listPatientsUncached(
   ownerId: string,
   opts: { stage?: Stage; search?: string } = {},
 ): Promise<PatientRow[]> {
@@ -6820,6 +6837,10 @@ export async function deleteSalesBill(ownerId: string, salesId: string) {
 }
 
 export async function getDashboard(ownerId: string) {
+  return readCached(`${ownerId}:dashboard`, 15_000, () => getDashboardUncached(ownerId));
+}
+
+async function getDashboardUncached(ownerId: string) {
   const [rows, admRows, opdVisitRows, opdItemRows, billRows, receiptsToday] = await Promise.all([
     listPatients(ownerId),
     db.select().from(admissions).where(eq(admissions.ownerId, ownerId)),

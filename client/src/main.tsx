@@ -13,9 +13,9 @@ function Root() {
       new QueryClient({
         defaultOptions: {
           queries: {
-            staleTime: 0,
-            refetchOnMount: "always",
-            refetchOnWindowFocus: true,
+            staleTime: 30_000,
+            refetchOnMount: false,
+            refetchOnWindowFocus: false,
             retry: 1,
           },
         },
