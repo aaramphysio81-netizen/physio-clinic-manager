@@ -833,10 +833,85 @@ export async function listLedgers(ownerId: string, tx?: LedgerExecutor) {
     name: l.name,
     type: l.type as LedgerType,
     group: l.group,
+    subgroup: l.subgroup,
     isCashBank: l.isCashBank,
     isSystem: l.isSystem,
     isBlocked: l.isBlocked,
   }));
+}
+
+export async function updateLedger(
+  ownerId: string,
+  ledgerId: string,
+  input: { name: string; type: string; subgroup?: string | null },
+  tx?: LedgerExecutor,
+) {
+  const cleanId = ledgerId.trim();
+  if (!cleanId) throw new Error("Ledger ID is required.");
+
+  return await withLedgerTx(tx, async (d) => {
+    await acquireOwnerLock(d, ownerId);
+    const [existing] = await d
+      .select({
+        id: ledgers.id,
+        name: ledgers.name,
+        type: ledgers.type,
+        group: ledgers.group,
+        notes: ledgers.notes,
+        isCashBank: ledgers.isCashBank,
+        isSystem: ledgers.isSystem,
+      })
+      .from(ledgers)
+      .where(and(eq(ledgers.id, cleanId), eq(ledgers.ownerId, ownerId)))
+      .limit(1);
+
+    if (!existing) throw new Error("Ledger not found.");
+    if (input.type.trim().toLowerCase() !== existing.type) {
+      if (
+        existing.isSystem ||
+        existing.isCashBank ||
+        existing.group === "customer" ||
+        existing.group === "supplier"
+      ) {
+        throw new Error("The account type of system, cash/bank, patient, or supplier ledgers cannot be changed.");
+      }
+
+      const [activity] = await d
+        .select({ id: journalLines.id })
+        .from(journalLines)
+        .where(and(eq(journalLines.ownerId, ownerId), eq(journalLines.ledgerId, cleanId)))
+        .limit(1);
+      if (activity) {
+        throw new Error("The account type cannot be changed after this ledger has accounting history.");
+      }
+    }
+
+    const partyName = existing.name.replace(/^(customer|supplier)\s*-\s*/i, "").trim();
+    const partyNotes =
+      existing.notes ??
+      (existing.group === "customer"
+        ? `Customer/patient ledger for ${partyName}`
+        : existing.group === "supplier"
+          ? `Supplier payable ledger for ${partyName}`
+          : null);
+    const [ledger] = await d
+      .update(ledgers)
+      .set({
+        name: input.name.trim(),
+        type: input.type.trim().toLowerCase(),
+        subgroup: input.subgroup?.trim() || null,
+        ...(partyNotes ? { notes: partyNotes } : {}),
+      })
+      .where(and(eq(ledgers.id, cleanId), eq(ledgers.ownerId, ownerId)))
+      .returning({
+        id: ledgers.id,
+        name: ledgers.name,
+        type: ledgers.type,
+        subgroup: ledgers.subgroup,
+      });
+
+    return ledger;
+  });
 }
 
 export async function setLedgerBlocked(
@@ -894,6 +969,54 @@ export async function deleteCustomerLedger(ownerId: string, ledgerId: string, tx
     if (activity) {
       throw new Error(
         "This customer ledger has accounting history and cannot be deleted. Block it instead to preserve its records.",
+      );
+    }
+
+    const [deleted] = await d
+      .delete(ledgers)
+      .where(and(eq(ledgers.id, cleanId), eq(ledgers.ownerId, ownerId)))
+      .returning({ id: ledgers.id, name: ledgers.name });
+    return deleted ?? null;
+  });
+}
+
+export async function deleteNilBalanceLedger(
+  ownerId: string,
+  ledgerId: string,
+  tx?: LedgerExecutor,
+) {
+  const cleanId = ledgerId.trim();
+  if (!cleanId) throw new Error("Ledger ID is required.");
+
+  return await withLedgerTx(tx, async (d) => {
+    await acquireOwnerLock(d, ownerId);
+    const [ledger] = await d
+      .select({
+        id: ledgers.id,
+        name: ledgers.name,
+        type: ledgers.type,
+        isSystem: ledgers.isSystem,
+        debit: sql<string>`coalesce(sum(${journalLines.debit}), 0)`,
+        credit: sql<string>`coalesce(sum(${journalLines.credit}), 0)`,
+        activityCount: sql<string>`count(${journalLines.id})`,
+      })
+      .from(ledgers)
+      .leftJoin(journalLines, eq(journalLines.ledgerId, ledgers.id))
+      .where(and(eq(ledgers.id, cleanId), eq(ledgers.ownerId, ownerId)))
+      .groupBy(ledgers.id)
+      .limit(1);
+
+    if (!ledger) return null;
+    if (ledger.isSystem) throw new Error("System ledgers cannot be deleted.");
+    const balance = round2(
+      signedBalance(ledger.type, num(ledger.debit), num(ledger.credit)),
+    );
+    if (Math.abs(balance) >= 0.005) {
+      throw new Error("Only ledgers with a nil balance can be deleted.");
+    }
+    if (Number(ledger.activityCount) > 0) {
+      throw new Error(
+        "This ledger has posted accounting history. Block it instead to preserve voucher and report history.",
       );
     }
 
@@ -966,7 +1089,8 @@ async function resolvePartyLedgerInternal(
 
   const matched =
     ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget) ??
-    ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget);
+    ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget) ??
+    ledgerPool.find((l) => l.notes === `Customer/patient ledger for ${cleanName}`);
 
   if (matched) {
     cacheLedgerRecord(ctx?.cache, matched);
@@ -987,6 +1111,7 @@ async function resolvePartyLedgerInternal(
       name: prefixedName,
       type: "asset",
       group: "customer",
+      subgroup: "Patients",
       isCashBank: false,
       isSystem: false,
       notes: `Customer/patient ledger for ${cleanName}`,
@@ -1048,7 +1173,8 @@ async function resolveSupplierLedgerInternal(
       (l) =>
         l.type === "liability" &&
         l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget,
-    );
+    ) ??
+    ledgerPool.find((l) => l.notes === `Supplier payable ledger for ${cleanName}`);
 
   if (matched) {
     cacheLedgerRecord(ctx?.cache, matched);
@@ -1069,6 +1195,7 @@ async function resolveSupplierLedgerInternal(
       name: prefixedName,
       type: "liability",
       group: "supplier",
+      subgroup: "Suppliers",
       isCashBank: false,
       isSystem: false,
       notes: `Supplier payable ledger for ${cleanName}`,
@@ -1126,6 +1253,7 @@ export async function createLedger(
     name: string;
     type: string;
     group?: string | null;
+    subgroup?: string | null;
     openingBalance?: number;
     openedAt?: string;
     contraAccount?: "equity" | "bank" | "cash";
@@ -1167,6 +1295,7 @@ export async function createLedger(
         name: input.name.trim(),
         type: normalizedType,
         group: resolvedGroup,
+        subgroup: input.subgroup?.trim() || null,
         isCashBank,
         isSystem: false,
         notes: input.notes?.trim() || null,
@@ -1216,6 +1345,7 @@ export async function createLedger(
       name: row.name,
       type: row.type as LedgerType,
       group: row.group,
+      subgroup: row.subgroup,
       isCashBank: row.isCashBank,
       isSystem: row.isSystem,
       isBlocked: row.isBlocked,
@@ -1234,6 +1364,7 @@ export type PostInput = {
     | "invoice"
     | "receipt"
     | "expense"
+    | "manual"
     | "liability"
     | "transfer"
     | "opening"
@@ -2053,6 +2184,7 @@ export async function createLiability(
         name: input.name,
         type: "liability",
         group: "payable",
+        subgroup: /supplier|vendor/i.test(input.kind) ? "Suppliers" : null,
         isCashBank: false,
         isSystem: false,
         notes: input.notes ?? input.kind,
@@ -2531,11 +2663,13 @@ export type LedgerBalance = {
   name: string;
   type: LedgerType;
   group: string | null;
+  subgroup: string | null;
   isCashBank: boolean;
   isSystem: boolean;
   isBlocked: boolean;
   debit: number;
   credit: number;
+  activityCount: number;
   balance: number;
 };
 
@@ -2555,11 +2689,13 @@ export async function ledgerBalances(
       name: ledgers.name,
       type: ledgers.type,
       group: ledgers.group,
+      subgroup: ledgers.subgroup,
       isCashBank: ledgers.isCashBank,
       isSystem: ledgers.isSystem,
       isBlocked: ledgers.isBlocked,
       debit: sql<string>`coalesce(sum(${journalLines.debit}), 0)`,
       credit: sql<string>`coalesce(sum(${journalLines.credit}), 0)`,
+      activityCount: sql<string>`count(${journalLines.id})`,
     })
     .from(ledgers)
     .leftJoin(journalLines, eq(journalLines.ledgerId, ledgers.id))
@@ -2577,11 +2713,13 @@ export async function ledgerBalances(
       name: r.name,
       type,
       group: r.group,
+      subgroup: r.subgroup,
       isCashBank: r.isCashBank,
       isSystem: r.isSystem,
       isBlocked: r.isBlocked,
       debit,
       credit,
+      activityCount: Number(r.activityCount),
       balance: round2(signedBalance(type, debit, credit)),
     };
   });
@@ -2656,6 +2794,7 @@ export async function journal(ownerId: string, limit = 200, tx?: LedgerExecutor)
     entryDate: e.entryDate,
     description: formatAdvanceLabel(e.description),
     sourceType: e.sourceType,
+    sourceId: e.sourceId,
     lines: (byEntry.get(e.id) ?? []).map((l) => ({
       code: l.code,
       name: l.name,

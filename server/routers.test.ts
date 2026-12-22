@@ -50,6 +50,7 @@ vi.mock("./db", () => ({
   deletePurchaseReturn: vi.fn(),
   deleteSalesBill: vi.fn(),
   deleteSalesReturn: vi.fn(),
+  updateLedger: vi.fn(),
 }));
 
 const { sanitizeBasename } = await import("./routers");
@@ -62,6 +63,7 @@ const {
   deleteSalesBill,
   deleteSalesReturn,
   listSalesReturns,
+  updateLedger,
 } = await import("./db");
 const { storageDeleteOwned, StorageError } = await import("./_core/storage");
 const { registerLocalUser, EmailTakenError } = await import("./_core/auth");
@@ -413,6 +415,27 @@ describe("customer ledger deletion permissions", () => {
     expect(error).toBeInstanceOf(TRPCError);
     expect((error as TRPCError).code).toBe("FORBIDDEN");
     expect(deleteCustomerLedger).not.toHaveBeenCalled();
+  });
+});
+
+describe("accounting.updateLedger", () => {
+  it("updates a ledger for the signed-in clinic owner", async () => {
+    const ledgerId = "33333333-3333-4333-8333-333333333333";
+    const changes = { name: "Staff Advances", type: "asset", subgroup: "Staff" };
+    vi.mocked(updateLedger).mockResolvedValueOnce({
+      id: ledgerId,
+      ...changes,
+    });
+
+    const caller = makeCaller({
+      c: {} as never,
+      db: {} as never,
+      user: { id: "clinic-owner", role: "owner" } as never,
+    });
+    const result = await caller.accounting.updateLedger({ ledgerId, ...changes });
+
+    expect(result).toEqual({ id: ledgerId, ...changes });
+    expect(updateLedger).toHaveBeenCalledWith("clinic-owner", ledgerId, changes);
   });
 });
 

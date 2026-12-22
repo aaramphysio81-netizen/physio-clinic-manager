@@ -12,6 +12,7 @@ import {
   ChevronRight,
   Landmark,
   Loader2,
+  Pencil,
   PieChart,
   Plus,
   Printer,
@@ -48,6 +49,7 @@ import {
   LEDGER_TYPE_LABEL,
   LIABILITY_KINDS,
   PURCHASE_CODE,
+  REVENUE_CODE,
   STANDARD_LEDGER_TYPES,
   type ActualClosingStockSummary,
   type LedgerType,
@@ -71,6 +73,7 @@ type JournalEntryLine = {
 
 type JournalEntryRecord = {
   id: string;
+  sourceId?: string;
   entryNo: string;
   entryDate: string;
   description: string;
@@ -133,17 +136,42 @@ type Balance = {
   name: string;
   type: LedgerType;
   group: string | null;
+  subgroup: string | null;
   isCashBank: boolean;
   isSystem: boolean;
   isBlocked: boolean;
   debit: number;
   credit: number;
+  activityCount?: number;
   balance: number;
 };
 
 type LedgerPickerOption = Pick<Balance, "id" | "code" | "name" | "type" | "group"> & {
   balance?: number;
 };
+
+const DEFAULT_LEDGER_SUBGROUPS = [
+  "Patients",
+  "Suppliers",
+  "Staff",
+  "Cash and Bank",
+  "Fixed Assets",
+  "Other Assets",
+  "Payables",
+  "Equity",
+  "Revenue",
+  "Expenses",
+  "Purchases",
+  "Other",
+];
+
+function ledgerSubgroupLabel(balance: Pick<Balance, "group" | "subgroup">) {
+  const subgroup = balance.subgroup?.trim() || balance.group?.trim() || "Other";
+  const normalized = subgroup.toLowerCase();
+  if (normalized === "customer" || normalized === "patient" || normalized === "patients") return "Patients";
+  if (normalized === "supplier" || normalized === "suppliers") return "Suppliers";
+  return subgroup.replace(/[_-]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
 
 type PurchaseRecord = {
   id: string;
@@ -509,6 +537,30 @@ function classifyJournalVoucher(entry: JournalEntryRecord): VoucherKind {
   const ref = String(entry.entryNo ?? "").trim().toUpperCase();
   const desc = String(entry.description ?? "").trim().toLowerCase();
   const lines = entry.lines ?? [];
+  const sourceType = String(entry.sourceType ?? "").trim().toLowerCase();
+
+  if (sourceType === "manual") {
+    const sourceKind = String(entry.sourceId ?? "").match(/^manual:(payment|receipt|contra|journal):/)?.[1];
+    if (sourceKind === "payment" || sourceKind === "receipt" || sourceKind === "contra" || sourceKind === "journal") {
+      return sourceKind;
+    }
+    return "journal";
+  }
+
+  if (sourceType === "expense") {
+    const hasCashCredit = lines.some(
+      (line) => isCashOrBankLine(line) && Number(line.credit) > 0,
+    );
+    const hasCashDebit = lines.some(
+      (line) => isCashOrBankLine(line) && Number(line.debit) > 0,
+    );
+    if (!hasCashCredit && !hasCashDebit) return "journal";
+    return "payment";
+  }
+
+  if (sourceType === "transfer") {
+    return "contra";
+  }
 
   if (
     ref.startsWith("SV-") ||
@@ -1096,6 +1148,16 @@ export default function Accounting() {
 
   const currency = settings.data?.currency ?? "NPR";
   const clinicName = settings.data?.clinicName || "Clinic Accounts";
+  const subgroupOptions = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...DEFAULT_LEDGER_SUBGROUPS,
+          ...((overview.data?.balances ?? []) as Balance[]).map((balance) => ledgerSubgroupLabel(balance)),
+        ]),
+      ).sort((a, b) => a.localeCompare(b)),
+    [overview.data?.balances],
+  );
 
   const [fiscalYear, setFiscalYear] = useState<FiscalYearOption>(DEFAULT_FY);
   const [hasManualFySelection, setHasManualFySelection] = useState(false);
@@ -1109,6 +1171,7 @@ export default function Accounting() {
   const [addLiability, setAddLiability] = useState(false);
   const [payLiabilityId, setPayLiabilityId] = useState<string | null | undefined>(undefined);
   const [addLedgerModal, setAddLedgerModal] = useState<StandardLedgerType | "other" | null>(null);
+  const [ledgerToEdit, setLedgerToEdit] = useState<Balance | null>(null);
   const [transfer, setTransfer] = useState(false);
   const [statementId, setStatementId] = useState<string | null>(null);
   const [voucherToPrint, setVoucherToPrint] = useState<PrintableVoucher | null>(null);
@@ -2038,8 +2101,10 @@ export default function Accounting() {
           balances={o.balances as Balance[]}
           currency={currency}
           canAct={canAct}
+          canEdit={canEditPosted}
           onOpen={(id) => setStatementId(id)}
           onAddLedger={(presetType) => setAddLedgerModal(presetType ?? "asset")}
+          onEdit={setLedgerToEdit}
         />
       )}
 
@@ -2683,10 +2748,23 @@ export default function Accounting() {
         <AddLedgerDialog
           currency={currency}
           initialType={addLedgerModal}
+          subgroupOptions={subgroupOptions}
           onClose={() => setAddLedgerModal(null)}
           onDone={(voucher) => {
             refresh();
             if (voucher) setVoucherToPrint(voucher);
+          }}
+        />
+      )}
+
+      {ledgerToEdit && canEditPosted && (
+        <EditLedgerDialog
+          ledger={ledgerToEdit}
+          subgroupOptions={subgroupOptions}
+          onClose={() => setLedgerToEdit(null)}
+          onSaved={() => {
+            setLedgerToEdit(null);
+            refresh();
           }}
         />
       )}
@@ -3247,11 +3325,22 @@ export function ChartOfAccountsSection() {
   const clinicName = settings.data?.clinicName || "Clinic Accounts";
 
   const [addLedgerModal, setAddLedgerModal] = useState<StandardLedgerType | "other" | null>(null);
+  const [ledgerToEdit, setLedgerToEdit] = useState<Balance | null>(null);
   const [statementId, setStatementId] = useState<string | null>(null);
   const [voucherToPrint, setVoucherToPrint] = useState<PrintableVoucher | null>(null);
   const [ledgerStatusError, setLedgerStatusError] = useState<string | null>(null);
 
   const balances = (overview.data?.balances ?? []) as Balance[];
+  const subgroupOptions = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...DEFAULT_LEDGER_SUBGROUPS,
+          ...balances.map((balance) => ledgerSubgroupLabel(balance)),
+        ]),
+      ).sort((a, b) => a.localeCompare(b)),
+    [balances],
+  );
 
   const groups = useMemo(() => {
     const standardSet = new Set<string>(STANDARD_LEDGER_TYPES);
@@ -3267,26 +3356,42 @@ export function ChartOfAccountsSection() {
       }
     }
 
-    const result: { key: string; label: string; rows: Balance[] }[] = [];
+    const makeGroup = (key: string, rows: Balance[]) => {
+      const bySubgroup = new Map<string, Balance[]>();
+      for (const row of rows) {
+        const label = ledgerSubgroupLabel(row);
+        const subgroupKey = label.toLowerCase();
+        const subgroupRows = bySubgroup.get(subgroupKey);
+        if (subgroupRows) subgroupRows.push(row);
+        else bySubgroup.set(subgroupKey, [row]);
+      }
+      return {
+        key,
+        label: STANDARD_LEDGER_TYPES.includes(key as StandardLedgerType)
+          ? LEDGER_TYPE_LABEL[key as StandardLedgerType]
+          : formatLedgerTypeLabel(key),
+        rows,
+        subgroups: Array.from(bySubgroup.entries()).map(([subgroupKey, subgroupRows]) => ({
+          key: subgroupKey,
+          label: ledgerSubgroupLabel(subgroupRows[0]),
+          rows: subgroupRows,
+          balance: subgroupRows.reduce((total, row) => total + row.balance, 0),
+        })),
+      };
+    };
+
+    const result: ReturnType<typeof makeGroup>[] = [];
 
     for (const type of STANDARD_LEDGER_TYPES) {
       const rows = byType.get(type);
       if (rows && rows.length > 0) {
-        result.push({
-          key: type,
-          label: LEDGER_TYPE_LABEL[type],
-          rows,
-        });
+        result.push(makeGroup(type, rows));
       }
     }
 
     for (const [key, rows] of byType.entries()) {
       if (!standardSet.has(key) && rows.length > 0) {
-        result.push({
-          key,
-          label: formatLedgerTypeLabel(key),
-          rows,
-        });
+        result.push(makeGroup(key, rows));
       }
     }
 
@@ -3311,7 +3416,7 @@ export function ChartOfAccountsSection() {
     onError: (error) => setLedgerStatusError(error.message),
   });
 
-  const deleteCustomerLedger = trpc.accounting.deleteCustomerLedger.useMutation({
+  const deleteNilBalanceLedger = trpc.accounting.deleteNilBalanceLedger.useMutation({
     onSuccess: () => {
       setLedgerStatusError(null);
       refresh();
@@ -3370,88 +3475,116 @@ export function ChartOfAccountsSection() {
                   )}
                 </div>
 
-                <ul className="divide-y divide-border/75">
-                  {g.rows.map((b) => (
-                    <li key={b.id} className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setStatementId(b.id)}
-                        className="flex min-w-0 flex-1 items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
-                      >
-                        <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
-                        <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
-                        {b.group && (
-                          <span className="hidden shrink-0 rounded bg-muted px-1.5 py-0.5 text-[0.62rem] text-muted-foreground sm:inline">
-                            {b.group}
-                          </span>
-                        )}
-                        {b.isSystem && (
-                          <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[0.62rem] font-medium text-primary">
-                            system
-                          </span>
-                        )}
-                        {b.isBlocked && (
-                          <span className="shrink-0 rounded bg-rose-100 px-1.5 py-0.5 text-[0.62rem] font-semibold text-rose-700">
-                            blocked
-                          </span>
-                        )}
-                        <span
-                          className={cn(
-                            "shrink-0 text-sm font-bold tabular-nums",
-                            b.balance < 0 && "text-rose-700",
-                          )}
-                        >
-                          {money(b.balance, currency)}
-                        </span>
-                        <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-                      </button>
-                      {canEditSettings && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant={b.isBlocked ? "outline" : "ghost"}
-                          disabled={setLedgerBlocked.isPending}
-                          onClick={() => {
-                            setLedgerStatusError(null);
-                            setLedgerBlocked.mutate({
-                              ledgerId: b.id,
-                              isBlocked: !b.isBlocked,
-                            });
-                          }}
-                          className={cn(
-                            "h-7 shrink-0 rounded-lg px-2 text-[0.68rem]",
-                            b.isBlocked
-                              ? "text-emerald-700 hover:text-emerald-800"
-                              : "text-muted-foreground hover:text-rose-700",
-                          )}
-                        >
-                          {b.isBlocked ? "Unblock" : "Block"}
-                        </Button>
-                      )}
-                      {isOwner && b.group === "customer" && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          disabled={deleteCustomerLedger.isPending}
-                          onClick={() => {
-                            const confirmed = window.confirm(
-                              `Delete registered customer "${b.name}"? Ledgers with accounting history cannot be deleted.`,
-                            );
-                            if (!confirmed) return;
-                            setLedgerStatusError(null);
-                            deleteCustomerLedger.mutate({ ledgerId: b.id });
-                          }}
-                          className="h-7 shrink-0 rounded-lg px-2 text-[0.68rem] text-muted-foreground hover:text-destructive"
-                          aria-label={`Delete registered customer ${b.name}`}
-                          title="Delete registered customer"
-                        >
-                          <Trash2 className="size-3.5" />
-                        </Button>
-                      )}
-                    </li>
+                <div className="space-y-2">
+                  {g.subgroups.map((subgroup) => (
+                    <section key={subgroup.key} className="rounded-lg bg-background/70 px-2.5">
+                      <div className="flex items-center justify-between gap-2 border-b border-border/50 py-1.5">
+                        <p className="text-[0.68rem] font-semibold text-muted-foreground">
+                          {subgroup.label}
+                          <span className="ml-1.5 font-normal">({subgroup.rows.length})</span>
+                        </p>
+                        <p className="text-xs font-semibold tabular-nums text-muted-foreground">
+                          {money(subgroup.balance, currency)}
+                        </p>
+                      </div>
+                      <ul className="divide-y divide-border/75">
+                        {subgroup.rows.map((b) => (
+                          <li key={b.id} className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setStatementId(b.id)}
+                              className="flex min-w-0 flex-1 items-center gap-3 py-2 text-left transition-colors hover:bg-secondary/40"
+                            >
+                              <span className="w-10 shrink-0 font-mono text-[0.68rem] text-muted-foreground">
+                                {b.code}
+                              </span>
+                              <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.name}</span>
+                              {b.isSystem && (
+                                <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[0.62rem] font-medium text-primary">
+                                  system
+                                </span>
+                              )}
+                              {b.isBlocked && (
+                                <span className="shrink-0 rounded bg-rose-100 px-1.5 py-0.5 text-[0.62rem] font-semibold text-rose-700">
+                                  blocked
+                                </span>
+                              )}
+                              <span
+                                className={cn(
+                                  "shrink-0 text-sm font-bold tabular-nums",
+                                  b.balance < 0 && "text-rose-700",
+                                )}
+                              >
+                                {money(b.balance, currency)}
+                              </span>
+                              <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                            </button>
+                            {canEditSettings && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setLedgerToEdit(b)}
+                                className="h-7 shrink-0 rounded-lg px-2 text-[0.68rem] text-muted-foreground hover:text-primary"
+                                aria-label={`Edit ledger ${b.name}`}
+                                title="Edit ledger"
+                              >
+                                <Pencil className="size-3.5" />
+                              </Button>
+                            )}
+                            {canEditSettings && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant={b.isBlocked ? "outline" : "ghost"}
+                                disabled={setLedgerBlocked.isPending}
+                                onClick={() => {
+                                  setLedgerStatusError(null);
+                                  setLedgerBlocked.mutate({
+                                    ledgerId: b.id,
+                                    isBlocked: !b.isBlocked,
+                                  });
+                                }}
+                                className={cn(
+                                  "h-7 shrink-0 rounded-lg px-2 text-[0.68rem]",
+                                  b.isBlocked
+                                    ? "text-emerald-700 hover:text-emerald-800"
+                                    : "text-muted-foreground hover:text-rose-700",
+                                )}
+                              >
+                                {b.isBlocked ? "Unblock" : "Block"}
+                              </Button>
+                            )}
+                            {isOwner &&
+                              !b.isSystem &&
+                              Math.abs(b.balance) < 0.005 &&
+                              (b.activityCount ?? 0) === 0 && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  disabled={deleteNilBalanceLedger.isPending}
+                                  onClick={() => {
+                                    const confirmed = window.confirm(
+                                      `Delete ledger "${b.name}"? Only unused, zero-balance ledgers can be deleted.`,
+                                    );
+                                    if (!confirmed) return;
+                                    setLedgerStatusError(null);
+                                    deleteNilBalanceLedger.mutate({ ledgerId: b.id });
+                                  }}
+                                  className="h-7 shrink-0 rounded-lg px-2 text-[0.68rem] text-muted-foreground hover:text-destructive"
+                                  aria-label={`Delete zero-balance ledger ${b.name}`}
+                                  title="Delete unused zero-balance ledger"
+                                >
+                                  <Trash2 className="size-3.5" />
+                                </Button>
+                              )}
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
                   ))}
-                </ul>
+                </div>
               </div>
             ))}
           </div>
@@ -3462,10 +3595,23 @@ export function ChartOfAccountsSection() {
         <AddLedgerDialog
           currency={currency}
           initialType={addLedgerModal}
+          subgroupOptions={subgroupOptions}
           onClose={() => setAddLedgerModal(null)}
           onDone={(voucher) => {
             refresh();
             if (voucher) setVoucherToPrint(voucher);
+          }}
+        />
+      )}
+
+      {ledgerToEdit && canEditSettings && (
+        <EditLedgerDialog
+          ledger={ledgerToEdit}
+          subgroupOptions={subgroupOptions}
+          onClose={() => setLedgerToEdit(null)}
+          onSaved={() => {
+            setLedgerToEdit(null);
+            refresh();
           }}
         />
       )}
@@ -3953,48 +4099,74 @@ function LedgersTab({
   balances,
   currency,
   canAct,
+  canEdit,
   onOpen,
   onAddLedger,
+  onEdit,
 }: {
   balances: Balance[];
   currency: string;
   canAct: boolean;
+  canEdit: boolean;
   onOpen: (id: string) => void;
   onAddLedger: (presetType?: StandardLedgerType | "other") => void;
+  onEdit: (ledger: Balance) => void;
 }) {
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState<string>("all");
+  const [subgroupFilter, setSubgroupFilter] = useState<string>("all");
   const deferredSearch = useDeferredValue(search.trim().toLowerCase());
 
-  const { typeOptions, indexedBalances } = useMemo(() => {
+  const { typeOptions, subgroupOptions, indexedBalances } = useMemo(() => {
     const unique = new Map<string, string>();
+    const subgroups = new Set<string>();
     const prepared = balances.map((b) => {
       const typeKey = String(b.type).toLowerCase();
       const typeLabel = formatLedgerTypeLabel(typeKey);
+      const subgroupLabel = ledgerSubgroupLabel(b);
       if (!unique.has(typeKey)) {
         unique.set(typeKey, typeLabel);
       }
+      subgroups.add(subgroupLabel);
       return {
         row: b,
         typeKey,
-        searchBlob: `${b.name.toLowerCase()} ${b.code.toLowerCase()} ${typeLabel.toLowerCase()}`,
+        subgroupLabel,
+        searchBlob: `${b.name.toLowerCase()} ${b.code.toLowerCase()} ${typeLabel.toLowerCase()} ${subgroupLabel.toLowerCase()}`,
       };
     });
     return {
       typeOptions: [...unique.entries()],
+      subgroupOptions: [...subgroups].sort((a, b) => a.localeCompare(b)),
       indexedBalances: prepared,
     };
   }, [balances]);
 
   const filtered = useMemo(() => {
     return indexedBalances
-      .filter(({ typeKey, searchBlob }) => {
+      .filter(({ typeKey, subgroupLabel, searchBlob }) => {
         if (typeFilter !== "all" && typeKey !== typeFilter) return false;
+        if (subgroupFilter !== "all" && subgroupLabel !== subgroupFilter) return false;
         if (!deferredSearch) return true;
         return searchBlob.includes(deferredSearch);
       })
       .map((item) => item.row);
-  }, [indexedBalances, deferredSearch, typeFilter]);
+  }, [indexedBalances, deferredSearch, subgroupFilter, typeFilter]);
+
+  const subgroups = useMemo(() => {
+    const grouped = new Map<string, Balance[]>();
+    for (const balance of filtered) {
+      const label = ledgerSubgroupLabel(balance);
+      const rows = grouped.get(label);
+      if (rows) rows.push(balance);
+      else grouped.set(label, [balance]);
+    }
+    return [...grouped.entries()].map(([label, rows]) => ({
+      label,
+      rows,
+      balance: rows.reduce((total, row) => total + row.balance, 0),
+    }));
+  }, [filtered]);
 
   return (
     <div className="space-y-3">
@@ -4020,11 +4192,25 @@ function LedgersTab({
             value={typeFilter}
             onChange={(e) => setTypeFilter(e.target.value)}
             className="h-9 text-xs sm:w-44"
+            aria-label="Filter by account group"
           >
             <option value="all">All types ({balances.length})</option>
             {typeOptions.map(([key, label]) => (
               <option key={key} value={key}>
                 {label}
+              </option>
+            ))}
+          </Select>
+          <Select
+            value={subgroupFilter}
+            onChange={(e) => setSubgroupFilter(e.target.value)}
+            className="h-9 text-xs sm:w-44"
+            aria-label="Filter by subgroup"
+          >
+            <option value="all">All subgroups ({balances.length})</option>
+            {subgroupOptions.map((subgroup) => (
+              <option key={subgroup} value={subgroup}>
+                {subgroup}
               </option>
             ))}
           </Select>
@@ -4038,49 +4224,321 @@ function LedgersTab({
             body="Try clearing your search or changing the account type filter."
           />
         ) : (
-          <ul className="divide-y divide-border/75 rounded-xl border border-border/80 px-3">
-            {filtered.map((b) => (
-              <li
-                key={b.id}
-                className="flex items-center justify-between gap-3 py-2.5 hover:bg-secondary/30"
-              >
-                <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <span className="w-11 shrink-0 font-mono text-[0.68rem] text-muted-foreground">{b.code}</span>
-                  <button
-                    type="button"
-                    onClick={() => onOpen(b.id)}
-                    className="truncate text-left text-sm font-semibold text-foreground underline-offset-4 hover:text-primary hover:underline"
-                    title="Open ledger statement"
-                  >
-                    {b.name}
-                  </button>
-                  <span className="hidden shrink-0 rounded bg-muted px-1.5 py-0.5 text-[0.62rem] font-medium text-muted-foreground sm:inline">
-                    {formatLedgerTypeLabel(String(b.type))}
-                  </span>
+          <div className="space-y-3">
+            {subgroups.map((subgroup) => (
+              <section key={subgroup.label} className="overflow-hidden rounded-xl border border-border/80">
+                <div className="flex items-center justify-between gap-3 bg-muted/40 px-3 py-2">
+                  <p className="text-xs font-semibold text-muted-foreground">
+                    {subgroup.label} <span className="font-normal">({subgroup.rows.length})</span>
+                  </p>
+                  <p className="text-xs font-bold tabular-nums">{money(subgroup.balance, currency)}</p>
                 </div>
+                <ul className="divide-y divide-border/75 px-3">
+                  {subgroup.rows.map((b) => (
+                    <li
+                      key={b.id}
+                      className="flex items-center justify-between gap-3 py-2.5 hover:bg-secondary/30"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                        <span className="w-11 shrink-0 font-mono text-[0.68rem] text-muted-foreground">
+                          {b.code}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onOpen(b.id)}
+                          className="truncate text-left text-sm font-semibold text-foreground underline-offset-4 hover:text-primary hover:underline"
+                          title="Open ledger statement"
+                        >
+                          {b.name}
+                        </button>
+                        <span className="hidden shrink-0 rounded bg-muted px-1.5 py-0.5 text-[0.62rem] font-medium text-muted-foreground sm:inline">
+                          {formatLedgerTypeLabel(String(b.type))}
+                        </span>
+                      </div>
 
-                <button
-                  type="button"
-                  onClick={() => onOpen(b.id)}
-                  className="flex shrink-0 items-center gap-1.5 text-right"
-                  title="Open ledger statement"
-                >
-                  <span
-                    className={cn(
-                      "text-sm font-bold tabular-nums",
-                      b.balance < 0 && "text-rose-700",
-                    )}
-                  >
-                    {money(b.balance, currency)}
-                  </span>
-                  <ChevronRight className="size-3.5 text-muted-foreground" />
-                </button>
-              </li>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onOpen(b.id)}
+                          className="flex items-center gap-1.5 text-right"
+                          title="Open ledger statement"
+                        >
+                          <span
+                            className={cn(
+                              "text-sm font-bold tabular-nums",
+                              b.balance < 0 && "text-rose-700",
+                            )}
+                          >
+                            {money(b.balance, currency)}
+                          </span>
+                          <ChevronRight className="size-3.5 text-muted-foreground" />
+                        </button>
+                        {canEdit && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => onEdit(b)}
+                            className="h-7 rounded-lg px-2 text-muted-foreground hover:text-primary"
+                            aria-label={`Edit ledger ${b.name}`}
+                            title="Edit ledger"
+                          >
+                            <Pencil className="size-3.5" />
+                          </Button>
+                        )}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </section>
             ))}
-          </ul>
+          </div>
         )}
       </Panel>
     </div>
+  );
+}
+
+type ManualVoucherLine = {
+  ledgerId: string;
+  debit: number;
+  credit: number;
+  memo: string;
+};
+
+function ManualVoucherModal({
+  balances,
+  entry,
+  kind,
+  onClose,
+  onSaved,
+}: {
+  balances: Balance[];
+  entry?: JournalEntryRecord;
+  kind: "payment" | "receipt" | "contra" | "journal";
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const create = trpc.accounting.createManualVoucher.useMutation();
+  const update = trpc.accounting.updateManualVoucher.useMutation();
+  const [entryDate, setEntryDate] = useState(entry?.entryDate ?? todayISO());
+  const [description, setDescription] = useState(entry?.description ?? "");
+  const [error, setError] = useState<string | null>(null);
+  const [lines, setLines] = useState<ManualVoucherLine[]>(() => {
+    if (entry) {
+      return entry.lines.map((line) => {
+        const match = balances.find(
+          (balance) =>
+            balance.code === line.code ||
+            balance.name.toLowerCase() === String(line.name ?? "").trim().toLowerCase(),
+        );
+        return {
+          ledgerId: match?.id ?? "",
+          debit: line.debit,
+          credit: line.credit,
+          memo: line.memo ?? "",
+        };
+      });
+    }
+    return [
+      { ledgerId: "", debit: 0, credit: 0, memo: "" },
+      { ledgerId: "", debit: 0, credit: 0, memo: "" },
+    ];
+  });
+
+  const isPartyLedger = (balance: Balance) =>
+    /customer|supplier|vendor|party|receivable|payable/i.test(
+      `${balance.name} ${balance.group ?? ""}`,
+    );
+  const isSystemManagedVoucherLedger = (balance: Balance) => {
+    const code = balance.code.trim().toUpperCase();
+    const name = balance.name.trim().toLowerCase();
+    const group = String(balance.group ?? "").trim().toLowerCase();
+    return (
+      code === REVENUE_CODE ||
+      code === EXPENSE_CODE ||
+      code === PURCHASE_CODE ||
+      name === "patient revenue" ||
+      name === "clinic expenses" ||
+      name === "purchases" ||
+      group === "purchase" ||
+      isPurchaseLedgerEntry(balance)
+    );
+  };
+  const getLedgerOptions = (line: ManualVoucherLine) => {
+    return balances.filter((balance) => {
+      if (balance.isBlocked) return false;
+      if (isSystemManagedVoucherLedger(balance)) return false;
+      if (kind === "payment") {
+        if (line.credit > 0) return balance.isCashBank;
+        if (line.debit > 0) return !balance.isCashBank && !isPartyLedger(balance);
+        return balance.isCashBank || (!balance.isCashBank && !isPartyLedger(balance));
+      }
+      if (kind === "receipt") {
+        if (line.debit > 0) return balance.isCashBank;
+        if (line.credit > 0) return !balance.isCashBank;
+        return !balance.isCashBank || balance.isCashBank;
+      }
+      if (kind === "contra") return balance.isCashBank;
+      return !balance.isCashBank && !isPartyLedger(balance);
+    });
+  };
+  const totalDebit = roundMoney(lines.reduce((sum, line) => sum + (Number(line.debit) || 0), 0));
+  const totalCredit = roundMoney(lines.reduce((sum, line) => sum + (Number(line.credit) || 0), 0));
+  const balanced = totalDebit > 0 && totalDebit === totalCredit;
+  const isPending = create.isPending || update.isPending;
+
+  function updateLine(index: number, patch: Partial<ManualVoucherLine>) {
+    setLines((current) =>
+      current.map((line, lineIndex) => (lineIndex === index ? { ...line, ...patch } : line)),
+    );
+  }
+
+  function submit() {
+    setError(null);
+    if (!description.trim()) {
+      setError("Enter a voucher description.");
+      return;
+    }
+    if (lines.length < 2 || lines.some((line) => !line.ledgerId)) {
+      setError("Select an account for every line.");
+      return;
+    }
+    if (!balanced) {
+      setError(`Voucher is unbalanced: debits ${totalDebit}, credits ${totalCredit}.`);
+      return;
+    }
+    const payload = {
+      kind,
+      entryDate,
+      description: description.trim(),
+      lines: lines.map((line) => ({
+        ledgerId: line.ledgerId,
+        debit: Number(line.debit) || 0,
+        credit: Number(line.credit) || 0,
+        memo: line.memo.trim() || null,
+      })),
+    };
+    const onError = (e: { message: string }) => setError(e.message);
+    if (entry) {
+      update.mutate({ id: entry.id, ...payload }, { onSuccess: () => onSaved(), onError });
+    } else {
+      create.mutate(payload, { onSuccess: () => onSaved(), onError });
+    }
+  }
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={
+        entry
+          ? `Edit ${VOUCHER_META[kind].label}`
+          : `New ${VOUCHER_META[kind].label}`
+      }
+      description={
+        kind === "payment"
+          ? "Debit an expense or other allowed ledger. Credit only Cash or Bank."
+          : kind === "receipt"
+            ? "Debit only Cash or Bank. Credit the customer, supplier, income, or other account."
+            : kind === "contra"
+              ? "Transfer only between Cash and Bank ledgers."
+              : "Balanced adjustment. Cash, Bank, customer, and supplier ledgers are excluded."
+      }
+      className="sm:max-w-3xl"
+      footer={
+        <div className="flex gap-2">
+          <Button variant="ghost" className="flex-1" onClick={onClose} disabled={isPending}>Cancel</Button>
+          <Button className="flex-[1.4]" onClick={submit} disabled={isPending || !balanced}>
+            {isPending ? <Loader2 className="size-4 animate-spin" /> : <CheckCircle2 className="size-4" />}
+            {entry ? "Save changes" : "Post voucher"}
+          </Button>
+        </div>
+      }
+    >
+      <div className="space-y-3">
+        {error && <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">{error}</p>}
+        <div className="grid gap-3 sm:grid-cols-[10rem_1fr]">
+          <Field label="Voucher date" htmlFor="manual-voucher-date">
+            <Input id="manual-voucher-date" type="date" value={entryDate} onChange={(e) => setEntryDate(e.target.value)} />
+          </Field>
+          <Field label="Description" htmlFor="manual-voucher-description">
+            <Input id="manual-voucher-description" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="e.g. Bank charges adjustment" />
+          </Field>
+        </div>
+        <div className="space-y-2">
+          <div className="hidden grid-cols-[minmax(12rem,1.5fr)_7.5rem_7.5rem_minmax(8rem,1fr)_2.25rem] gap-2 px-2 text-[0.65rem] font-semibold tracking-wide text-muted-foreground uppercase sm:grid">
+            <span>Account</span>
+            <span>Debit</span>
+            <span>Credit</span>
+            <span>Memo</span>
+            <span />
+          </div>
+          {lines.map((line, index) => (
+            <div
+              key={index}
+              className="grid grid-cols-2 gap-2 rounded-xl border bg-card p-2.5 sm:grid-cols-[minmax(12rem,1.5fr)_7.5rem_7.5rem_minmax(8rem,1fr)_2.25rem]"
+            >
+              <Select
+                className="col-span-2 sm:col-span-1"
+                value={line.ledgerId}
+                onChange={(e) => updateLine(index, { ledgerId: e.target.value })}
+              >
+                <option value="">Select account</option>
+                {getLedgerOptions(line).map((balance) => (
+                  <option key={balance.id} value={balance.id}>
+                    {balance.code} - {balance.name}
+                  </option>
+                ))}
+              </Select>
+              <Input
+                aria-label={`Line ${index + 1} debit`}
+                type="number"
+                min="0"
+                step="0.01"
+                value={line.debit || ""}
+                onChange={(e) => updateLine(index, { debit: Number(e.target.value) || 0 })}
+                placeholder="Debit"
+              />
+              <Input
+                aria-label={`Line ${index + 1} credit`}
+                type="number"
+                min="0"
+                step="0.01"
+                value={line.credit || ""}
+                onChange={(e) => updateLine(index, { credit: Number(e.target.value) || 0 })}
+                placeholder="Credit"
+              />
+              <Input
+                className="col-span-2 sm:col-span-1"
+                value={line.memo}
+                onChange={(e) => updateLine(index, { memo: e.target.value })}
+                placeholder="Memo"
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="mx-auto"
+                disabled={lines.length <= 2}
+                onClick={() => setLines((current) => current.filter((_, i) => i !== index))}
+                aria-label="Remove line"
+              >
+                <Trash2 className="size-4" />
+              </Button>
+            </div>
+          ))}
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => setLines((current) => [...current, { ledgerId: "", debit: 0, credit: 0, memo: "" }])}>
+            <Plus className="size-3" /> Add line
+          </Button>
+          <p className={cn("text-xs font-semibold", balanced ? "text-emerald-700" : "text-rose-700")}>
+            Debit {totalDebit} · Credit {totalCredit} {balanced ? "· Balanced" : "· Unbalanced"}
+          </p>
+        </div>
+      </div>
+    </Modal>
   );
 }
 
@@ -4107,6 +4565,7 @@ function VouchersTab({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [manualEditor, setManualEditor] = useState<JournalEntryRecord | "new" | null>(null);
 
   const purchaseLedger = useMemo(
     () => balances.find((b) => isPurchaseLedgerEntry(b)),
@@ -4244,53 +4703,65 @@ function VouchersTab({
           : `${visibleEntries.length} of ${fyEntries.length} vouchers (${fiscalYear === "ALL" ? "All FYs" : `FY ${fiscalYear} BS`}) · posted vouchers are locked from staff/viewer edits`
       }
       action={
-        canEditPosted && allEntries.length > 0 ? (
-          confirmDeleteAll ? (
-            <div className="flex items-center gap-1.5">
+        canEditPosted ? (
+          <div className="flex items-center gap-1.5">
+            {(selectedKind === "payment" ||
+              selectedKind === "receipt" ||
+              selectedKind === "contra" ||
+              selectedKind === "journal") && (
               <Button
                 type="button"
                 size="sm"
-                variant="destructive"
                 className="h-7 rounded-lg px-2.5 text-xs"
-                disabled={isBusy}
-                onClick={() => {
-                  setActionError(null);
-                  deleteAllVouchers.mutate();
-                }}
+                onClick={() => setManualEditor("new")}
               >
-                {deleteAllVouchers.isPending ? (
-                  <Loader2 className="size-3 animate-spin" />
-                ) : (
-                  <Trash2 className="size-3" />
-                )}
-                Confirm Delete All ({allEntries.length})
+                <Plus className="size-3" /> New {VOUCHER_META[selectedKind].label}
               </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="h-7 rounded-lg px-2 text-xs"
-                disabled={isBusy}
-                onClick={() => setConfirmDeleteAll(false)}
-              >
-                Cancel
-              </Button>
-            </div>
-          ) : (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-7 rounded-lg border-rose-200 px-2.5 text-xs text-rose-700 hover:bg-rose-50 hover:text-rose-800"
-              disabled={isBusy}
-              onClick={() => {
-                setActionError(null);
-                setConfirmDeleteAll(true);
-              }}
-            >
-              <Trash2 className="size-3" /> Delete All
-            </Button>
-          )
+            )}
+            {allEntries.length > 0 &&
+              (confirmDeleteAll ? (
+                <>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="destructive"
+                    className="h-7 rounded-lg px-2.5 text-xs"
+                    disabled={isBusy}
+                    onClick={() => {
+                      setActionError(null);
+                      deleteAllVouchers.mutate();
+                    }}
+                  >
+                    {deleteAllVouchers.isPending ? <Loader2 className="size-3 animate-spin" /> : <Trash2 className="size-3" />}
+                    Confirm Delete All ({allEntries.length})
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 rounded-lg px-2 text-xs"
+                    disabled={isBusy}
+                    onClick={() => setConfirmDeleteAll(false)}
+                  >
+                    Cancel
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 rounded-lg border-rose-200 px-2.5 text-xs text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                  disabled={isBusy}
+                  onClick={() => {
+                    setActionError(null);
+                    setConfirmDeleteAll(true);
+                  }}
+                >
+                  <Trash2 className="size-3" /> Delete All
+                </Button>
+              ))}
+          </div>
         ) : undefined
       }
     >
@@ -4423,6 +4894,19 @@ function VouchersTab({
                         <Printer className="size-3" /> Print
                       </Button>
 
+                      {canEditPosted && e.sourceType === "manual" && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 rounded-lg px-2 text-xs"
+                          disabled={isBusy}
+                          onClick={() => setManualEditor(e)}
+                        >
+                          <Pencil className="size-3" /> Edit
+                        </Button>
+                      )}
+
                       {canEditPosted &&
                         (isConfirmingThis ? (
                           <>
@@ -4501,6 +4985,33 @@ function VouchersTab({
             },
           )}
         </ul>
+      )}
+      {manualEditor && (
+        <ManualVoucherModal
+          balances={balances}
+          entry={manualEditor === "new" ? undefined : manualEditor}
+          kind={
+            manualEditor === "new"
+              ? (selectedKind as "payment" | "receipt" | "contra" | "journal")
+              : (() => {
+                  const kind = String(manualEditor.sourceId ?? "").match(
+                    /^manual:(payment|receipt|contra|journal):/,
+                  )?.[1];
+                  return kind === "payment" ||
+                    kind === "receipt" ||
+                    kind === "contra" ||
+                    kind === "journal"
+                    ? kind
+                    : "journal";
+                })()
+          }
+          onClose={() => setManualEditor(null)}
+          onSaved={() => {
+            setManualEditor(null);
+            setActionError(null);
+            onMutated();
+          }}
+        />
       )}
     </Panel>
   );
@@ -4837,18 +5348,21 @@ function PayLiabilityDialog({
 function AddLedgerDialog({
   currency,
   initialType = "asset",
+  subgroupOptions,
   onClose,
   onDone,
 }: {
   currency: string;
   initialType?: StandardLedgerType | "other";
+  subgroupOptions: string[];
   onClose: () => void;
   onDone: (voucher?: PrintableVoucher) => void;
 }) {
   const [name, setName] = useState("");
   const [selectedType, setSelectedType] = useState<StandardLedgerType | "other">(initialType);
   const [customType, setCustomType] = useState("");
-  const [group, setGroup] = useState("");
+  const [subgroup, setSubgroup] = useState("Other");
+  const [customSubgroup, setCustomSubgroup] = useState("");
   const [openingBalance, setOpeningBalance] = useState("");
   const [openedAt, setOpenedAt] = useState(todayISO());
   const [contraAccount, setContraAccount] = useState<"equity" | "bank" | "cash">("equity");
@@ -4894,6 +5408,7 @@ function AddLedgerDialog({
 
   const resolvedType =
     selectedType === "other" ? customType.trim().toLowerCase().replace(/\s+/g, "_") || "other" : selectedType;
+  const resolvedSubgroup = subgroup === "__custom__" ? customSubgroup.trim() : subgroup;
 
   return (
     <Modal
@@ -4919,6 +5434,10 @@ function AddLedgerDialog({
                 setError("Enter a custom account type for Other.");
                 return;
               }
+              if (!resolvedSubgroup) {
+                setError("Select or enter a subgroup.");
+                return;
+              }
               const opening = Number(openingBalance || 0);
               if (!Number.isFinite(opening) || opening < 0) {
                 setError("Opening balance must be zero or more.");
@@ -4928,7 +5447,7 @@ function AddLedgerDialog({
               ledgerMutation.mutate({
                 name: name.trim(),
                 type: resolvedType as StandardLedgerType,
-                group: group.trim() || null,
+                subgroup: resolvedSubgroup,
                 openingBalance: opening,
                 openedAt,
                 contraAccount,
@@ -4968,15 +5487,29 @@ function AddLedgerDialog({
             </Select>
           </Field>
 
-          <Field label="Sub-group / category" htmlFor="ldg-group" hint="Optional">
-            <Input
-              id="ldg-group"
-              value={group}
-              onChange={(e) => setGroup(e.target.value)}
-              placeholder={resolvedType === "liability" ? LIABILITY_KINDS[0] : "e.g. fixed_asset, payable, reserve"}
-            />
+          <Field label="Subgroup" htmlFor="ldg-subgroup">
+            <Select id="ldg-subgroup" value={subgroup} onChange={(e) => setSubgroup(e.target.value)}>
+              {subgroupOptions.map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
+              ))}
+              <option value="__custom__">Add a new subgroup…</option>
+            </Select>
           </Field>
         </div>
+
+        {subgroup === "__custom__" && (
+          <Field label="New subgroup name" htmlFor="ldg-custom-subgroup">
+            <Input
+              id="ldg-custom-subgroup"
+              value={customSubgroup}
+              onChange={(e) => setCustomSubgroup(e.target.value)}
+              placeholder="e.g. Staff"
+              maxLength={60}
+            />
+          </Field>
+        )}
 
         {selectedType === "other" && (
           <Field label="Custom account type" htmlFor="ldg-custom-type" hint="Any custom type name">
@@ -5025,6 +5558,148 @@ function AddLedgerDialog({
         </Field>
 
         {error && <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">{error}</p>}
+      </div>
+    </Modal>
+  );
+}
+
+function EditLedgerDialog({
+  ledger,
+  subgroupOptions,
+  onClose,
+  onSaved,
+}: {
+  ledger: Balance;
+  subgroupOptions: string[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const isStandardType = STANDARD_LEDGER_TYPES.includes(ledger.type as StandardLedgerType);
+  const [name, setName] = useState(ledger.name);
+  const [selectedType, setSelectedType] = useState<StandardLedgerType | "other">(
+    isStandardType ? (ledger.type as StandardLedgerType) : "other",
+  );
+  const [customType, setCustomType] = useState(isStandardType ? "" : ledger.type);
+  const currentSubgroup = ledgerSubgroupLabel(ledger);
+  const accountTypeLocked =
+    ledger.isSystem ||
+    ledger.isCashBank ||
+    ledger.group === "customer" ||
+    ledger.group === "supplier" ||
+    (ledger.activityCount ?? 0) > 0;
+  const [subgroup, setSubgroup] = useState(currentSubgroup);
+  const [customSubgroup, setCustomSubgroup] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const mutation = trpc.accounting.updateLedger.useMutation({
+    onSuccess: onSaved,
+    onError: (mutationError) => setError(mutationError.message),
+  });
+  const resolvedType =
+    selectedType === "other" ? customType.trim().toLowerCase().replace(/\s+/g, "_") : selectedType;
+  const resolvedSubgroup = subgroup === "__custom__" ? customSubgroup.trim() : subgroup;
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="Edit ledger"
+      description={
+        accountTypeLocked
+          ? "Update the ledger name and subgroup. This ledger's account group is locked to protect accounting history."
+          : "Update the ledger name, account group, and subgroup. Account group changes are only allowed before posting activity."
+      }
+      footer={
+        <div className="flex gap-2">
+          <Button variant="ghost" className="flex-1" onClick={onClose} disabled={mutation.isPending}>
+            Cancel
+          </Button>
+          <Button
+            className="flex-[1.5]"
+            disabled={mutation.isPending}
+            onClick={() => {
+              setError(null);
+              if (name.trim().length < 2) {
+                setError("Enter a ledger name (at least 2 characters).");
+                return;
+              }
+              if (!resolvedType) {
+                setError("Select or enter an account type.");
+                return;
+              }
+              if (!resolvedSubgroup) {
+                setError("Select or enter a subgroup.");
+                return;
+              }
+              mutation.mutate({
+                ledgerId: ledger.id,
+                name: name.trim(),
+                type: resolvedType,
+                subgroup: resolvedSubgroup,
+              });
+            }}
+          >
+            {mutation.isPending ? <Loader2 className="size-4 animate-spin" /> : <Pencil className="size-4" />}
+            Save changes
+          </Button>
+        </div>
+      }
+    >
+      <div className="space-y-4">
+        <Field label="Ledger name" htmlFor="edit-ldg-name">
+          <Input id="edit-ldg-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
+        </Field>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label="Account group" htmlFor="edit-ldg-type">
+            <Select
+              id="edit-ldg-type"
+              value={selectedType}
+              disabled={accountTypeLocked}
+              onChange={(e) => setSelectedType(e.target.value as StandardLedgerType | "other")}
+            >
+              {STANDARD_LEDGER_TYPES.map((typeKey) => (
+                <option key={typeKey} value={typeKey}>
+                  {LEDGER_TYPE_LABEL[typeKey]}
+                </option>
+              ))}
+              <option value="other">Other (custom type)</option>
+            </Select>
+          </Field>
+          <Field label="Subgroup" htmlFor="edit-ldg-subgroup">
+            <Select id="edit-ldg-subgroup" value={subgroup} onChange={(e) => setSubgroup(e.target.value)}>
+              {Array.from(new Set([...subgroupOptions, currentSubgroup])).map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
+              ))}
+              <option value="__custom__">Add a new subgroup…</option>
+            </Select>
+          </Field>
+        </div>
+        {selectedType === "other" && (
+          <Field label="Custom account group" htmlFor="edit-ldg-custom-type">
+            <Input
+              id="edit-ldg-custom-type"
+              value={customType}
+              disabled={accountTypeLocked}
+              onChange={(e) => setCustomType(e.target.value)}
+              placeholder="e.g. contra_asset"
+              maxLength={50}
+            />
+          </Field>
+        )}
+        {subgroup === "__custom__" && (
+          <Field label="New subgroup name" htmlFor="edit-ldg-custom-subgroup">
+            <Input
+              id="edit-ldg-custom-subgroup"
+              value={customSubgroup}
+              onChange={(e) => setCustomSubgroup(e.target.value)}
+              placeholder="e.g. Staff"
+              maxLength={60}
+            />
+          </Field>
+        )}
+        {error && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">{error}</p>}
       </div>
     </Modal>
   );

@@ -3664,6 +3664,61 @@ const accountingRouter = router({
     .input(z.object({ limit: z.number().int().min(1).max(500).optional() }).optional())
     .query(({ ctx, input }) => q.journal(ctx.clinicOwnerId, input?.limit ?? 200)),
 
+  createManualVoucher: accountingEditorProcedure
+    .input(
+      z.object({
+        kind: z.enum(["payment", "receipt", "contra", "journal"]),
+        entryDate: isoDate,
+        description: z.string().trim().min(2).max(300),
+        lines: z
+          .array(
+            z.object({
+              ledgerId: z.uuid(),
+              debit: money,
+              credit: money,
+              memo: z.string().trim().max(300).nullable().optional(),
+            }),
+          )
+          .min(2)
+          .max(20),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      try {
+        return await q.createManualVoucher(ctx.clinicOwnerId, input);
+      } catch (e) {
+        throw mapMutationError(e, "Could not create manual voucher.");
+      }
+    }),
+
+  updateManualVoucher: accountingEditorProcedure
+    .input(
+      z.object({
+        id: z.uuid(),
+        kind: z.enum(["payment", "receipt", "contra", "journal"]),
+        entryDate: isoDate,
+        description: z.string().trim().min(2).max(300),
+        lines: z
+          .array(
+            z.object({
+              ledgerId: z.uuid(),
+              debit: money,
+              credit: money,
+              memo: z.string().trim().max(300).nullable().optional(),
+            }),
+          )
+          .min(2)
+          .max(20),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      try {
+        return await q.updateManualVoucher(ctx.clinicOwnerId, input);
+      } catch (e) {
+        throw mapMutationError(e, "Could not update manual voucher.");
+      }
+    }),
+
   statement: protectedProcedure
     .input(z.object({ ledgerId: z.uuid() }))
     .query(async ({ ctx, input }) => {
@@ -3678,6 +3733,7 @@ const accountingRouter = router({
         name: z.string().trim().min(2, "Enter a ledger name").max(100),
         type: z.string().trim().min(1, "Select or enter an account type").max(50),
         group: z.string().trim().max(60).nullable().optional(),
+        subgroup: z.string().trim().max(60).nullable().optional(),
         openingBalance: money.optional(),
         openedAt: isoDate.optional(),
         contraAccount: z.enum(["equity", "bank", "cash"]).optional(),
@@ -3704,6 +3760,24 @@ const accountingRouter = router({
       );
     }),
 
+  updateLedger: accountingEditorProcedure
+    .input(
+      z.object({
+        ledgerId: z.uuid(),
+        name: z.string().trim().min(2, "Enter a ledger name").max(100),
+        type: z.string().trim().min(1, "Select or enter an account type").max(50),
+        subgroup: z.string().trim().max(60).nullable().optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const { ledgerId, ...changes } = input;
+        return await q.updateLedger(ctx.clinicOwnerId, ledgerId, changes);
+      } catch (e) {
+        throw mapMutationError(e, "Could not update ledger.");
+      }
+    }),
+
   setLedgerBlocked: accountingEditorProcedure
     .input(z.object({ ledgerId: z.uuid(), isBlocked: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
@@ -3726,6 +3800,21 @@ const accountingRouter = router({
       } catch (e) {
         if (e instanceof TRPCError) throw e;
         throw mapMutationError(e, "Could not delete customer ledger.");
+      }
+    }),
+
+  deleteNilBalanceLedger: ownerProcedure
+    .input(z.object({ ledgerId: z.uuid() }))
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const deleted = await q.deleteNilBalanceLedger(ctx.clinicOwnerId, input.ledgerId);
+        if (!deleted) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Ledger not found." });
+        }
+        return { ok: true, ...deleted };
+      } catch (e) {
+        if (e instanceof TRPCError) throw e;
+        throw mapMutationError(e, "Could not delete ledger.");
       }
     }),
 

@@ -39,17 +39,20 @@ import {
   todayISO,
   type Stage,
 } from "../shared/clinic";
+import { EXPENSE_CODE, PURCHASE_CODE, REVENUE_CODE } from "../shared/accounting";
 import {
   accountingOverview,
   createLedger,
   createLiability,
   deleteCustomerLedger,
+  deleteNilBalanceLedger,
   deleteAllVouchersInBooks as deleteAllVouchersInBooksRaw,
   deleteVoucherById as deleteVoucherByIdRaw,
   ledgerBalances,
   ledgerStatement,
   listLedgers,
   journal as journalQuery,
+  postEntry,
   postExpense,
   postInvoice,
   postPurchase,
@@ -61,6 +64,7 @@ import {
   setLedgerBlocked,
   transferCashBank,
   trialBalance,
+  updateLedger,
   type LedgerExecutor,
 } from "./ledger";
 
@@ -69,6 +73,7 @@ export {
   createLedger,
   createLiability,
   deleteCustomerLedger,
+  deleteNilBalanceLedger,
   ledgerBalances,
   ledgerStatement,
   listLedgers,
@@ -78,6 +83,7 @@ export {
   setLedgerBlocked,
   transferCashBank,
   trialBalance,
+  updateLedger,
 };
 
 type DbExecutor = LedgerExecutor;
@@ -395,6 +401,233 @@ async function recalculateLedgerBalancesWith(
         .where(eq(ledgers.id, ledger.id));
     }
   }
+}
+
+function validateManualVoucherLedgers(
+  kind: "payment" | "receipt" | "contra" | "journal",
+  lines: Array<{ ledgerId: string; debit: number; credit: number }>,
+  ledgerRows: Array<{ id: string; code: string; type: string; group: string | null; name: string; isCashBank: boolean; isBlocked: boolean }>,
+) {
+  const byId = new Map(ledgerRows.map((ledger) => [ledger.id, ledger]));
+  const isParty = (ledger: (typeof ledgerRows)[number]) => {
+    const name = ledger.name.toLowerCase();
+    const group = String(ledger.group ?? "").toLowerCase();
+    return (
+      group === "customer" ||
+      group === "receivable" ||
+      group === "supplier" ||
+      group === "payable" ||
+      /\b(customer|supplier|vendor|party)\b/.test(name)
+    );
+  };
+  const isSystemManaged = (ledger: (typeof ledgerRows)[number]) => {
+    const code = ledger.code.trim().toUpperCase();
+    const name = ledger.name.trim().toLowerCase();
+    const group = String(ledger.group ?? "").trim().toLowerCase();
+    return (
+      code === REVENUE_CODE ||
+      code === EXPENSE_CODE ||
+      code === PURCHASE_CODE ||
+      name === "patient revenue" ||
+      name === "clinic expenses" ||
+      name === "purchases" ||
+      group === "purchase"
+    );
+  };
+
+  for (const line of lines) {
+    const ledger = byId.get(line.ledgerId);
+    if (!ledger) throw new Error("Selected ledger was not found.");
+    if (ledger.isBlocked) throw new Error(`Ledger "${ledger.name}" is blocked.`);
+    if (isSystemManaged(ledger)) {
+      throw new Error(
+        `Ledger "${ledger.name}" is system-managed and cannot be used in a manual voucher.`,
+      );
+    }
+
+    const debit = Math.max(0, line.debit);
+    const credit = Math.max(0, line.credit);
+    if (debit > 0 && credit > 0) throw new Error("A voucher line cannot have both debit and credit.");
+
+    if (kind === "payment") {
+      if (debit > 0 && (ledger.isCashBank || isParty(ledger))) {
+        throw new Error("Payment: debit only expenses, assets, or liabilities except cash/bank and customer/supplier ledgers.");
+      }
+      if (credit > 0 && !ledger.isCashBank) {
+        throw new Error("Payment: credit only Cash or Bank.");
+      }
+    } else if (kind === "receipt") {
+      if (debit > 0 && !ledger.isCashBank) {
+        throw new Error("Receipt: debit only Cash or Bank.");
+      }
+      if (credit > 0 && ledger.isCashBank) {
+        throw new Error("Receipt: credit customer, supplier, income, or other ledger; not Cash or Bank.");
+      }
+    } else if (kind === "contra") {
+      if (!ledger.isCashBank) {
+        throw new Error("Contra: only Cash or Bank ledgers are allowed.");
+      }
+    } else if (kind === "journal") {
+      if (ledger.isCashBank || isParty(ledger)) {
+        throw new Error("Journal: Cash, Bank, customer, and supplier ledgers are not allowed.");
+      }
+    }
+  }
+
+  if (kind === "contra") {
+    const cashBankIds = lines
+      .filter((line) => line.debit > 0)
+      .map((line) => line.ledgerId);
+    const creditIds = lines
+      .filter((line) => line.credit > 0)
+      .map((line) => line.ledgerId);
+    if (cashBankIds.some((id) => creditIds.includes(id))) {
+      throw new Error("Contra: select different source and destination Cash/Bank ledgers.");
+    }
+  }
+
+  return byId;
+}
+
+export async function createManualVoucher(
+  ownerId: string,
+  input: {
+    kind: "payment" | "receipt" | "contra" | "journal";
+    entryDate: string;
+    description: string;
+    lines: Array<{ ledgerId: string; debit: number; credit: number; memo?: string | null }>;
+  },
+) {
+  const ledgerIds = input.lines.map((line) => line.ledgerId);
+  if (ledgerIds.length < 2) throw new Error("Add at least two ledger lines.");
+  if (new Set(ledgerIds).size !== ledgerIds.length) {
+    throw new Error("Use a different ledger for each debit and credit line.");
+  }
+
+  const totalDebit = round2(input.lines.reduce((sum, line) => sum + Math.max(0, line.debit), 0));
+  const totalCredit = round2(input.lines.reduce((sum, line) => sum + Math.max(0, line.credit), 0));
+  if (Math.abs(totalDebit - totalCredit) > 0.005) {
+    throw new Error(`Unbalanced journal entry: debits ${totalDebit} vs credits ${totalCredit}.`);
+  }
+
+  return await runTx(async (tx) => {
+    const ledgerRows = await tx
+      .select({
+        id: ledgers.id,
+        code: ledgers.code,
+        type: ledgers.type,
+        group: ledgers.group,
+        name: ledgers.name,
+        isCashBank: ledgers.isCashBank,
+        isBlocked: ledgers.isBlocked,
+      })
+      .from(ledgers)
+      .where(and(eq(ledgers.ownerId, ownerId), inArray(ledgers.id, ledgerIds)));
+    const byId = validateManualVoucherLedgers(input.kind, input.lines, ledgerRows);
+
+    const entryId = crypto.randomUUID();
+    const postedId = await postEntry(
+      ownerId,
+      {
+        entryDate: input.entryDate,
+        description: input.description,
+        sourceType: "manual",
+        sourceId: `manual:${input.kind}:${entryId}`,
+        lines: input.lines.map((line) => ({
+          code: byId.get(line.ledgerId)!.code,
+          debit: round2(line.debit),
+          credit: round2(line.credit),
+          memo: line.memo ?? null,
+        })),
+      },
+      tx as unknown as LedgerExecutor,
+    );
+    await recalculateLedgerBalancesWith(tx, ownerId);
+    return { id: postedId, ok: true };
+  }, ownerId);
+}
+
+export async function updateManualVoucher(
+  ownerId: string,
+  input: {
+    id: string;
+    kind: "payment" | "receipt" | "contra" | "journal";
+    entryDate: string;
+    description: string;
+    lines: Array<{ ledgerId: string; debit: number; credit: number; memo?: string | null }>;
+  },
+) {
+  if (input.lines.length < 2) throw new Error("Add at least two ledger lines.");
+  const ledgerIds = input.lines.map((line) => line.ledgerId);
+  if (new Set(ledgerIds).size !== ledgerIds.length) {
+    throw new Error("Use a different ledger for each debit and credit line.");
+  }
+  const totalDebit = round2(input.lines.reduce((sum, line) => sum + Math.max(0, line.debit), 0));
+  const totalCredit = round2(input.lines.reduce((sum, line) => sum + Math.max(0, line.credit), 0));
+  if (Math.abs(totalDebit - totalCredit) > 0.005) {
+    throw new Error(`Unbalanced journal entry: debits ${totalDebit} vs credits ${totalCredit}.`);
+  }
+
+  return await runTx(async (tx) => {
+    const [entry] = await tx
+      .select({ id: journalEntries.id, sourceType: journalEntries.sourceType, sourceId: journalEntries.sourceId })
+      .from(journalEntries)
+      .where(and(eq(journalEntries.ownerId, ownerId), eq(journalEntries.id, input.id)))
+      .limit(1);
+    if (!entry) throw new Error("Voucher not found.");
+    if (entry.sourceType !== "manual") {
+      throw new Error("Only manually created vouchers can be edited.");
+    }
+    const existingKind = String(entry.sourceId ?? "").match(
+      /^manual:(payment|receipt|contra|journal):/,
+    )?.[1];
+    if (existingKind && existingKind !== input.kind) {
+      throw new Error("Voucher type cannot be changed during edit.");
+    }
+
+    const ledgerRows = await tx
+      .select({
+        id: ledgers.id,
+        code: ledgers.code,
+        type: ledgers.type,
+        group: ledgers.group,
+        name: ledgers.name,
+        isCashBank: ledgers.isCashBank,
+        isBlocked: ledgers.isBlocked,
+      })
+      .from(ledgers)
+      .where(and(eq(ledgers.ownerId, ownerId), inArray(ledgers.id, ledgerIds)));
+    validateManualVoucherLedgers(input.kind, input.lines, ledgerRows);
+
+    await tx
+      .update(journalEntries)
+      .set({
+        entryDate: input.entryDate,
+        description: input.description,
+        sourceId: String(entry.sourceId ?? "").startsWith("manual:")
+          ? String(entry.sourceId).replace(
+              /^manual:(payment|receipt|contra|journal):/,
+              `manual:${input.kind}:`,
+            )
+          : `manual:${input.kind}:${entry.id}`,
+      })
+      .where(and(eq(journalEntries.ownerId, ownerId), eq(journalEntries.id, input.id)));
+    await tx
+      .delete(journalLines)
+      .where(and(eq(journalLines.ownerId, ownerId), eq(journalLines.entryId, input.id)));
+    await tx.insert(journalLines).values(
+      input.lines.map((line) => ({
+        ownerId,
+        entryId: input.id,
+        ledgerId: line.ledgerId,
+        debit: str(round2(line.debit)),
+        credit: str(round2(line.credit)),
+        memo: line.memo?.trim() || null,
+      })),
+    );
+    await recalculateLedgerBalancesWith(tx, ownerId);
+    return { id: input.id, ok: true };
+  }, ownerId);
 }
 
 export async function deleteVoucherById(

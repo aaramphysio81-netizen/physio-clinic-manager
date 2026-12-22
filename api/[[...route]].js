@@ -618,6 +618,7 @@ var ledgers = pgTable(
     // asset | liability | equity | income | expense
     group: text("group"),
     // cash | bank | receivable | payable | equity | revenue | expense
+    subgroup: text("subgroup"),
     isCashBank: boolean("is_cash_bank").notNull().default(false),
     isSystem: boolean("is_system").notNull().default(false),
     isBlocked: boolean("is_blocked").notNull().default(false),
@@ -1492,6 +1493,7 @@ __export(db_exports, {
   createExpense: () => createExpense,
   createLedger: () => createLedger,
   createLiability: () => createLiability,
+  createManualVoucher: () => createManualVoucher,
   createOpdBill: () => createOpdBill,
   createOpdPackage: () => createOpdPackage,
   createOpdService: () => createOpdService,
@@ -1505,6 +1507,7 @@ __export(db_exports, {
   deleteAllVouchersInBooks: () => deleteAllVouchersInBooks2,
   deleteClinicBill: () => deleteClinicBill,
   deleteCustomerLedger: () => deleteCustomerLedger,
+  deleteNilBalanceLedger: () => deleteNilBalanceLedger,
   deleteOpdPackage: () => deleteOpdPackage,
   deleteOpdService: () => deleteOpdService,
   deletePatient: () => deletePatient,
@@ -1553,6 +1556,8 @@ __export(db_exports, {
   settleLiability: () => settleLiability,
   transferCashBank: () => transferCashBank,
   trialBalance: () => trialBalance,
+  updateLedger: () => updateLedger,
+  updateManualVoucher: () => updateManualVoucher,
   updateOpdPackage: () => updateOpdPackage,
   updateOpdService: () => updateOpdService,
   updatePatient: () => updatePatient,
@@ -1698,40 +1703,6 @@ function computeInclusivePackageDays({
   return { daysCompleted, daysRemaining, isCompleted, status };
 }
 
-// server/ledger.ts
-var ledger_exports = {};
-__export(ledger_exports, {
-  accountingOverview: () => accountingOverview,
-  computeActualClosingStock: () => computeActualClosingStock,
-  createLedger: () => createLedger,
-  createLiability: () => createLiability,
-  deleteAllVouchersInBooks: () => deleteAllVouchersInBooks,
-  deleteCustomerLedger: () => deleteCustomerLedger,
-  deleteVoucherById: () => deleteVoucherById,
-  ensureChart: () => ensureChart,
-  formatAdvanceLabel: () => formatAdvanceLabel,
-  journal: () => journal,
-  ledgerBalances: () => ledgerBalances,
-  ledgerStatement: () => ledgerStatement,
-  listLedgers: () => listLedgers,
-  postEntry: () => postEntry,
-  postExpense: () => postExpense,
-  postInvoice: () => postInvoice,
-  postPurchase: () => postPurchase,
-  postPurchaseReturn: () => postPurchaseReturn,
-  postReceipt: () => postReceipt,
-  postSale: () => postSale,
-  postSalesReturn: () => postSalesReturn,
-  recordSalePayment: () => recordSalePayment,
-  setLedgerBlocked: () => setLedgerBlocked,
-  settleLiability: () => settleLiability,
-  syncBooks: () => syncBooks,
-  transferCashBank: () => transferCashBank,
-  trialBalance: () => trialBalance
-});
-import crypto2 from "node:crypto";
-import { and as and3, asc as asc2, desc as desc2, eq as eq5, inArray, sql as sql3 } from "drizzle-orm";
-
 // shared/accounting.ts
 function round22(n) {
   if (!Number.isFinite(n)) return 0;
@@ -1767,6 +1738,7 @@ var BANK_CODE = "1010";
 var EQUITY_CODE = "3000";
 var REVENUE_CODE = "4000";
 var EXPENSE_CODE = "5000";
+var PURCHASE_CODE = "5010";
 var BANK_METHODS = /* @__PURE__ */ new Set([
   "card",
   "pos",
@@ -1848,6 +1820,40 @@ function calculateActualClosingStock(inputs) {
 }
 
 // server/ledger.ts
+var ledger_exports = {};
+__export(ledger_exports, {
+  accountingOverview: () => accountingOverview,
+  computeActualClosingStock: () => computeActualClosingStock,
+  createLedger: () => createLedger,
+  createLiability: () => createLiability,
+  deleteAllVouchersInBooks: () => deleteAllVouchersInBooks,
+  deleteCustomerLedger: () => deleteCustomerLedger,
+  deleteNilBalanceLedger: () => deleteNilBalanceLedger,
+  deleteVoucherById: () => deleteVoucherById,
+  ensureChart: () => ensureChart,
+  formatAdvanceLabel: () => formatAdvanceLabel,
+  journal: () => journal,
+  ledgerBalances: () => ledgerBalances,
+  ledgerStatement: () => ledgerStatement,
+  listLedgers: () => listLedgers,
+  postEntry: () => postEntry,
+  postExpense: () => postExpense,
+  postInvoice: () => postInvoice,
+  postPurchase: () => postPurchase,
+  postPurchaseReturn: () => postPurchaseReturn,
+  postReceipt: () => postReceipt,
+  postSale: () => postSale,
+  postSalesReturn: () => postSalesReturn,
+  recordSalePayment: () => recordSalePayment,
+  setLedgerBlocked: () => setLedgerBlocked,
+  settleLiability: () => settleLiability,
+  syncBooks: () => syncBooks,
+  transferCashBank: () => transferCashBank,
+  trialBalance: () => trialBalance,
+  updateLedger: () => updateLedger
+});
+import crypto2 from "node:crypto";
+import { and as and3, asc as asc2, desc as desc2, eq as eq5, inArray, sql as sql3 } from "drizzle-orm";
 var PURCHASE_LEDGER_CODE = "5100";
 function extractPgError(err) {
   const rec = err && typeof err === "object" ? err : {};
@@ -2353,10 +2359,51 @@ async function listLedgers(ownerId, tx) {
     name: l.name,
     type: l.type,
     group: l.group,
+    subgroup: l.subgroup,
     isCashBank: l.isCashBank,
     isSystem: l.isSystem,
     isBlocked: l.isBlocked
   }));
+}
+async function updateLedger(ownerId, ledgerId, input, tx) {
+  const cleanId = ledgerId.trim();
+  if (!cleanId) throw new Error("Ledger ID is required.");
+  return await withLedgerTx(tx, async (d) => {
+    await acquireOwnerLock(d, ownerId);
+    const [existing] = await d.select({
+      id: ledgers.id,
+      name: ledgers.name,
+      type: ledgers.type,
+      group: ledgers.group,
+      notes: ledgers.notes,
+      isCashBank: ledgers.isCashBank,
+      isSystem: ledgers.isSystem
+    }).from(ledgers).where(and3(eq5(ledgers.id, cleanId), eq5(ledgers.ownerId, ownerId))).limit(1);
+    if (!existing) throw new Error("Ledger not found.");
+    if (input.type.trim().toLowerCase() !== existing.type) {
+      if (existing.isSystem || existing.isCashBank || existing.group === "customer" || existing.group === "supplier") {
+        throw new Error("The account type of system, cash/bank, patient, or supplier ledgers cannot be changed.");
+      }
+      const [activity] = await d.select({ id: journalLines.id }).from(journalLines).where(and3(eq5(journalLines.ownerId, ownerId), eq5(journalLines.ledgerId, cleanId))).limit(1);
+      if (activity) {
+        throw new Error("The account type cannot be changed after this ledger has accounting history.");
+      }
+    }
+    const partyName = existing.name.replace(/^(customer|supplier)\s*-\s*/i, "").trim();
+    const partyNotes = existing.notes ?? (existing.group === "customer" ? `Customer/patient ledger for ${partyName}` : existing.group === "supplier" ? `Supplier payable ledger for ${partyName}` : null);
+    const [ledger] = await d.update(ledgers).set({
+      name: input.name.trim(),
+      type: input.type.trim().toLowerCase(),
+      subgroup: input.subgroup?.trim() || null,
+      ...partyNotes ? { notes: partyNotes } : {}
+    }).where(and3(eq5(ledgers.id, cleanId), eq5(ledgers.ownerId, ownerId))).returning({
+      id: ledgers.id,
+      name: ledgers.name,
+      type: ledgers.type,
+      subgroup: ledgers.subgroup
+    });
+    return ledger;
+  });
 }
 async function setLedgerBlocked(ownerId, ledgerId, isBlocked, tx) {
   return await withLedgerTx(tx, async (d) => {
@@ -2390,6 +2437,37 @@ async function deleteCustomerLedger(ownerId, ledgerId, tx) {
     if (activity) {
       throw new Error(
         "This customer ledger has accounting history and cannot be deleted. Block it instead to preserve its records."
+      );
+    }
+    const [deleted] = await d.delete(ledgers).where(and3(eq5(ledgers.id, cleanId), eq5(ledgers.ownerId, ownerId))).returning({ id: ledgers.id, name: ledgers.name });
+    return deleted ?? null;
+  });
+}
+async function deleteNilBalanceLedger(ownerId, ledgerId, tx) {
+  const cleanId = ledgerId.trim();
+  if (!cleanId) throw new Error("Ledger ID is required.");
+  return await withLedgerTx(tx, async (d) => {
+    await acquireOwnerLock(d, ownerId);
+    const [ledger] = await d.select({
+      id: ledgers.id,
+      name: ledgers.name,
+      type: ledgers.type,
+      isSystem: ledgers.isSystem,
+      debit: sql3`coalesce(sum(${journalLines.debit}), 0)`,
+      credit: sql3`coalesce(sum(${journalLines.credit}), 0)`,
+      activityCount: sql3`count(${journalLines.id})`
+    }).from(ledgers).leftJoin(journalLines, eq5(journalLines.ledgerId, ledgers.id)).where(and3(eq5(ledgers.id, cleanId), eq5(ledgers.ownerId, ownerId))).groupBy(ledgers.id).limit(1);
+    if (!ledger) return null;
+    if (ledger.isSystem) throw new Error("System ledgers cannot be deleted.");
+    const balance = round2(
+      signedBalance(ledger.type, num(ledger.debit), num(ledger.credit))
+    );
+    if (Math.abs(balance) >= 5e-3) {
+      throw new Error("Only ledgers with a nil balance can be deleted.");
+    }
+    if (Number(ledger.activityCount) > 0) {
+      throw new Error(
+        "This ledger has posted accounting history. Block it instead to preserve voucher and report history."
       );
     }
     const [deleted] = await d.delete(ledgers).where(and3(eq5(ledgers.id, cleanId), eq5(ledgers.ownerId, ownerId))).returning({ id: ledgers.id, name: ledgers.name });
@@ -2437,7 +2515,7 @@ async function resolvePartyLedgerInternal(d, ownerId, partyName, ctx) {
     return ctx.cache.get(plainTarget);
   }
   const ledgerPool = ctx?.allLedgers ?? await d.select().from(ledgers).where(eq5(ledgers.ownerId, ownerId));
-  const matched = ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget) ?? ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget);
+  const matched = ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget) ?? ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget) ?? ledgerPool.find((l) => l.notes === `Customer/patient ledger for ${cleanName}`);
   if (matched) {
     cacheLedgerRecord(ctx?.cache, matched);
     return matched;
@@ -2453,6 +2531,7 @@ async function resolvePartyLedgerInternal(d, ownerId, partyName, ctx) {
     name: prefixedName,
     type: "asset",
     group: "customer",
+    subgroup: "Patients",
     isCashBank: false,
     isSystem: false,
     notes: `Customer/patient ledger for ${cleanName}`
@@ -2480,7 +2559,7 @@ async function resolveSupplierLedgerInternal(d, ownerId, supplierName, ctx) {
   const ledgerPool = ctx?.allLedgers ?? await d.select().from(ledgers).where(eq5(ledgers.ownerId, ownerId));
   const matched = ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget) ?? ledgerPool.find(
     (l) => l.type === "liability" && l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget
-  );
+  ) ?? ledgerPool.find((l) => l.notes === `Supplier payable ledger for ${cleanName}`);
   if (matched) {
     cacheLedgerRecord(ctx?.cache, matched);
     return matched;
@@ -2496,6 +2575,7 @@ async function resolveSupplierLedgerInternal(d, ownerId, supplierName, ctx) {
     name: prefixedName,
     type: "liability",
     group: "supplier",
+    subgroup: "Suppliers",
     isCashBank: false,
     isSystem: false,
     notes: `Supplier payable ledger for ${cleanName}`
@@ -2547,6 +2627,7 @@ async function createLedger(ownerId, input, tx) {
       name: input.name.trim(),
       type: normalizedType,
       group: resolvedGroup,
+      subgroup: input.subgroup?.trim() || null,
       isCashBank,
       isSystem: false,
       notes: input.notes?.trim() || null
@@ -2583,6 +2664,7 @@ async function createLedger(ownerId, input, tx) {
       name: row.name,
       type: row.type,
       group: row.group,
+      subgroup: row.subgroup,
       isCashBank: row.isCashBank,
       isSystem: row.isSystem,
       isBlocked: row.isBlocked
@@ -3119,6 +3201,7 @@ async function createLiability(ownerId, input, tx) {
       name: input.name,
       type: "liability",
       group: "payable",
+      subgroup: /supplier|vendor/i.test(input.kind) ? "Suppliers" : null,
       isCashBank: false,
       isSystem: false,
       notes: input.notes ?? input.kind
@@ -3500,11 +3583,13 @@ async function ledgerBalances(ownerId, tx, opts) {
     name: ledgers.name,
     type: ledgers.type,
     group: ledgers.group,
+    subgroup: ledgers.subgroup,
     isCashBank: ledgers.isCashBank,
     isSystem: ledgers.isSystem,
     isBlocked: ledgers.isBlocked,
     debit: sql3`coalesce(sum(${journalLines.debit}), 0)`,
-    credit: sql3`coalesce(sum(${journalLines.credit}), 0)`
+    credit: sql3`coalesce(sum(${journalLines.credit}), 0)`,
+    activityCount: sql3`count(${journalLines.id})`
   }).from(ledgers).leftJoin(journalLines, eq5(journalLines.ledgerId, ledgers.id)).where(eq5(ledgers.ownerId, ownerId)).groupBy(ledgers.id).orderBy(asc2(ledgers.code));
   return rows.map((r) => {
     const type = r.type;
@@ -3516,11 +3601,13 @@ async function ledgerBalances(ownerId, tx, opts) {
       name: r.name,
       type,
       group: r.group,
+      subgroup: r.subgroup,
       isCashBank: r.isCashBank,
       isSystem: r.isSystem,
       isBlocked: r.isBlocked,
       debit,
       credit,
+      activityCount: Number(r.activityCount),
       balance: round2(signedBalance(type, debit, credit))
     };
   });
@@ -3574,6 +3661,7 @@ async function journal(ownerId, limit = 200, tx) {
     entryDate: e.entryDate,
     description: formatAdvanceLabel(e.description),
     sourceType: e.sourceType,
+    sourceId: e.sourceId,
     lines: (byEntry.get(e.id) ?? []).map((l) => ({
       code: l.code,
       name: l.name,
@@ -4081,6 +4169,163 @@ async function recalculateLedgerBalancesWith(exec, ownerId, ledgerIds) {
       await exec.update(ledgers).set(patch).where(eq6(ledgers.id, ledger.id));
     }
   }
+}
+function validateManualVoucherLedgers(kind, lines, ledgerRows) {
+  const byId = new Map(ledgerRows.map((ledger) => [ledger.id, ledger]));
+  const isParty = (ledger) => {
+    const name = ledger.name.toLowerCase();
+    const group = String(ledger.group ?? "").toLowerCase();
+    return group === "customer" || group === "receivable" || group === "supplier" || group === "payable" || /\b(customer|supplier|vendor|party)\b/.test(name);
+  };
+  const isSystemManaged = (ledger) => {
+    const code = ledger.code.trim().toUpperCase();
+    const name = ledger.name.trim().toLowerCase();
+    const group = String(ledger.group ?? "").trim().toLowerCase();
+    return code === REVENUE_CODE || code === EXPENSE_CODE || code === PURCHASE_CODE || name === "patient revenue" || name === "clinic expenses" || name === "purchases" || group === "purchase";
+  };
+  for (const line of lines) {
+    const ledger = byId.get(line.ledgerId);
+    if (!ledger) throw new Error("Selected ledger was not found.");
+    if (ledger.isBlocked) throw new Error(`Ledger "${ledger.name}" is blocked.`);
+    if (isSystemManaged(ledger)) {
+      throw new Error(
+        `Ledger "${ledger.name}" is system-managed and cannot be used in a manual voucher.`
+      );
+    }
+    const debit = Math.max(0, line.debit);
+    const credit = Math.max(0, line.credit);
+    if (debit > 0 && credit > 0) throw new Error("A voucher line cannot have both debit and credit.");
+    if (kind === "payment") {
+      if (debit > 0 && (ledger.isCashBank || isParty(ledger))) {
+        throw new Error("Payment: debit only expenses, assets, or liabilities except cash/bank and customer/supplier ledgers.");
+      }
+      if (credit > 0 && !ledger.isCashBank) {
+        throw new Error("Payment: credit only Cash or Bank.");
+      }
+    } else if (kind === "receipt") {
+      if (debit > 0 && !ledger.isCashBank) {
+        throw new Error("Receipt: debit only Cash or Bank.");
+      }
+      if (credit > 0 && ledger.isCashBank) {
+        throw new Error("Receipt: credit customer, supplier, income, or other ledger; not Cash or Bank.");
+      }
+    } else if (kind === "contra") {
+      if (!ledger.isCashBank) {
+        throw new Error("Contra: only Cash or Bank ledgers are allowed.");
+      }
+    } else if (kind === "journal") {
+      if (ledger.isCashBank || isParty(ledger)) {
+        throw new Error("Journal: Cash, Bank, customer, and supplier ledgers are not allowed.");
+      }
+    }
+  }
+  if (kind === "contra") {
+    const cashBankIds = lines.filter((line) => line.debit > 0).map((line) => line.ledgerId);
+    const creditIds = lines.filter((line) => line.credit > 0).map((line) => line.ledgerId);
+    if (cashBankIds.some((id) => creditIds.includes(id))) {
+      throw new Error("Contra: select different source and destination Cash/Bank ledgers.");
+    }
+  }
+  return byId;
+}
+async function createManualVoucher(ownerId, input) {
+  const ledgerIds = input.lines.map((line) => line.ledgerId);
+  if (ledgerIds.length < 2) throw new Error("Add at least two ledger lines.");
+  if (new Set(ledgerIds).size !== ledgerIds.length) {
+    throw new Error("Use a different ledger for each debit and credit line.");
+  }
+  const totalDebit = round2(input.lines.reduce((sum, line) => sum + Math.max(0, line.debit), 0));
+  const totalCredit = round2(input.lines.reduce((sum, line) => sum + Math.max(0, line.credit), 0));
+  if (Math.abs(totalDebit - totalCredit) > 5e-3) {
+    throw new Error(`Unbalanced journal entry: debits ${totalDebit} vs credits ${totalCredit}.`);
+  }
+  return await runTx(async (tx) => {
+    const ledgerRows = await tx.select({
+      id: ledgers.id,
+      code: ledgers.code,
+      type: ledgers.type,
+      group: ledgers.group,
+      name: ledgers.name,
+      isCashBank: ledgers.isCashBank,
+      isBlocked: ledgers.isBlocked
+    }).from(ledgers).where(and4(eq6(ledgers.ownerId, ownerId), inArray2(ledgers.id, ledgerIds)));
+    const byId = validateManualVoucherLedgers(input.kind, input.lines, ledgerRows);
+    const entryId = crypto3.randomUUID();
+    const postedId = await postEntry(
+      ownerId,
+      {
+        entryDate: input.entryDate,
+        description: input.description,
+        sourceType: "manual",
+        sourceId: `manual:${input.kind}:${entryId}`,
+        lines: input.lines.map((line) => ({
+          code: byId.get(line.ledgerId).code,
+          debit: round2(line.debit),
+          credit: round2(line.credit),
+          memo: line.memo ?? null
+        }))
+      },
+      tx
+    );
+    await recalculateLedgerBalancesWith(tx, ownerId);
+    return { id: postedId, ok: true };
+  }, ownerId);
+}
+async function updateManualVoucher(ownerId, input) {
+  if (input.lines.length < 2) throw new Error("Add at least two ledger lines.");
+  const ledgerIds = input.lines.map((line) => line.ledgerId);
+  if (new Set(ledgerIds).size !== ledgerIds.length) {
+    throw new Error("Use a different ledger for each debit and credit line.");
+  }
+  const totalDebit = round2(input.lines.reduce((sum, line) => sum + Math.max(0, line.debit), 0));
+  const totalCredit = round2(input.lines.reduce((sum, line) => sum + Math.max(0, line.credit), 0));
+  if (Math.abs(totalDebit - totalCredit) > 5e-3) {
+    throw new Error(`Unbalanced journal entry: debits ${totalDebit} vs credits ${totalCredit}.`);
+  }
+  return await runTx(async (tx) => {
+    const [entry] = await tx.select({ id: journalEntries.id, sourceType: journalEntries.sourceType, sourceId: journalEntries.sourceId }).from(journalEntries).where(and4(eq6(journalEntries.ownerId, ownerId), eq6(journalEntries.id, input.id))).limit(1);
+    if (!entry) throw new Error("Voucher not found.");
+    if (entry.sourceType !== "manual") {
+      throw new Error("Only manually created vouchers can be edited.");
+    }
+    const existingKind = String(entry.sourceId ?? "").match(
+      /^manual:(payment|receipt|contra|journal):/
+    )?.[1];
+    if (existingKind && existingKind !== input.kind) {
+      throw new Error("Voucher type cannot be changed during edit.");
+    }
+    const ledgerRows = await tx.select({
+      id: ledgers.id,
+      code: ledgers.code,
+      type: ledgers.type,
+      group: ledgers.group,
+      name: ledgers.name,
+      isCashBank: ledgers.isCashBank,
+      isBlocked: ledgers.isBlocked
+    }).from(ledgers).where(and4(eq6(ledgers.ownerId, ownerId), inArray2(ledgers.id, ledgerIds)));
+    validateManualVoucherLedgers(input.kind, input.lines, ledgerRows);
+    await tx.update(journalEntries).set({
+      entryDate: input.entryDate,
+      description: input.description,
+      sourceId: String(entry.sourceId ?? "").startsWith("manual:") ? String(entry.sourceId).replace(
+        /^manual:(payment|receipt|contra|journal):/,
+        `manual:${input.kind}:`
+      ) : `manual:${input.kind}:${entry.id}`
+    }).where(and4(eq6(journalEntries.ownerId, ownerId), eq6(journalEntries.id, input.id)));
+    await tx.delete(journalLines).where(and4(eq6(journalLines.ownerId, ownerId), eq6(journalLines.entryId, input.id)));
+    await tx.insert(journalLines).values(
+      input.lines.map((line) => ({
+        ownerId,
+        entryId: input.id,
+        ledgerId: line.ledgerId,
+        debit: str2(round2(line.debit)),
+        credit: str2(round2(line.credit)),
+        memo: line.memo?.trim() || null
+      }))
+    );
+    await recalculateLedgerBalancesWith(tx, ownerId);
+    return { id: input.id, ok: true };
+  }, ownerId);
 }
 async function deleteVoucherById2(ownerIdOrVoucherId, maybeVoucherId) {
   const ownerId = maybeVoucherId ? ownerIdOrVoucherId : void 0;
@@ -11252,6 +11497,49 @@ var accountingRouter = router({
   balances: protectedProcedure.query(({ ctx }) => ledgerBalances(ctx.clinicOwnerId)),
   trial: protectedProcedure.query(({ ctx }) => trialBalance(ctx.clinicOwnerId)),
   journal: protectedProcedure.input(z.object({ limit: z.number().int().min(1).max(500).optional() }).optional()).query(({ ctx, input }) => journal(ctx.clinicOwnerId, input?.limit ?? 200)),
+  createManualVoucher: accountingEditorProcedure.input(
+    z.object({
+      kind: z.enum(["payment", "receipt", "contra", "journal"]),
+      entryDate: isoDate,
+      description: z.string().trim().min(2).max(300),
+      lines: z.array(
+        z.object({
+          ledgerId: z.uuid(),
+          debit: money,
+          credit: money,
+          memo: z.string().trim().max(300).nullable().optional()
+        })
+      ).min(2).max(20)
+    })
+  ).mutation(async ({ ctx, input }) => {
+    try {
+      return await createManualVoucher(ctx.clinicOwnerId, input);
+    } catch (e) {
+      throw mapMutationError(e, "Could not create manual voucher.");
+    }
+  }),
+  updateManualVoucher: accountingEditorProcedure.input(
+    z.object({
+      id: z.uuid(),
+      kind: z.enum(["payment", "receipt", "contra", "journal"]),
+      entryDate: isoDate,
+      description: z.string().trim().min(2).max(300),
+      lines: z.array(
+        z.object({
+          ledgerId: z.uuid(),
+          debit: money,
+          credit: money,
+          memo: z.string().trim().max(300).nullable().optional()
+        })
+      ).min(2).max(20)
+    })
+  ).mutation(async ({ ctx, input }) => {
+    try {
+      return await updateManualVoucher(ctx.clinicOwnerId, input);
+    } catch (e) {
+      throw mapMutationError(e, "Could not update manual voucher.");
+    }
+  }),
   statement: protectedProcedure.input(z.object({ ledgerId: z.uuid() })).query(async ({ ctx, input }) => {
     const res = await ledgerStatement(ctx.clinicOwnerId, input.ledgerId);
     if (!res) throw new TRPCError3({ code: "NOT_FOUND", message: "Ledger not found." });
@@ -11262,6 +11550,7 @@ var accountingRouter = router({
       name: z.string().trim().min(2, "Enter a ledger name").max(100),
       type: z.string().trim().min(1, "Select or enter an account type").max(50),
       group: z.string().trim().max(60).nullable().optional(),
+      subgroup: z.string().trim().max(60).nullable().optional(),
       openingBalance: money.optional(),
       openedAt: isoDate.optional(),
       contraAccount: z.enum(["equity", "bank", "cash"]).optional(),
@@ -11285,6 +11574,21 @@ var accountingRouter = router({
       }
     );
   }),
+  updateLedger: accountingEditorProcedure.input(
+    z.object({
+      ledgerId: z.uuid(),
+      name: z.string().trim().min(2, "Enter a ledger name").max(100),
+      type: z.string().trim().min(1, "Select or enter an account type").max(50),
+      subgroup: z.string().trim().max(60).nullable().optional()
+    })
+  ).mutation(async ({ ctx, input }) => {
+    try {
+      const { ledgerId, ...changes } = input;
+      return await updateLedger(ctx.clinicOwnerId, ledgerId, changes);
+    } catch (e) {
+      throw mapMutationError(e, "Could not update ledger.");
+    }
+  }),
   setLedgerBlocked: accountingEditorProcedure.input(z.object({ ledgerId: z.uuid(), isBlocked: z.boolean() })).mutation(async ({ ctx, input }) => {
     try {
       return await setLedgerBlocked(ctx.clinicOwnerId, input.ledgerId, input.isBlocked);
@@ -11302,6 +11606,18 @@ var accountingRouter = router({
     } catch (e) {
       if (e instanceof TRPCError3) throw e;
       throw mapMutationError(e, "Could not delete customer ledger.");
+    }
+  }),
+  deleteNilBalanceLedger: ownerProcedure.input(z.object({ ledgerId: z.uuid() })).mutation(async ({ ctx, input }) => {
+    try {
+      const deleted = await deleteNilBalanceLedger(ctx.clinicOwnerId, input.ledgerId);
+      if (!deleted) {
+        throw new TRPCError3({ code: "NOT_FOUND", message: "Ledger not found." });
+      }
+      return { ok: true, ...deleted };
+    } catch (e) {
+      if (e instanceof TRPCError3) throw e;
+      throw mapMutationError(e, "Could not delete ledger.");
     }
   }),
   createLiability: activeMemberProcedure.input(

@@ -647,6 +647,7 @@ export const ledgers = pgTable(
     name: text("name").notNull(),
     type: text("type").notNull(), // asset | liability | equity | income | expense
     group: text("group"), // cash | bank | receivable | payable | equity | revenue | expense
+    subgroup: text("subgroup"),
     isCashBank: boolean("is_cash_bank").notNull().default(false),
     isSystem: boolean("is_system").notNull().default(false),
     isBlocked: boolean("is_blocked").notNull().default(false),
