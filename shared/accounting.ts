@@ -23,6 +23,20 @@ export const LEDGER_TYPE_LABEL: Record<StandardLedgerType, string> = {
   expense: "Expense",
 };
 
+export function normalizeCustomerIdentity(name: string | null | undefined): string {
+  return String(name ?? "")
+    .trim()
+    .replace(/^customer\s*-\s*/i, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+export function uniqueCustomerNames(names: readonly (string | null | undefined)[]): string[] {
+  return [...new Set(names.map(normalizeCustomerIdentity).filter(Boolean))].sort((a, b) =>
+    a.localeCompare(b),
+  );
+}
+
 function round2(n: number): number {
   if (!Number.isFinite(n)) return 0;
   return Math.round((n + Number.EPSILON) * 100) / 100;

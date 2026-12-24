@@ -170,6 +170,8 @@ export default function NewPatient() {
       await Promise.all([
         utils.patients.list.invalidate(),
         utils.dashboard.clinic.invalidate(),
+        utils.accounting.overview.invalidate(),
+        utils.accounting.ledgers.invalidate(),
       ]);
       navigate(`/patients/${row.id}`);
     },

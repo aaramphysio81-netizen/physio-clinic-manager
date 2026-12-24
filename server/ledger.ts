@@ -6,6 +6,7 @@
 import crypto from "node:crypto";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "./_core/db";
+import { invalidateReadCache } from "./read-cache";
 import {
   bills,
   expenses,
@@ -35,7 +36,9 @@ import {
   accountForPaidFrom,
   calculateActualClosingStock,
   isDebitNormal,
+  normalizeCustomerIdentity,
   signedBalance,
+  uniqueCustomerNames,
   trialTotals,
   type ActualClosingStockSummary,
   type LedgerType,
@@ -43,6 +46,7 @@ import {
   type TrialRow,
 } from "../shared/accounting";
 import { dueOf, round2, todayISO } from "../shared/clinic";
+import { customerHasHistory, findPatientsByCustomerName } from "./customer-records";
 
 export type LedgerExecutor = Pick<
   typeof db,
@@ -820,7 +824,7 @@ export async function ensureChart(ownerId: string, tx?: LedgerExecutor) {
 }
 
 export async function listLedgers(ownerId: string, tx?: LedgerExecutor) {
-  await ensureChart(ownerId, tx);
+  await syncRegisteredPatientLedgers(ownerId, tx);
   const runner = tx ?? db;
   const rows = await runner
     .select()
@@ -942,7 +946,7 @@ export async function deleteCustomerLedger(ownerId: string, ledgerId: string, tx
     throw new Error("Customer ledger ID is required.");
   }
 
-  return await withLedgerTx(tx, async (d) => {
+  const deleted = await withLedgerTx(tx, async (d) => {
     await acquireOwnerLock(d, ownerId);
     const [ledger] = await d
       .select({
@@ -957,27 +961,62 @@ export async function deleteCustomerLedger(ownerId: string, ledgerId: string, tx
       .limit(1);
 
     if (!ledger) return null;
-    if (ledger.isSystem || ledger.type !== "asset" || ledger.group !== "customer") {
+    if (
+      ledger.isSystem ||
+      ledger.type !== "asset" ||
+      (ledger.group !== "customer" && !/^customer\s*-/i.test(ledger.name))
+    ) {
       throw new Error("Only registered customer ledgers can be deleted.");
     }
 
-    const [activity] = await d
-      .select({ id: journalLines.id })
-      .from(journalLines)
-      .where(and(eq(journalLines.ownerId, ownerId), eq(journalLines.ledgerId, cleanId)))
-      .limit(1);
-    if (activity) {
+    const identity = normalizeCustomerIdentity(ledger.name);
+    const matchingLedgers = await d
+      .select({
+        id: ledgers.id,
+        name: ledgers.name,
+        group: ledgers.group,
+        isSystem: ledgers.isSystem,
+      })
+      .from(ledgers)
+      .where(eq(ledgers.ownerId, ownerId));
+    const ledgerIds = matchingLedgers
+      .filter(
+        (candidate) =>
+          !candidate.isSystem &&
+          (candidate.group?.trim().toLowerCase() === "customer" ||
+            /^customer\s*-/i.test(candidate.name)) &&
+          normalizeCustomerIdentity(candidate.name) === identity,
+      )
+      .map((candidate) => candidate.id);
+    const matchingPatients = await findPatientsByCustomerName(d, ownerId, ledger.name);
+
+    if (await customerHasHistory(d, ownerId, ledger.name, matchingPatients, ledgerIds)) {
       throw new Error(
-        "This customer ledger has accounting history and cannot be deleted. Block it instead to preserve its records.",
+        `Cannot delete "${ledger.name}" because linked clinical or financial history exists. The customer and ledger were kept to preserve those records.`,
       );
     }
 
+    if (matchingPatients.length > 0) {
+      await d
+        .delete(patients)
+        .where(
+          and(
+            eq(patients.ownerId, ownerId),
+            inArray(
+              patients.id,
+              matchingPatients.map((patient) => patient.id),
+            ),
+          ),
+        );
+    }
     const [deleted] = await d
       .delete(ledgers)
-      .where(and(eq(ledgers.id, cleanId), eq(ledgers.ownerId, ownerId)))
+      .where(and(eq(ledgers.ownerId, ownerId), inArray(ledgers.id, ledgerIds)))
       .returning({ id: ledgers.id, name: ledgers.name });
-    return deleted ?? null;
+    return deleted ? { id: ledger.id, name: ledger.name } : null;
   });
+  if (deleted && !tx) invalidateReadCache(ownerId);
+  return deleted;
 }
 
 export async function deleteNilBalanceLedger(
@@ -988,13 +1027,14 @@ export async function deleteNilBalanceLedger(
   const cleanId = ledgerId.trim();
   if (!cleanId) throw new Error("Ledger ID is required.");
 
-  return await withLedgerTx(tx, async (d) => {
+  const deleted = await withLedgerTx(tx, async (d) => {
     await acquireOwnerLock(d, ownerId);
     const [ledger] = await d
       .select({
         id: ledgers.id,
         name: ledgers.name,
         type: ledgers.type,
+        group: ledgers.group,
         isSystem: ledgers.isSystem,
         debit: sql<string>`coalesce(sum(${journalLines.debit}), 0)`,
         credit: sql<string>`coalesce(sum(${journalLines.credit}), 0)`,
@@ -1007,6 +1047,12 @@ export async function deleteNilBalanceLedger(
       .limit(1);
 
     if (!ledger) return null;
+    if (
+      ledger.group?.trim().toLowerCase() === "customer" ||
+      /^customer\s*-/i.test(ledger.name)
+    ) {
+      return await deleteCustomerLedger(ownerId, cleanId, d);
+    }
     if (ledger.isSystem) throw new Error("System ledgers cannot be deleted.");
     const balance = round2(
       signedBalance(ledger.type, num(ledger.debit), num(ledger.credit)),
@@ -1026,6 +1072,8 @@ export async function deleteNilBalanceLedger(
       .returning({ id: ledgers.id, name: ledgers.name });
     return deleted ?? null;
   });
+  if (deleted && !tx) invalidateReadCache(ownerId);
+  return deleted;
 }
 
 function defaultCodeRangeForType(type: string): { start: number; defaultGroup: string } {
@@ -1089,7 +1137,11 @@ async function resolvePartyLedgerInternal(
 
   const matched =
     ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === prefixedTarget) ??
-    ledgerPool.find((l) => l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget) ??
+    ledgerPool.find(
+      (l) =>
+        l.group?.trim().toLowerCase() === "customer" &&
+        l.name.trim().replace(/\s+/g, " ").toLowerCase() === plainTarget,
+    ) ??
     ledgerPool.find((l) => l.notes === `Customer/patient ledger for ${cleanName}`);
 
   if (matched) {
@@ -1235,6 +1287,44 @@ async function ensurePartyLedger(ownerId: string, partyName: string, tx?: Ledger
     await acquireOwnerLock(d, ownerId);
     await ensureChart(ownerId, d);
     return await resolvePartyLedgerInternal(d, ownerId, partyName);
+  });
+}
+
+export async function syncRegisteredPatientLedgers(ownerId: string, tx?: LedgerExecutor) {
+  await withLedgerTx(tx, async (d) => {
+    await acquireOwnerLock(d, ownerId);
+    await ensureChart(ownerId, d);
+    const [patientRows, allLedgers] = await Promise.all([
+      d.select({ fullName: patients.fullName }).from(patients).where(eq(patients.ownerId, ownerId)),
+      d.select().from(ledgers).where(eq(ledgers.ownerId, ownerId)),
+    ]);
+
+    const knownCustomerNames = new Set(
+      allLedgers
+        .filter(
+          (ledger) =>
+            ledger.group?.trim().toLowerCase() === "customer" ||
+            /^customer\s*-/i.test(ledger.name) ||
+            /^customer\/patient ledger for\s+/i.test(ledger.notes ?? ""),
+        )
+        .map((ledger) => {
+          const noteName = ledger.notes?.match(/^customer\/patient ledger for\s+(.+)$/i)?.[1];
+          return normalizeCustomerIdentity(noteName ?? ledger.name);
+        })
+        .filter(Boolean),
+    );
+    const context: PartyLookupContext = {
+      allLedgers,
+      usedCodes: new Set(allLedgers.map((ledger) => ledger.code)),
+      cache: new Map(),
+    };
+
+    for (const patient of patientRows) {
+      const identity = normalizeCustomerIdentity(patient.fullName);
+      if (!identity || knownCustomerNames.has(identity)) continue;
+      await resolvePartyLedgerInternal(d, ownerId, patient.fullName, context);
+      knownCustomerNames.add(identity);
+    }
   });
 }
 
@@ -2680,6 +2770,7 @@ export async function ledgerBalances(
 ): Promise<LedgerBalance[]> {
   if (!opts?.skipSync) {
     await syncBooks(ownerId, tx);
+    await syncRegisteredPatientLedgers(ownerId, tx);
   }
   const runner = tx ?? db;
   const rows = await runner
@@ -3169,6 +3260,17 @@ export async function accountingOverview(
       .reduce((s, e) => s + e.amount, 0),
   );
 
+  const customerNames = uniqueCustomerNames([
+    ...patientRows.map((patient) => patient.fullName),
+    ...balances
+      .filter(
+        (balance) =>
+          balance.group?.trim().toLowerCase() === "customer" ||
+          /^customer\s*-/i.test(balance.name),
+      )
+      .map((balance) => balance.name),
+  ]);
+
   return {
     figures: {
       sales,
@@ -3186,6 +3288,7 @@ export async function accountingOverview(
     receivableRows,
     expenseList,
     payableRows,
+    uniqueCustomerCount: customerNames.length,
     suppliersSummary: {
       totalAmount: supplierBillsTotal,
       dueAmount: suppliersDue,

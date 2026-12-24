@@ -2099,6 +2099,7 @@ export default function Accounting() {
       {o && tab === "ledgers" && (
         <LedgersTab
           balances={o.balances as Balance[]}
+          uniqueCustomerCount={o.uniqueCustomerCount}
           currency={currency}
           canAct={canAct}
           canEdit={canEditPosted}
@@ -3417,9 +3418,13 @@ export function ChartOfAccountsSection() {
   });
 
   const deleteNilBalanceLedger = trpc.accounting.deleteNilBalanceLedger.useMutation({
-    onSuccess: () => {
+    onSuccess: async () => {
       setLedgerStatusError(null);
       refresh();
+      await Promise.all([
+        utils.patients.list.invalidate(),
+        utils.dashboard.clinic.invalidate(),
+      ]);
     },
     onError: (error) => setLedgerStatusError(error.message),
   });
@@ -3566,7 +3571,10 @@ export function ChartOfAccountsSection() {
                                   disabled={deleteNilBalanceLedger.isPending}
                                   onClick={() => {
                                     const confirmed = window.confirm(
-                                      `Delete ledger "${b.name}"? Only unused, zero-balance ledgers can be deleted.`,
+                                      b.group?.trim().toLowerCase() === "customer" ||
+                                        /^customer\s*-/i.test(b.name)
+                                        ? `Delete customer "${b.name}" and matching clinic patient records? Deletion is blocked if linked clinical or financial history exists.`
+                                        : `Delete ledger "${b.name}"? Only unused, zero-balance ledgers can be deleted.`,
                                     );
                                     if (!confirmed) return;
                                     setLedgerStatusError(null);
@@ -4097,6 +4105,7 @@ function DetailSheet({
 
 function LedgersTab({
   balances,
+  uniqueCustomerCount,
   currency,
   canAct,
   canEdit,
@@ -4105,6 +4114,7 @@ function LedgersTab({
   onEdit,
 }: {
   balances: Balance[];
+  uniqueCustomerCount: number;
   currency: string;
   canAct: boolean;
   canEdit: boolean;
@@ -4215,6 +4225,9 @@ function LedgersTab({
             ))}
           </Select>
         </div>
+        <p className="mb-3 text-xs text-muted-foreground">
+          Unique customer names across clinic patients and customer ledgers: {uniqueCustomerCount}
+        </p>
 
         {filtered.length === 0 ? (
           <EmptyState
@@ -4306,6 +4319,112 @@ type ManualVoucherLine = {
   memo: string;
 };
 
+function SearchableLedgerSelect({
+  value,
+  options,
+  onChange,
+  lineNumber,
+}: {
+  value: string;
+  options: Balance[];
+  onChange: (ledgerId: string) => void;
+  lineNumber: number;
+}) {
+  const [search, setSearch] = useState("");
+  const [isOpen, setIsOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const normalizedSearch = search.trim().toLowerCase();
+  const matchingOptions = options.filter((balance) =>
+    `${balance.code} ${balance.name} ${balance.group ?? ""} ${balance.subgroup ?? ""}`
+      .toLowerCase()
+      .includes(normalizedSearch),
+  );
+  const selectedOption = options.find((balance) => balance.id === value);
+  const inputId = `ledger-picker-${lineNumber}`;
+  const listboxId = `${inputId}-options`;
+
+  return (
+    <div className="relative col-span-2 sm:col-span-1">
+      <Input
+        id={inputId}
+        role="combobox"
+        aria-label={`Account for line ${lineNumber}`}
+        aria-autocomplete="list"
+        aria-expanded={isOpen}
+        aria-controls={listboxId}
+        aria-activedescendant={
+          isOpen && matchingOptions[activeIndex]
+            ? `${listboxId}-${matchingOptions[activeIndex].id}`
+            : undefined
+        }
+        autoComplete="off"
+        value={isOpen ? search : selectedOption ? `${selectedOption.code} - ${selectedOption.name}` : ""}
+        placeholder="Search or select account"
+        onFocus={() => {
+          setSearch("");
+          setActiveIndex(-1);
+          setIsOpen(true);
+        }}
+        onBlur={() => setIsOpen(false)}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowDown") {
+            event.preventDefault();
+            setIsOpen(true);
+            setActiveIndex((index) => Math.min(index + 1, matchingOptions.length - 1));
+          } else if (event.key === "ArrowUp") {
+            event.preventDefault();
+            setActiveIndex((index) => Math.max(index - 1, 0));
+          } else if (event.key === "Enter" && isOpen && matchingOptions[activeIndex]) {
+            event.preventDefault();
+            onChange(matchingOptions[activeIndex].id);
+            setIsOpen(false);
+          } else if (event.key === "Escape") {
+            setIsOpen(false);
+          }
+        }}
+        onChange={(event) => {
+          setSearch(event.target.value);
+          setActiveIndex(-1);
+          setIsOpen(true);
+        }}
+      />
+      {isOpen && (
+        <div
+          id={listboxId}
+          role="listbox"
+          aria-label={`Accounts for line ${lineNumber}`}
+          className="absolute z-50 mt-1 max-h-56 w-full overflow-y-auto rounded-xl border bg-card p-1 shadow-lg"
+        >
+          {matchingOptions.length === 0 ? (
+            <p className="px-3 py-2 text-sm text-muted-foreground">No matching accounts</p>
+          ) : (
+            matchingOptions.map((balance, index) => (
+              <div
+                key={balance.id}
+                id={`${listboxId}-${balance.id}`}
+                role="option"
+                aria-selected={balance.id === value}
+                className={cn(
+                  "cursor-pointer rounded-lg px-3 py-2 text-sm",
+                  index === activeIndex ? "bg-muted" : "hover:bg-muted/70",
+                )}
+                onMouseEnter={() => setActiveIndex(index)}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  onChange(balance.id);
+                  setIsOpen(false);
+                }}
+              >
+                {balance.code} - {balance.name}
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ManualVoucherModal({
   balances,
   entry,
@@ -4348,7 +4467,7 @@ function ManualVoucherModal({
 
   const isPartyLedger = (balance: Balance) =>
     /customer|supplier|vendor|party|receivable|payable/i.test(
-      `${balance.name} ${balance.group ?? ""}`,
+      `${balance.name} ${balance.group ?? ""} ${balance.subgroup ?? ""}`,
     );
   const isSystemManagedVoucherLedger = (balance: Balance) => {
     const code = balance.code.trim().toUpperCase();
@@ -4368,11 +4487,11 @@ function ManualVoucherModal({
   const getLedgerOptions = (line: ManualVoucherLine) => {
     return balances.filter((balance) => {
       if (balance.isBlocked) return false;
-      if (isSystemManagedVoucherLedger(balance)) return false;
+      if (kind !== "payment" && isSystemManagedVoucherLedger(balance)) return false;
       if (kind === "payment") {
         if (line.credit > 0) return balance.isCashBank;
-        if (line.debit > 0) return !balance.isCashBank && !isPartyLedger(balance);
-        return balance.isCashBank || (!balance.isCashBank && !isPartyLedger(balance));
+        if (line.debit > 0) return !balance.isCashBank;
+        return true;
       }
       if (kind === "receipt") {
         if (line.debit > 0) return balance.isCashBank;
@@ -4380,6 +4499,9 @@ function ManualVoucherModal({
         return !balance.isCashBank || balance.isCashBank;
       }
       if (kind === "contra") return balance.isCashBank;
+      if (kind === "journal") {
+        return balance.type === "liability" || isPartyLedger(balance) || !balance.isCashBank;
+      }
       return !balance.isCashBank && !isPartyLedger(balance);
     });
   };
@@ -4438,12 +4560,12 @@ function ManualVoucherModal({
       }
       description={
         kind === "payment"
-          ? "Debit an expense or other allowed ledger. Credit only Cash or Bank."
+            ? "Debit any non-Cash/Bank ledger. Credit only Cash or Bank."
           : kind === "receipt"
             ? "Debit only Cash or Bank. Credit the customer, supplier, income, or other account."
             : kind === "contra"
               ? "Transfer only between Cash and Bank ledgers."
-              : "Balanced adjustment. Cash, Bank, customer, and supplier ledgers are excluded."
+              : "Balanced adjustment. Liability, customer, and supplier accounts are available across all groups."
       }
       className="sm:max-w-3xl"
       footer={
@@ -4479,18 +4601,12 @@ function ManualVoucherModal({
               key={index}
               className="grid grid-cols-2 gap-2 rounded-xl border bg-card p-2.5 sm:grid-cols-[minmax(12rem,1.5fr)_7.5rem_7.5rem_minmax(8rem,1fr)_2.25rem]"
             >
-              <Select
-                className="col-span-2 sm:col-span-1"
+              <SearchableLedgerSelect
                 value={line.ledgerId}
-                onChange={(e) => updateLine(index, { ledgerId: e.target.value })}
-              >
-                <option value="">Select account</option>
-                {getLedgerOptions(line).map((balance) => (
-                  <option key={balance.id} value={balance.id}>
-                    {balance.code} - {balance.name}
-                  </option>
-                ))}
-              </Select>
+                options={getLedgerOptions(line)}
+                onChange={(ledgerId) => updateLine(index, { ledgerId })}
+                lineNumber={index + 1}
+              />
               <Input
                 aria-label={`Line ${index + 1} debit`}
                 type="number"

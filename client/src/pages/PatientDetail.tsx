@@ -796,9 +796,11 @@ export default function PatientDetail({
         utils.dashboard.clinic.invalidate(),
         utils.bills.list.invalidate(),
         utils.accounting.overview.invalidate(),
+        utils.accounting.ledgers.invalidate(),
       ]);
       navigate("/patients");
     },
+    onError: (error) => window.alert(error.message),
   });
 
   const removeOpdItem = trpc.opd.removeItem.useMutation({
@@ -1258,7 +1260,11 @@ export default function PatientDetail({
               size="sm"
               disabled={deletePatient.isPending}
               onClick={() => {
-                if (window.confirm(`Delete ${fullName}${code ? ` (${code})` : ""}?`)) {
+                if (
+                  window.confirm(
+                    `Delete ${fullName}${code ? ` (${code})` : ""} and matching customer ledgers? Deletion is blocked if linked clinical or financial history exists.`,
+                  )
+                ) {
                   deletePatient.mutate({ id: resolvedId });
                 }
               }}

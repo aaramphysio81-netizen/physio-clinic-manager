@@ -39,7 +39,13 @@ import {
   todayISO,
   type Stage,
 } from "../shared/clinic";
-import { EXPENSE_CODE, PURCHASE_CODE, REVENUE_CODE } from "../shared/accounting";
+import {
+  EXPENSE_CODE,
+  normalizeCustomerIdentity,
+  PURCHASE_CODE,
+  REVENUE_CODE,
+} from "../shared/accounting";
+import { customerHasHistory, findPatientsByCustomerName } from "./customer-records";
 import {
   accountingOverview,
   createLedger,
@@ -62,6 +68,7 @@ import {
   postSalesReturn,
   settleLiability,
   setLedgerBlocked,
+  syncRegisteredPatientLedgers,
   transferCashBank,
   trialBalance,
   updateLedger,
@@ -409,17 +416,6 @@ function validateManualVoucherLedgers(
   ledgerRows: Array<{ id: string; code: string; type: string; group: string | null; name: string; isCashBank: boolean; isBlocked: boolean }>,
 ) {
   const byId = new Map(ledgerRows.map((ledger) => [ledger.id, ledger]));
-  const isParty = (ledger: (typeof ledgerRows)[number]) => {
-    const name = ledger.name.toLowerCase();
-    const group = String(ledger.group ?? "").toLowerCase();
-    return (
-      group === "customer" ||
-      group === "receivable" ||
-      group === "supplier" ||
-      group === "payable" ||
-      /\b(customer|supplier|vendor|party)\b/.test(name)
-    );
-  };
   const isSystemManaged = (ledger: (typeof ledgerRows)[number]) => {
     const code = ledger.code.trim().toUpperCase();
     const name = ledger.name.trim().toLowerCase();
@@ -439,7 +435,7 @@ function validateManualVoucherLedgers(
     const ledger = byId.get(line.ledgerId);
     if (!ledger) throw new Error("Selected ledger was not found.");
     if (ledger.isBlocked) throw new Error(`Ledger "${ledger.name}" is blocked.`);
-    if (isSystemManaged(ledger)) {
+    if (kind !== "payment" && isSystemManaged(ledger)) {
       throw new Error(
         `Ledger "${ledger.name}" is system-managed and cannot be used in a manual voucher.`,
       );
@@ -450,8 +446,8 @@ function validateManualVoucherLedgers(
     if (debit > 0 && credit > 0) throw new Error("A voucher line cannot have both debit and credit.");
 
     if (kind === "payment") {
-      if (debit > 0 && (ledger.isCashBank || isParty(ledger))) {
-        throw new Error("Payment: debit only expenses, assets, or liabilities except cash/bank and customer/supplier ledgers.");
+      if (debit > 0 && ledger.isCashBank) {
+        throw new Error("Payment: Cash and Bank ledgers cannot be debited.");
       }
       if (credit > 0 && !ledger.isCashBank) {
         throw new Error("Payment: credit only Cash or Bank.");
@@ -468,8 +464,8 @@ function validateManualVoucherLedgers(
         throw new Error("Contra: only Cash or Bank ledgers are allowed.");
       }
     } else if (kind === "journal") {
-      if (ledger.isCashBank || isParty(ledger)) {
-        throw new Error("Journal: Cash, Bank, customer, and supplier ledgers are not allowed.");
+      if (ledger.isCashBank) {
+        throw new Error("Journal: Cash and Bank ledgers are not allowed.");
       }
     }
   }
@@ -2265,6 +2261,7 @@ export async function createPatient(
         stage: "registered",
       })
       .returning();
+    await syncRegisteredPatientLedgers(ownerId, tx);
     return { ...row, registeredAt: toIsoOrNow(row.registeredAt) };
   }, ownerId);
 }
@@ -2306,144 +2303,48 @@ export async function updatePatient(
 export async function deletePatient(ownerId: string, patientId: string) {
   return await runTx(async (tx) => {
     const [patient] = await tx
-      .select()
+      .select({ id: patients.id, fullName: patients.fullName })
       .from(patients)
       .where(and(eq(patients.id, patientId), eq(patients.ownerId, ownerId)))
       .limit(1);
     if (!patient) return null;
 
-    const cleanName = patient.fullName.trim().toLowerCase();
-    const cleanCode = patient.code.trim().toLowerCase();
-
-    const [patientBills, patientReceipts, allProvisions, allSales] = await Promise.all([
-      tx
-        .select({ id: bills.id })
-        .from(bills)
-        .where(and(eq(bills.ownerId, ownerId), eq(bills.patientId, patientId))),
-      tx
-        .select({ id: receipts.id })
-        .from(receipts)
-        .where(and(eq(receipts.ownerId, ownerId), eq(receipts.patientId, patientId))),
-      tx
-        .select({
-          id: provisionBills.id,
-          patientId: provisionBills.patientId,
-          customerCode: provisionBills.customerCode,
-          customerName: provisionBills.customerName,
-        })
-        .from(provisionBills)
-        .where(eq(provisionBills.ownerId, ownerId)),
-      tx
-        .select({
-          id: salesBills.id,
-          provisionBillId: salesBills.provisionBillId,
-          customerName: salesBills.customerName,
-        })
-        .from(salesBills)
-        .where(eq(salesBills.ownerId, ownerId)),
-    ]);
-
-    const matchingProvisionIds = new Set(
-      allProvisions
-        .filter(
-          (p) =>
-            p.patientId === patientId ||
-            (cleanCode && (p.customerCode ?? "").trim().toLowerCase() === cleanCode) ||
-            (cleanName && p.customerName.trim().toLowerCase() === cleanName),
-        )
-        .map((p) => p.id),
+    const matchingPatients = await findPatientsByCustomerName(tx, ownerId, patient.fullName);
+    const customerLedgers = await tx
+      .select({
+        id: ledgers.id,
+        name: ledgers.name,
+        group: ledgers.group,
+        isSystem: ledgers.isSystem,
+      })
+      .from(ledgers)
+      .where(eq(ledgers.ownerId, ownerId));
+    const matchingLedgers = customerLedgers.filter(
+      (ledger) =>
+        !ledger.isSystem &&
+        (ledger.group?.trim().toLowerCase() === "customer" ||
+          /^customer\s*-/i.test(ledger.name)) &&
+        normalizeCustomerIdentity(ledger.name) ===
+          normalizeCustomerIdentity(patient.fullName),
     );
+    const ledgerIds = matchingLedgers.map((ledger) => ledger.id);
 
-    const matchingSaleIds = allSales
-      .filter(
-        (s) =>
-          (s.provisionBillId && matchingProvisionIds.has(s.provisionBillId)) ||
-          (cleanName && s.customerName.trim().toLowerCase() === cleanName),
-      )
-      .map((s) => s.id);
-
-    const provisionIdList = [...matchingProvisionIds];
-
-    for (const r of patientReceipts) {
-      await deleteEntryForWith(tx, ownerId, "receipt", r.id);
-    }
-    for (const b of patientBills) {
-      await deleteEntryForWith(tx, ownerId, "invoice", b.id);
-    }
-    for (const saleId of matchingSaleIds) {
-      await deleteEntryForWith(tx, ownerId, "sale", saleId);
-      await deleteEntryForWith(tx, ownerId, "sale_receipt", saleId);
-    }
-
-    if (matchingSaleIds.length > 0) {
-      await tx
-        .delete(salesItems)
-        .where(and(eq(salesItems.ownerId, ownerId), inArray(salesItems.salesId, matchingSaleIds)));
-      await tx
-        .delete(salesBills)
-        .where(and(eq(salesBills.ownerId, ownerId), inArray(salesBills.id, matchingSaleIds)));
-    }
-    if (provisionIdList.length > 0) {
-      await tx
-        .delete(provisionBillItems)
-        .where(
-          and(
-            eq(provisionBillItems.ownerId, ownerId),
-            inArray(provisionBillItems.provisionBillId, provisionIdList),
-          ),
-        );
-      await tx
-        .delete(provisionBills)
-        .where(
-          and(
-            eq(provisionBills.ownerId, ownerId),
-            inArray(provisionBills.id, provisionIdList),
-          ),
-        );
-    }
-    await tx
-      .delete(opdPatientItems)
-      .where(and(eq(opdPatientItems.ownerId, ownerId), eq(opdPatientItems.patientId, patientId)));
-
-    const [deleted] = await tx
-      .delete(patients)
-      .where(and(eq(patients.id, patientId), eq(patients.ownerId, ownerId)))
-      .returning();
-
-    if (cleanName) {
-      const ownerLedgers = await tx
-        .select({ id: ledgers.id, name: ledgers.name })
-        .from(ledgers)
-        .where(eq(ledgers.ownerId, ownerId));
-
-      const partyLedger = ownerLedgers.find(
-        (l) =>
-          l.name.trim().toLowerCase() === `customer - ${cleanName}` ||
-          l.name.trim().toLowerCase() === cleanName,
+    if (await customerHasHistory(tx, ownerId, patient.fullName, matchingPatients, ledgerIds)) {
+      throw new Error(
+        `Cannot delete "${patient.fullName}" because linked clinical or financial history exists. The customer and ledger were kept to preserve those records.`,
       );
-
-      if (partyLedger) {
-        await deleteEntryForWith(tx, ownerId, "opening", partyLedger.id);
-        const remainingLines = await tx
-          .select({ id: journalLines.id })
-          .from(journalLines)
-          .where(
-            and(
-              eq(journalLines.ownerId, ownerId),
-              eq(journalLines.ledgerId, partyLedger.id),
-            ),
-          )
-          .limit(1);
-
-        if (remainingLines.length === 0) {
-          await tx
-            .delete(ledgers)
-            .where(and(eq(ledgers.id, partyLedger.id), eq(ledgers.ownerId, ownerId)));
-        }
-      }
     }
 
-    return deleted ?? null;
+    if (ledgerIds.length > 0) {
+      await tx.delete(ledgers).where(and(eq(ledgers.ownerId, ownerId), inArray(ledgers.id, ledgerIds)));
+    }
+    if (matchingPatients.length > 0) {
+      await tx
+        .delete(patients)
+        .where(and(eq(patients.ownerId, ownerId), inArray(patients.id, matchingPatients.map((p) => p.id))));
+    }
+
+    return patient;
   }, ownerId);
 }
 
