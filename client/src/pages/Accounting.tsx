@@ -2989,6 +2989,13 @@ function BalanceSheetTab({
     const stockLedgers = balances.filter((b) => isClosingOrStockLedger(b));
     const resolvedClosingStock = roundMoney(Number(closingStockBalance ?? 0));
     const primaryStockLedger = stockLedgers[0] ?? null;
+    const receivableLedgers = assetLedgers.filter((b) => isReceivableLedger(b));
+    const hasReceivableLedgerActivity = receivableLedgers.some(
+      (b) => Number(b.activityCount ?? (hasNonZeroBalance(b.balance) ? 1 : 0)) > 0,
+    );
+    const resolvedReceivable = hasReceivableLedgerActivity
+      ? roundMoney(receivableLedgers.reduce((sum, b) => sum + Number(b.balance ?? 0), 0))
+      : roundMoney(Number(receivableBalance ?? 0));
 
     const otherAssetLedgers = assetLedgers.filter(
       (b) =>
@@ -3003,7 +3010,7 @@ function BalanceSheetTab({
 
     const totalAssets = roundMoney(
       Number(cashBankBalance ?? 0) +
-        Number(receivableBalance ?? 0) +
+        resolvedReceivable +
         resolvedClosingStock +
         otherAssetsSum,
     );
@@ -3026,7 +3033,7 @@ function BalanceSheetTab({
 
     return {
       cashBankBalance: roundMoney(cashBankBalance),
-      receivableBalance: roundMoney(receivableBalance),
+      receivableBalance: resolvedReceivable,
       closingStock: resolvedClosingStock,
       closingStockQty: Number(closingStockQty ?? 0),
       primaryStockLedger,
@@ -3140,8 +3147,8 @@ function BalanceSheetTab({
             {hasNonZeroBalance(sheet.receivableBalance) && (
               <li className="flex items-center justify-between gap-3 py-1">
                 <div>
-                  <p className="text-xs font-semibold">Accounts Receivable</p>
-                  <p className="text-[0.62rem] leading-4 text-muted-foreground">Clinic &amp; sales customer dues</p>
+                  <p className="text-xs font-semibold">Net Accounts Receivable</p>
+                  <p className="text-[0.62rem] leading-4 text-muted-foreground">Net patient &amp; customer ledger balance</p>
                 </div>
                 <span className="text-xs font-bold tabular-nums text-amber-700">
                   {money(sheet.receivableBalance, currency)}

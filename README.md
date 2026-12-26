@@ -51,6 +51,18 @@ sales, purchase, accounting, and fiscal-year management.
    pnpm dev
    ```
 
+## Start automatically on Windows
+
+Run this once from the repository to add the app to your Windows Startup folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install-startup.ps1
+```
+
+At sign-in, the app starts in the background and opens in a new Chrome window.
+The startup launcher expects dependencies and `.env` to be configured as above.
+Startup logs are written under `%LOCALAPPDATA%\PhysioClinicManager`.
+
 ## Owner password recovery
 
 Forgot-password codes are sent through Resend. Create a Resend API key and

@@ -31,6 +31,7 @@ export default defineConfig({
   root: path.resolve(import.meta.dirname, "client"),
   server: {
     port: WEB_PORT,
+    strictPort: true,
     host: true,
     allowedHosts: [
       ".preview.teamily.run",
