@@ -38,7 +38,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
 import { ErrorState, SkeletonList } from "@/components/clinic/ui";
-import { todayISO, formatNepaliDate } from "@shared/clinic";
+import { todayISO, formatNepaliDate, bsToAd } from "@shared/clinic";
 
 type DraftLine = {
   itemId: string;
@@ -294,39 +294,6 @@ function parseBsDateString(
   return { year: 2083, month: 8, day: 28 };
 }
 
-function approximateBsToAdIso(bsYear: number, bsMonth: number, bsDay: number): string {
-  const approxYear = bsYear - (bsMonth >= 4 ? 57 : 56);
-  const approxMonth = ((bsMonth + 7) % 12) + 1;
-  const anchor = new Date(approxYear, approxMonth - 1, Math.min(28, bsDay));
-
-  const targetDay = String(bsDay);
-  const targetMonthName = BS_MONTH_NAMES[Math.min(11, Math.max(0, bsMonth - 1))].toLowerCase();
-  const targetYearStr = String(bsYear);
-  const dayRegex = new RegExp(`\\b0?${targetDay}\\b`);
-
-  for (let offset = -60; offset <= 60; offset++) {
-    const d = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() + offset);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
-    const iso = `${y}-${m}-${day}`;
-    const label = formatNepaliDate(iso, { withBsSuffix: false }).toLowerCase();
-
-    if (
-      label.includes(targetYearStr) &&
-      label.includes(targetMonthName) &&
-      dayRegex.test(label)
-    ) {
-      return iso;
-    }
-  }
-
-  const y = anchor.getFullYear();
-  const m = String(anchor.getMonth() + 1).padStart(2, "0");
-  const day = String(anchor.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
 function BsDateInput({
   valueIso,
   onChangeIso,
@@ -359,8 +326,8 @@ function BsDateInput({
       dayNum >= 1 &&
       dayNum <= 32
     ) {
-      const nextIso = approximateBsToAdIso(yearNum, nextMonth, dayNum);
-      if (nextIso !== valueIso) {
+      const nextIso = bsToAd(yearNum, nextMonth, dayNum);
+      if (nextIso && nextIso !== valueIso) {
         onChangeIso(nextIso);
       }
     }

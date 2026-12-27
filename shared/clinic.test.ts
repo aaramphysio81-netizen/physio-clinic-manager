@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { billStatus, billingDays, calcBill, dueOf, money, round2 } from "./clinic";
+import { adToBs, billStatus, billingDays, bsToAd, calcBill, dueOf, money, round2 } from "./clinic";
 
 // The money math is the part a clinic cannot get wrong: a bill that disagrees
 // with the dashboard, or a day count that is off by one, is a real dispute at
@@ -127,6 +127,15 @@ describe("billStatus", () => {
   });
   it("treats a zero-total bill as paid", () => {
     expect(billStatus(0, 0)).toBe("paid");
+  });
+});
+
+describe("BS date conversion", () => {
+  it("preserves the selected BS month and year when converting to AD", () => {
+    for (const month of [1, 4, 8, 12]) {
+      const adDate = bsToAd(2083, month, 15);
+      expect(adDate ? adToBs(adDate) : null).toMatchObject({ year: 2083, month, day: 15 });
+    }
   });
 });
 
