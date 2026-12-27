@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { normalizeCustomerIdentity, uniqueCustomerNames } from "./accounting";
+import {
+  allocateOldestReceivables,
+  normalizeCustomerIdentity,
+  uniqueCustomerNames,
+} from "./accounting";
 
 describe("customer identity names", () => {
   it("normalizes customer ledger prefixes and spacing", () => {
@@ -10,5 +14,32 @@ describe("customer identity names", () => {
     expect(
       uniqueCustomerNames(["Jane Doe", "Customer - jane doe", "  JANE   DOE ", "Alex Smith"]),
     ).toEqual(["alex smith", "jane doe"]);
+  });
+});
+
+describe("oldest-first receivable allocation", () => {
+  it("applies a partial payment to the oldest dues first across clinic and sales bills", () => {
+    const result = allocateOldestReceivables(120, [
+      { kind: "sales", id: "sale-1", date: "2026-02-01", due: 50 },
+      { kind: "clinic", id: "clinic-1", date: "2026-01-01", due: 100 },
+    ]);
+
+    expect(result).toEqual({
+      totalDue: 150,
+      allocations: [
+        { kind: "clinic", id: "clinic-1", amount: 100 },
+        { kind: "sales", id: "sale-1", amount: 20 },
+      ],
+      remaining: 0,
+    });
+  });
+
+  it("reports any amount above the available balance as unapplied", () => {
+    const result = allocateOldestReceivables(120, [
+      { kind: "sales", id: "sale-1", date: "2026-02-01", due: 50 },
+    ]);
+
+    expect(result.totalDue).toBe(50);
+    expect(result.remaining).toBe(70);
   });
 });

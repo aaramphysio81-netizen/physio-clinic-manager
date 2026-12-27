@@ -40,6 +40,7 @@ import {
   type Stage,
 } from "../shared/clinic";
 import {
+  allocateOldestReceivables,
   EXPENSE_CODE,
   normalizeCustomerIdentity,
   PURCHASE_CODE,
@@ -66,6 +67,7 @@ import {
   postReceipt,
   postSale,
   postSalesReturn,
+  recordSalePayment,
   settleLiability,
   setLedgerBlocked,
   syncRegisteredPatientLedgers,
@@ -3646,13 +3648,14 @@ export async function addReceipt(
     notes?: string | null;
     receivedAt?: string;
   },
+  tx?: DbExecutor,
 ) {
   const receiptAmount = round2(Number(input.amount) || 0);
   if (receiptAmount <= 0) {
     throw new Error("Receipt amount must be greater than zero.");
   }
 
-  return await runTx(async (tx) => {
+  const addReceiptInTransaction = async (tx: DbExecutor) => {
     const [bill] = await tx
       .select()
       .from(bills)
@@ -3711,6 +3714,150 @@ export async function addReceipt(
     );
 
     return row;
+  };
+
+  return tx
+    ? await addReceiptInTransaction(tx)
+    : await runTx(addReceiptInTransaction, ownerId);
+}
+
+export async function recordCustomerReceivableReceipt(
+  ownerId: string,
+  input: {
+    customerName: string;
+    customerPhone?: string | null;
+    patientId?: string | null;
+    amount: number;
+    account: "cash" | "bank";
+    paidAt: string;
+    notes?: string | null;
+  },
+) {
+  const receiptAmount = round2(Number(input.amount) || 0);
+  if (receiptAmount <= 0) {
+    throw new Error("Receipt amount must be greater than zero.");
+  }
+
+  const customerName = input.customerName.trim();
+  if (!customerName) {
+    throw new Error("Customer name is required.");
+  }
+
+  return await runTx(async (tx) => {
+    const clinicBills = input.patientId
+      ? await tx
+          .select()
+          .from(bills)
+          .where(and(eq(bills.ownerId, ownerId), eq(bills.patientId, input.patientId)))
+          .for("update")
+      : [];
+    const clinicBillIds = clinicBills.map((bill) => bill.id);
+    const clinicReceipts =
+      clinicBillIds.length > 0
+        ? await tx
+            .select({ billId: receipts.billId, amount: receipts.amount })
+            .from(receipts)
+            .where(
+              and(
+                eq(receipts.ownerId, ownerId),
+                inArray(receipts.billId, clinicBillIds),
+              ),
+            )
+        : [];
+    const paidByClinicBill = new Map<string, number>();
+    for (const receipt of clinicReceipts) {
+      if (!receipt.billId) continue;
+      paidByClinicBill.set(
+        receipt.billId,
+        round2((paidByClinicBill.get(receipt.billId) ?? 0) + num(receipt.amount)),
+      );
+    }
+
+    const saleMatchConditions = [
+      sql`lower(trim(${salesBills.customerName})) = ${customerName.toLowerCase()}`,
+    ];
+    const customerPhone = input.customerPhone?.trim().toLowerCase();
+    if (customerPhone) {
+      saleMatchConditions.push(
+        sql`lower(trim(coalesce(${salesBills.customerPhone}, ''))) = ${customerPhone}`,
+      );
+    }
+    const saleMatch = or(...saleMatchConditions);
+    if (!saleMatch) {
+      throw new Error("Could not identify customer sales bills.");
+    }
+    const customerSales = await tx
+      .select()
+      .from(salesBills)
+      .where(and(eq(salesBills.ownerId, ownerId), saleMatch))
+      .for("update");
+
+    const allocations: {
+      kind: "clinic" | "sales";
+      id: string;
+      date: Date | string;
+      due: number;
+    }[] = [];
+    for (const bill of clinicBills) {
+      const due = dueOf(num(bill.total), paidByClinicBill.get(bill.id) ?? 0);
+      if (due > 0.005) {
+        allocations.push({ kind: "clinic", id: bill.id, date: bill.issuedAt, due });
+      }
+    }
+    for (const sale of customerSales) {
+      const due = dueOf(num(sale.total), num(sale.paidAmount));
+      if (due > 0.005) {
+        allocations.push({ kind: "sales", id: sale.id, date: sale.soldAt, due });
+      }
+    }
+
+    const allocationPlan = allocateOldestReceivables(receiptAmount, allocations);
+    if (allocationPlan.totalDue <= 0) {
+      throw new Error("This customer has no remaining due.");
+    }
+    if (allocationPlan.remaining > 0.005) {
+      throw new Error(
+        `Receipt amount (${receiptAmount}) exceeds outstanding due (${allocationPlan.totalDue}).`,
+      );
+    }
+
+    const applied: { kind: "clinic" | "sales"; id: string; amount: number }[] = [];
+    for (const allocation of allocationPlan.allocations) {
+      const { kind, id, amount } = allocation;
+
+      if (kind === "clinic") {
+        const row = await addReceipt(
+          ownerId,
+          {
+            billId: id,
+            amount,
+            method: input.account,
+            notes: input.notes,
+            receivedAt: input.paidAt,
+          },
+          tx,
+        );
+        if (!row) {
+          throw new Error("Clinic bill not found while applying receipt.");
+        }
+      } else {
+        await recordSalePayment(
+          ownerId,
+          {
+            salesId: id,
+            amount,
+            method: input.account,
+            paidAt: input.paidAt,
+            notes: input.notes,
+          },
+          tx,
+        );
+      }
+
+      applied.push({ kind, id, amount });
+    }
+
+    return { amount: receiptAmount, allocations: applied };
   }, ownerId);
 }
 

@@ -50,6 +50,7 @@ vi.mock("./db", () => ({
   deletePurchaseReturn: vi.fn(),
   deleteSalesBill: vi.fn(),
   deleteSalesReturn: vi.fn(),
+  recordCustomerReceivableReceipt: vi.fn(),
   updateLedger: vi.fn(),
 }));
 
@@ -63,6 +64,7 @@ const {
   deleteSalesBill,
   deleteSalesReturn,
   listSalesReturns,
+  recordCustomerReceivableReceipt,
   updateLedger,
 } = await import("./db");
 const { storageDeleteOwned, StorageError } = await import("./_core/storage");
@@ -436,6 +438,64 @@ describe("accounting.updateLedger", () => {
 
     expect(result).toEqual({ id: ledgerId, ...changes });
     expect(updateLedger).toHaveBeenCalledWith("clinic-owner", ledgerId, changes);
+  });
+});
+
+describe("accounting.recordReceipt", () => {
+  it("records an owner-scoped customer receipt", async () => {
+    const input = {
+      customerName: "Test customer",
+      customerPhone: "9800000000",
+      patientId: "11111111-1111-4111-8111-111111111111",
+      amount: 2600,
+      account: "cash" as const,
+      paidAt: "2026-12-27",
+      notes: "Settlement",
+      idempotencyKey: "receipt-test-1",
+    };
+    const result = {
+      amount: 2600,
+      allocations: [{ kind: "clinic" as const, id: "bill-1", amount: 2600 }],
+    };
+    vi.mocked(recordCustomerReceivableReceipt).mockResolvedValueOnce(result);
+    const caller = makeCaller({
+      c: {} as never,
+      db: {} as never,
+      user: { id: "clinic-owner", role: "owner" } as never,
+    });
+
+    await expect(caller.accounting.recordReceipt(input)).resolves.toEqual(result);
+    expect(recordCustomerReceivableReceipt).toHaveBeenCalledWith("clinic-owner", {
+      customerName: input.customerName,
+      customerPhone: input.customerPhone,
+      patientId: input.patientId,
+      amount: input.amount,
+      account: input.account,
+      paidAt: input.paidAt,
+      notes: input.notes,
+    });
+  });
+
+  it("rejects a zero receipt before writing it", async () => {
+    vi.mocked(recordCustomerReceivableReceipt).mockClear();
+    const caller = makeCaller({
+      c: {} as never,
+      db: {} as never,
+      user: { id: "clinic-owner", role: "owner" } as never,
+    });
+    const error = await caller.accounting
+      .recordReceipt({
+        customerName: "Test customer",
+        amount: 0,
+        account: "cash",
+        paidAt: "2026-12-27",
+        idempotencyKey: "receipt-test-2",
+      })
+      .catch((e) => e);
+
+    expect(error).toBeInstanceOf(TRPCError);
+    expect((error as TRPCError).code).toBe("BAD_REQUEST");
+    expect(recordCustomerReceivableReceipt).not.toHaveBeenCalled();
   });
 });
 

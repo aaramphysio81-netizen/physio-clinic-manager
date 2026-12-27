@@ -715,7 +715,7 @@ export default function SalesPurchase({
     return buildChronologicalVoucherMap(rows, "PRV");
   }, [provisionsQuery.data]);
 
-  // ── Sale / Provision bill state (always uses today's date) ───────────────
+  // ── Sale / Provision bill state ────────────────────────────────────────────
   const [selectedPatientId, setSelectedPatientId] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
@@ -2948,9 +2948,6 @@ export default function SalesPurchase({
       return null;
     }
     const todayDate = todayISO();
-    if (!editingProvId) {
-      setSoldAt(todayDate);
-    }
     return {
       validLines: validLines.map((l) => ({
         itemId: l.itemId,
@@ -2974,7 +2971,7 @@ export default function SalesPurchase({
     createSaleMutation.mutate({
       customerName: customerName.trim(),
       customerPhone: customerPhone || null,
-      soldAt: draft.todayDate,
+      soldAt: soldAt || draft.todayDate,
       paymentMethod: salePaymentMethod,
       paidAmount: salePaidInput.trim() !== "" ? Number(salePaidInput) : undefined,
       discount: Number(saleDiscount) || 0,
@@ -3026,7 +3023,7 @@ export default function SalesPurchase({
       customerCode: selectedPatient?.code ?? null,
       customerName: customerName.trim(),
       customerPhone: customerPhone || null,
-      provisionedAt: draft.todayDate,
+      provisionedAt: soldAt || draft.todayDate,
       paymentMethod: salePaymentMethod,
       paidAmount: salePaidInput.trim() !== "" ? Number(salePaidInput) : undefined,
       discount: Number(saleDiscount) || 0,
@@ -3907,6 +3904,11 @@ export default function SalesPurchase({
                     </div>
                   </div>
 
+                  <div className="space-y-0.5">
+                    <Label className="text-[11px]">Sale Date (BS)</Label>
+                    <BsDateInput valueIso={soldAt} onChangeIso={setSoldAt} />
+                  </div>
+
                   {selectedPatientDueSummary && selectedPatientDueSummary.totalDue > 0 && (
                     <div className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-900 dark:text-amber-200">
                       Existing Receivable — Clinic Due:{" "}
@@ -3921,12 +3923,6 @@ export default function SalesPurchase({
                     <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Label className="text-[11px]">Items Sold</Label>
-                        <span className="rounded bg-secondary/70 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                          Date:{" "}
-                          <strong className="text-foreground">
-                            {formatNepaliDate(soldAt, { withBsSuffix: true })}
-                          </strong>
-                        </span>
                       </div>
                       <Button
                         type="button"

@@ -3691,6 +3691,41 @@ const accountingRouter = router({
       }
     }),
 
+  recordReceipt: activeMemberProcedure
+    .input(
+      z.object({
+        customerName: z.string().trim().min(1).max(140),
+        customerPhone: z.string().trim().max(30).nullable().optional(),
+        patientId: z.uuid().nullable().optional(),
+        amount: positiveMoney,
+        account: z.enum(["cash", "bank"]),
+        paidAt: isoDate,
+        notes: z.string().trim().max(500).nullable().optional(),
+        idempotencyKey: idempotencyKeySchema,
+      }),
+    )
+    .mutation(async ({ ctx, input }) =>
+      await runIdempotent(
+        `accounting.recordReceipt:${ctx.clinicOwnerId}:${input.customerName}`,
+        input.idempotencyKey,
+        async () => {
+          try {
+            return await q.recordCustomerReceivableReceipt(ctx.clinicOwnerId, {
+              customerName: input.customerName,
+              customerPhone: input.customerPhone,
+              patientId: input.patientId,
+              amount: roundMoney(input.amount),
+              account: input.account,
+              paidAt: input.paidAt,
+              notes: input.notes ?? null,
+            });
+          } catch (e) {
+            throw mapMutationError(e, "Could not record customer receipt.");
+          }
+        },
+      ),
+    ),
+
   updateManualVoucher: accountingEditorProcedure
     .input(
       z.object({

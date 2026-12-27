@@ -1545,6 +1545,7 @@ __export(db_exports, {
   listTradeItems: () => listTradeItems,
   listUnbilledOpdItems: () => listUnbilledOpdItems,
   previewFiscalYearRollover: () => previewFiscalYearRollover,
+  recordCustomerReceivableReceipt: () => recordCustomerReceivableReceipt,
   removeAllExpenses: () => removeAllExpenses,
   removeExpense: () => removeExpense,
   removeOpdPatientItem: () => removeOpdPatientItem,
@@ -1715,6 +1716,26 @@ function uniqueCustomerNames(names) {
 function round22(n) {
   if (!Number.isFinite(n)) return 0;
   return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+function allocateOldestReceivables(amount, candidates) {
+  const timestamp2 = (value) => {
+    const parsed = value instanceof Date ? value.getTime() : new Date(value).getTime();
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const ordered = [...candidates].filter((candidate) => Number.isFinite(candidate.due) && candidate.due > 5e-3).sort(
+    (a, b) => timestamp2(a.date) - timestamp2(b.date) || a.id.localeCompare(b.id)
+  );
+  const totalDue = round22(ordered.reduce((total, candidate) => total + candidate.due, 0));
+  let remaining = round22(Math.max(0, amount));
+  const allocations = [];
+  for (const candidate of ordered) {
+    if (remaining <= 5e-3) break;
+    const applied = round22(Math.min(remaining, candidate.due));
+    if (applied <= 0) continue;
+    allocations.push({ kind: candidate.kind, id: candidate.id, amount: applied });
+    remaining = round22(remaining - applied);
+  }
+  return { totalDue, allocations, remaining };
 }
 function isDebitNormal(type) {
   const normalized = (type ?? "").trim().toLowerCase();
@@ -6429,15 +6450,15 @@ async function deleteClinicBill(ownerId, billId) {
     return deleted ?? null;
   }, ownerId);
 }
-async function addReceipt(ownerId, input) {
+async function addReceipt(ownerId, input, tx) {
   const receiptAmount = round2(Number(input.amount) || 0);
   if (receiptAmount <= 0) {
     throw new Error("Receipt amount must be greater than zero.");
   }
-  return await runTx(async (tx) => {
-    const [bill] = await tx.select().from(bills).where(and5(eq7(bills.id, input.billId), eq7(bills.ownerId, ownerId))).for("update").limit(1);
+  const addReceiptInTransaction = async (tx2) => {
+    const [bill] = await tx2.select().from(bills).where(and5(eq7(bills.id, input.billId), eq7(bills.ownerId, ownerId))).for("update").limit(1);
     if (!bill) return null;
-    const existingBillReceipts = await tx.select({ amount: receipts.amount }).from(receipts).where(and5(eq7(receipts.billId, bill.id), eq7(receipts.ownerId, ownerId)));
+    const existingBillReceipts = await tx2.select({ amount: receipts.amount }).from(receipts).where(and5(eq7(receipts.billId, bill.id), eq7(receipts.ownerId, ownerId)));
     const totalBill = round2(num2(bill.total));
     const currentPaid = round2(existingBillReceipts.reduce((s, r) => s + num2(r.amount), 0));
     const remainingDue = dueOf(totalBill, currentPaid);
@@ -6447,7 +6468,7 @@ async function addReceipt(ownerId, input) {
     if (receiptAmount > remainingDue + 5e-3) {
       throw new Error(`Receipt amount (${receiptAmount}) exceeds remaining due (${remainingDue}).`);
     }
-    const [row] = await tx.insert(receipts).values({
+    const [row] = await tx2.insert(receipts).values({
       ownerId,
       billId: bill.id,
       patientId: bill.patientId,
@@ -6458,7 +6479,7 @@ async function addReceipt(ownerId, input) {
       notes: input.notes ?? null,
       receivedAt: input.receivedAt ? new Date(input.receivedAt) : /* @__PURE__ */ new Date()
     }).returning();
-    const [p] = await tx.select({ fullName: patients.fullName }).from(patients).where(and5(eq7(patients.id, bill.patientId), eq7(patients.ownerId, ownerId))).limit(1);
+    const [p] = await tx2.select({ fullName: patients.fullName }).from(patients).where(and5(eq7(patients.id, bill.patientId), eq7(patients.ownerId, ownerId))).limit(1);
     await postReceipt(
       ownerId,
       {
@@ -6469,9 +6490,108 @@ async function addReceipt(ownerId, input) {
         patientName: p?.fullName ?? "Patient",
         receivedAt: toIsoOrNow(row.receivedAt)
       },
-      tx
+      tx2
     );
     return row;
+  };
+  return tx ? await addReceiptInTransaction(tx) : await runTx(addReceiptInTransaction, ownerId);
+}
+async function recordCustomerReceivableReceipt(ownerId, input) {
+  const receiptAmount = round2(Number(input.amount) || 0);
+  if (receiptAmount <= 0) {
+    throw new Error("Receipt amount must be greater than zero.");
+  }
+  const customerName = input.customerName.trim();
+  if (!customerName) {
+    throw new Error("Customer name is required.");
+  }
+  return await runTx(async (tx) => {
+    const clinicBills = input.patientId ? await tx.select().from(bills).where(and5(eq7(bills.ownerId, ownerId), eq7(bills.patientId, input.patientId))).for("update") : [];
+    const clinicBillIds = clinicBills.map((bill) => bill.id);
+    const clinicReceipts = clinicBillIds.length > 0 ? await tx.select({ billId: receipts.billId, amount: receipts.amount }).from(receipts).where(
+      and5(
+        eq7(receipts.ownerId, ownerId),
+        inArray3(receipts.billId, clinicBillIds)
+      )
+    ) : [];
+    const paidByClinicBill = /* @__PURE__ */ new Map();
+    for (const receipt of clinicReceipts) {
+      if (!receipt.billId) continue;
+      paidByClinicBill.set(
+        receipt.billId,
+        round2((paidByClinicBill.get(receipt.billId) ?? 0) + num2(receipt.amount))
+      );
+    }
+    const saleMatchConditions = [
+      sql4`lower(trim(${salesBills.customerName})) = ${customerName.toLowerCase()}`
+    ];
+    const customerPhone = input.customerPhone?.trim().toLowerCase();
+    if (customerPhone) {
+      saleMatchConditions.push(
+        sql4`lower(trim(coalesce(${salesBills.customerPhone}, ''))) = ${customerPhone}`
+      );
+    }
+    const saleMatch = or2(...saleMatchConditions);
+    if (!saleMatch) {
+      throw new Error("Could not identify customer sales bills.");
+    }
+    const customerSales = await tx.select().from(salesBills).where(and5(eq7(salesBills.ownerId, ownerId), saleMatch)).for("update");
+    const allocations = [];
+    for (const bill of clinicBills) {
+      const due = dueOf(num2(bill.total), paidByClinicBill.get(bill.id) ?? 0);
+      if (due > 5e-3) {
+        allocations.push({ kind: "clinic", id: bill.id, date: bill.issuedAt, due });
+      }
+    }
+    for (const sale of customerSales) {
+      const due = dueOf(num2(sale.total), num2(sale.paidAmount));
+      if (due > 5e-3) {
+        allocations.push({ kind: "sales", id: sale.id, date: sale.soldAt, due });
+      }
+    }
+    const allocationPlan = allocateOldestReceivables(receiptAmount, allocations);
+    if (allocationPlan.totalDue <= 0) {
+      throw new Error("This customer has no remaining due.");
+    }
+    if (allocationPlan.remaining > 5e-3) {
+      throw new Error(
+        `Receipt amount (${receiptAmount}) exceeds outstanding due (${allocationPlan.totalDue}).`
+      );
+    }
+    const applied = [];
+    for (const allocation of allocationPlan.allocations) {
+      const { kind, id, amount } = allocation;
+      if (kind === "clinic") {
+        const row = await addReceipt(
+          ownerId,
+          {
+            billId: id,
+            amount,
+            method: input.account,
+            notes: input.notes,
+            receivedAt: input.paidAt
+          },
+          tx
+        );
+        if (!row) {
+          throw new Error("Clinic bill not found while applying receipt.");
+        }
+      } else {
+        await recordSalePayment(
+          ownerId,
+          {
+            salesId: id,
+            amount,
+            method: input.account,
+            paidAt: input.paidAt,
+            notes: input.notes
+          },
+          tx
+        );
+      }
+      applied.push({ kind, id, amount });
+    }
+    return { amount: receiptAmount, allocations: applied };
   }, ownerId);
 }
 async function addAdvanceReceipt(ownerId, input) {
@@ -11591,6 +11711,38 @@ var accountingRouter = router({
       throw mapMutationError(e, "Could not create manual voucher.");
     }
   }),
+  recordReceipt: activeMemberProcedure.input(
+    z.object({
+      customerName: z.string().trim().min(1).max(140),
+      customerPhone: z.string().trim().max(30).nullable().optional(),
+      patientId: z.uuid().nullable().optional(),
+      amount: positiveMoney,
+      account: z.enum(["cash", "bank"]),
+      paidAt: isoDate,
+      notes: z.string().trim().max(500).nullable().optional(),
+      idempotencyKey: idempotencyKeySchema
+    })
+  ).mutation(
+    async ({ ctx, input }) => await runIdempotent(
+      `accounting.recordReceipt:${ctx.clinicOwnerId}:${input.customerName}`,
+      input.idempotencyKey,
+      async () => {
+        try {
+          return await recordCustomerReceivableReceipt(ctx.clinicOwnerId, {
+            customerName: input.customerName,
+            customerPhone: input.customerPhone,
+            patientId: input.patientId,
+            amount: roundMoney(input.amount),
+            account: input.account,
+            paidAt: input.paidAt,
+            notes: input.notes ?? null
+          });
+        } catch (e) {
+          throw mapMutationError(e, "Could not record customer receipt.");
+        }
+      }
+    )
+  ),
   updateManualVoucher: accountingEditorProcedure.input(
     z.object({
       id: z.uuid(),

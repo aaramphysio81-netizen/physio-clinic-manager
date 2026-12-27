@@ -42,6 +42,43 @@ function round2(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
+export function allocateOldestReceivables(
+  amount: number,
+  candidates: readonly {
+    kind: "clinic" | "sales";
+    id: string;
+    date: Date | string;
+    due: number;
+  }[],
+) {
+  const timestamp = (value: Date | string) => {
+    const parsed = value instanceof Date ? value.getTime() : new Date(value).getTime();
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const ordered = [...candidates]
+    .filter((candidate) => Number.isFinite(candidate.due) && candidate.due > 0.005)
+    .sort(
+      (a, b) => timestamp(a.date) - timestamp(b.date) || a.id.localeCompare(b.id),
+    );
+  const totalDue = round2(ordered.reduce((total, candidate) => total + candidate.due, 0));
+  let remaining = round2(Math.max(0, amount));
+  const allocations: {
+    kind: "clinic" | "sales";
+    id: string;
+    amount: number;
+  }[] = [];
+
+  for (const candidate of ordered) {
+    if (remaining <= 0.005) break;
+    const applied = round2(Math.min(remaining, candidate.due));
+    if (applied <= 0) continue;
+    allocations.push({ kind: candidate.kind, id: candidate.id, amount: applied });
+    remaining = round2(remaining - applied);
+  }
+
+  return { totalDue, allocations, remaining };
+}
+
 export function formatLedgerTypeLabel(type: string): string {
   const normalized = (type ?? "").trim().toLowerCase() as StandardLedgerType;
   if (normalized in LEDGER_TYPE_LABEL) {

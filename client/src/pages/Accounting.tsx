@@ -2812,29 +2812,7 @@ function RecordReceivableReceiptDialog({
   const [notes, setNotes] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  const accountingRouter = trpc.accounting as unknown as {
-    recordReceipt?: {
-      useMutation: (opts: {
-        onSuccess: (
-          _res: unknown,
-          vars: { amount: number; account: "cash" | "bank"; paidAt: string; notes: string | null },
-        ) => void;
-        onError: (e: { message: string }) => void;
-      }) => {
-        isPending: boolean;
-        mutate: (input: {
-          customerName: string;
-          patientId?: string | null;
-          amount: number;
-          account: "cash" | "bank";
-          paidAt: string;
-          notes: string | null;
-        }) => void;
-      };
-    };
-  };
-
-  const recordReceipt = accountingRouter.recordReceipt?.useMutation?.({
+  const recordReceipt = trpc.accounting.recordReceipt.useMutation({
     onSuccess: (_res, variables) => {
       const voucher: PrintableVoucher = {
         voucherType: "Receipt Voucher (Customer Receivable)",
@@ -2868,17 +2846,15 @@ function RecordReceivableReceiptDialog({
       setError("Enter a receipt amount greater than zero.");
       return;
     }
-    if (!recordReceipt) {
-      setError("Receipt mutation is not configured on trpc.accounting.recordReceipt.");
-      return;
-    }
     recordReceipt.mutate({
       customerName: customer.customerName,
+      customerPhone: customer.customerPhone,
       patientId: customer.patientId,
       amount: n,
       account,
       paidAt: paidAt || todayISO(),
       notes: notes.trim() || null,
+      idempotencyKey: crypto.randomUUID(),
     });
   }
 
@@ -2890,11 +2866,11 @@ function RecordReceivableReceiptDialog({
       description={`Outstanding due: ${money(customer.totalDue, currency)} (Clinic ${money(customer.clinicDue, currency)} + Sales ${money(customer.salesDue, currency)})`}
       footer={
         <div className="flex gap-2">
-          <Button variant="ghost" className="flex-1" onClick={onClose} disabled={recordReceipt?.isPending}>
+          <Button variant="ghost" className="flex-1" onClick={onClose} disabled={recordReceipt.isPending}>
             Cancel
           </Button>
-          <Button className="flex-[1.5]" disabled={recordReceipt?.isPending} onClick={handleSubmit}>
-            {recordReceipt?.isPending ? <Loader2 className="size-4 animate-spin" /> : <Printer className="size-4" />}
+          <Button className="flex-[1.5]" disabled={recordReceipt.isPending} onClick={handleSubmit}>
+            {recordReceipt.isPending ? <Loader2 className="size-4 animate-spin" /> : <Printer className="size-4" />}
             Save & Print
           </Button>
         </div>
