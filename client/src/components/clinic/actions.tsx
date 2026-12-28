@@ -42,18 +42,40 @@ export function NepaliDateInput({
   min,
   max,
   className,
+  allowEmpty = false,
+  ariaLabel = "Nepali date",
 }: {
   value: string;
   onChange: (adIso: string) => void;
   min?: string;
   max?: string;
   className?: string;
+  allowEmpty?: boolean;
+  ariaLabel?: string;
 }) {
   const fallbackBs = adToBs(todayISO()) ?? { year: 2083, month: 8, day: 20 };
   const currentBs = (value ? adToBs(value) : null) ?? fallbackBs;
   const monthDays = BS_MONTH_DAYS[currentBs.year]?.[currentBs.month - 1] ?? 30;
+  const isEmpty = allowEmpty && !value;
+  const [draftBs, setDraftBs] = useState({ year: "", month: "", day: "" });
+
+  useEffect(() => {
+    if (isEmpty) {
+      setDraftBs({ year: "", month: "", day: "" });
+    }
+  }, [isEmpty]);
 
   function commit(year: number, month: number, day: number) {
+    if (
+      !Number.isInteger(year) ||
+      !Number.isInteger(month) ||
+      month < 1 ||
+      month > 12 ||
+      !Number.isInteger(day) ||
+      day < 1
+    ) {
+      return;
+    }
     const maxForMonth = BS_MONTH_DAYS[year]?.[month - 1] ?? 30;
     const safeDay = Math.min(Math.max(1, day), maxForMonth);
     let ad = bsToAd(year, month, safeDay);
@@ -63,14 +85,33 @@ export function NepaliDateInput({
     onChange(ad);
   }
 
+  function updateEmptyDate(part: "year" | "month" | "day", nextValue: string) {
+    const next = { ...draftBs, [part]: nextValue };
+    setDraftBs(next);
+    if (next.year && next.month && next.day) {
+      commit(Number(next.year), Number(next.month), Number(next.day));
+    }
+  }
+
+  const emptyDateMonthDays =
+    draftBs.year && draftBs.month
+      ? BS_MONTH_DAYS[Number(draftBs.year)]?.[Number(draftBs.month) - 1] ?? 30
+      : 32;
+  const displayedMonthDays = isEmpty ? emptyDateMonthDays : monthDays;
+
   return (
     <div className={cn("grid grid-cols-12 gap-1.5", className)}>
       <select
-        aria-label="Nepali Year (BS)"
-        value={currentBs.year}
-        onChange={(e) => commit(Number(e.target.value), currentBs.month, currentBs.day)}
+        aria-label={`${ariaLabel} year (BS)`}
+        value={isEmpty ? draftBs.year : currentBs.year}
+        onChange={(e) =>
+          isEmpty
+            ? updateEmptyDate("year", e.target.value)
+            : commit(Number(e.target.value), currentBs.month, currentBs.day)
+        }
         className="col-span-4 h-9 rounded-md border bg-background px-2 text-xs font-medium"
       >
+        {isEmpty && <option value="">Year</option>}
         {BS_YEARS.map((y) => (
           <option key={y} value={y}>
             {y} BS
@@ -79,11 +120,16 @@ export function NepaliDateInput({
       </select>
 
       <select
-        aria-label="Nepali Month (BS)"
-        value={currentBs.month}
-        onChange={(e) => commit(currentBs.year, Number(e.target.value), currentBs.day)}
+        aria-label={`${ariaLabel} month (BS)`}
+        value={isEmpty ? draftBs.month : currentBs.month}
+        onChange={(e) =>
+          isEmpty
+            ? updateEmptyDate("month", e.target.value)
+            : commit(currentBs.year, Number(e.target.value), currentBs.day)
+        }
         className="col-span-5 h-9 rounded-md border bg-background px-2 text-xs font-medium"
       >
+        {isEmpty && <option value="">Month</option>}
         {BS_MONTHS_EN.map((mName, idx) => (
           <option key={mName} value={idx + 1}>
             {mName}
@@ -92,12 +138,17 @@ export function NepaliDateInput({
       </select>
 
       <select
-        aria-label="Nepali Day (BS)"
-        value={Math.min(currentBs.day, monthDays)}
-        onChange={(e) => commit(currentBs.year, currentBs.month, Number(e.target.value))}
+        aria-label={`${ariaLabel} day (BS)`}
+        value={isEmpty ? draftBs.day : Math.min(currentBs.day, monthDays)}
+        onChange={(e) =>
+          isEmpty
+            ? updateEmptyDate("day", e.target.value)
+            : commit(currentBs.year, currentBs.month, Number(e.target.value))
+        }
         className="col-span-3 h-9 rounded-md border bg-background px-2 text-xs font-medium"
       >
-        {Array.from({ length: monthDays }, (_, i) => i + 1).map((d) => (
+        {isEmpty && <option value="">Day</option>}
+        {Array.from({ length: displayedMonthDays }, (_, i) => i + 1).map((d) => (
           <option key={d} value={d}>
             {String(d).padStart(2, "0")}
           </option>
