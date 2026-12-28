@@ -30,7 +30,7 @@ import { buildRegisterPackageHref } from "@/lib/patientLinks";
 import {
   STAGE_META,
   STAGES,
-  computeInclusivePackageDays as computeSharedInclusivePackageDays,
+  computePackageServiceDays as computeSharedPackageServiceDays,
   formatNepaliDate,
   money,
   todayISO,
@@ -177,27 +177,17 @@ function hasIncompleteOpdPackageForPatient(patient: Record<string, any>): boolea
   return evalSummary.hasIncompletePackage;
 }
 
-function computeInclusivePackageDays(
+function computePackageServiceProgress(
   row: Pick<PackageReportRow, "totalDays" | "daysCompleted" | "status" | "lastVisitAt">,
   todayStr: string,
 ) {
   const totalDays = Math.max(1, Number(row.totalDays ?? 0));
   const baseCompleted = Math.min(totalDays, Math.max(0, Number(row.daysCompleted ?? 0)));
 
-  if (!row.lastVisitAt) {
-    const { daysCompleted, daysRemaining, status } = computeSharedInclusivePackageDays({
-      totalDays,
-      baseCompleted,
-      startDate: null,
-      todayStr,
-    });
-    return { daysCompleted, daysRemaining, status };
-  }
-
-  return computeSharedInclusivePackageDays({
+  return computeSharedPackageServiceDays({
     totalDays,
     baseCompleted,
-    startDate: row.lastVisitAt,
+    startDate: null,
     todayStr,
   });
 }
@@ -211,7 +201,7 @@ export function computeInclusivePackageDaysForPatient(
   },
   todayStr: string = todayISO(),
 ) {
-  return computeInclusivePackageDays(
+  return computePackageServiceProgress(
     {
       totalDays: pkg.totalDays ?? 7,
       daysCompleted: pkg.daysCompleted ?? 0,
@@ -304,7 +294,7 @@ function PackageSessionTracker({
 
       const evaluated = evalResult.items[0];
       if (!evaluated) {
-        const fallback = computeInclusivePackageDays(row, today);
+        const fallback = computePackageServiceProgress(row, today);
         return {
           ...row,
           daysCompleted: fallback.daysCompleted,
@@ -376,7 +366,7 @@ function PackageSessionTracker({
             <h2 className="font-display text-sm font-bold sm:text-base">Package session tracker</h2>
           </div>
           <p className="text-xs text-muted-foreground">
-            Shows each patient on a package, sessions/days completed, and days remaining. Completed only after all days &amp; OPD bill issued.
+            A day counts only when at least one service is selected. Packages complete after all service days and the OPD bill are issued.
           </p>
         </div>
 

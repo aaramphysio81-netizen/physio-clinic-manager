@@ -32,7 +32,7 @@ import {
 import {
   billingDays,
   calcBill,
-  computeInclusivePackageDays,
+  computePackageServiceDays,
   dueOf,
   parsePackageDaysFromName,
   round2,
@@ -1294,7 +1294,7 @@ async function getPatientPackageProgressList(
   fallbackStartDate?: unknown,
   runner: DbExecutor = db as unknown as DbExecutor,
 ) {
-  const [pkgItemRows, pkgRows, visitRows] = await Promise.all([
+  const [pkgItemRows, pkgRows, visitRows, serviceItemRows] = await Promise.all([
     runner
       .select()
       .from(opdPatientItems)
@@ -1312,6 +1312,16 @@ async function getPatientPackageProgressList(
       .from(opdVisits)
       .where(and(eq(opdVisits.ownerId, ownerId), eq(opdVisits.patientId, patientId)))
       .orderBy(asc(opdVisits.visitAt)),
+    runner
+      .select()
+      .from(opdPatientItems)
+      .where(
+        and(
+          eq(opdPatientItems.ownerId, ownerId),
+          eq(opdPatientItems.patientId, patientId),
+          eq(opdPatientItems.itemType, "service"),
+        ),
+      ),
   ]);
 
   const pkgById = new Map(pkgRows.map((p) => [p.id, p]));
@@ -1377,9 +1387,14 @@ async function getPatientPackageProgressList(
       entry.visitIds.length > 0 ? visitById.get(entry.visitIds[0]) : visitRows[0];
     const startDate =
       firstVisit?.visitAt ?? entry.createdAt ?? fallbackStartDate ?? todayStr;
-    const progress = computeInclusivePackageDays({
+    const serviceDates = serviceItemRows.map(
+      (item) =>
+        (item.opdVisitId ? visitById.get(item.opdVisitId)?.visitAt : null) ??
+        item.createdAt,
+    );
+    const progress = computePackageServiceDays({
       totalDays: entry.totalDays,
-      baseCompleted: entry.visitIds.length > 0 ? 1 : 0,
+      serviceDates,
       startDate,
       todayStr,
     });
@@ -1850,6 +1865,7 @@ export async function getPatientDetail(ownerId: string, patientId: string) {
 
   const packageByVisitId = new Map<string, { packageId: string | null; packageName: string }>();
   const itemsByVisitId = new Map<string, string[]>();
+  const visitsWithServices = new Set<string>();
 
   const groupedPackages = new Map<
     string,
@@ -1873,6 +1889,9 @@ export async function getPatientDetail(ownerId: string, patientId: string) {
       (pkg?.name ?? item.itemName.replace(/\s*\(\d+d\)\s*$/i, "")).trim() || "OPD Package";
 
     if (item.opdVisitId) {
+      if (item.itemType === "service") {
+        visitsWithServices.add(item.opdVisitId);
+      }
       const rawLabel =
         item.itemType === "package"
           ? baseName
@@ -1942,10 +1961,17 @@ export async function getPatientDetail(ownerId: string, patientId: string) {
     const startDate =
       firstVisit?.visitAt ?? entry.createdAt ?? patient.registeredAt ?? todayStr;
 
+    const serviceDates = opdItemRows
+      .filter((item) => item.itemType === "service")
+      .map(
+        (item) =>
+          (item.opdVisitId ? visitById.get(item.opdVisitId)?.visitAt : null) ??
+          item.createdAt,
+      );
     const { daysCompleted, daysRemaining, isCompleted: daysCompletedFlag } =
-      computeInclusivePackageDays({
+      computePackageServiceDays({
         totalDays: entry.totalDays,
-        baseCompleted: sortedVisitIds.length > 0 ? 1 : 0,
+        serviceDates,
         startDate,
         todayStr,
       });
@@ -2049,6 +2075,7 @@ export async function getPatientDetail(ownerId: string, patientId: string) {
         packageId: linkedPkg?.packageId ?? null,
         packageName: linkedPkg?.packageName ?? null,
         serviceNames: itemsByVisitId.get(v.id) ?? [],
+        hasServices: visitsWithServices.has(v.id),
       };
     }),
     opdPackages: opdPackagesSummary,
@@ -2069,21 +2096,30 @@ export async function getPatientDetail(ownerId: string, patientId: string) {
 }
 
 export async function getPackageReport(ownerId: string) {
-  const [patientRows, pkgItemRows, pkgRows, opdRows, billRows] = await Promise.all([
-    db.select().from(patients).where(eq(patients.ownerId, ownerId)),
-    db
-      .select()
-      .from(opdPatientItems)
-      .where(and(eq(opdPatientItems.ownerId, ownerId), eq(opdPatientItems.itemType, "package")))
-      .orderBy(asc(opdPatientItems.createdAt)),
-    db.select().from(opdPackages).where(eq(opdPackages.ownerId, ownerId)),
-    db
-      .select()
-      .from(opdVisits)
-      .where(and(eq(opdVisits.ownerId, ownerId)))
-      .orderBy(asc(opdVisits.visitAt)),
-    db.select().from(bills).where(eq(bills.ownerId, ownerId)),
-  ]);
+  const [patientRows, pkgItemRows, pkgRows, opdRows, billRows, serviceItemRows] =
+    await Promise.all([
+      db.select().from(patients).where(eq(patients.ownerId, ownerId)),
+      db
+        .select()
+        .from(opdPatientItems)
+        .where(
+          and(eq(opdPatientItems.ownerId, ownerId), eq(opdPatientItems.itemType, "package")),
+        )
+        .orderBy(asc(opdPatientItems.createdAt)),
+      db.select().from(opdPackages).where(eq(opdPackages.ownerId, ownerId)),
+      db
+        .select()
+        .from(opdVisits)
+        .where(and(eq(opdVisits.ownerId, ownerId)))
+        .orderBy(asc(opdVisits.visitAt)),
+      db.select().from(bills).where(eq(bills.ownerId, ownerId)),
+      db
+        .select()
+        .from(opdPatientItems)
+        .where(
+          and(eq(opdPatientItems.ownerId, ownerId), eq(opdPatientItems.itemType, "service")),
+        ),
+    ]);
 
   const patientById = new Map(patientRows.map((p) => [p.id, p]));
   const pkgById = new Map(pkgRows.map((pkg) => [pkg.id, pkg]));
@@ -2178,10 +2214,17 @@ export async function getPackageReport(ownerId: string) {
     const startDate =
       firstVisit?.visitAt ?? entry.createdAt ?? patient.registeredAt ?? todayStr;
 
+    const serviceDates = serviceItemRows
+      .filter((item) => item.patientId === entry.patientId)
+      .map(
+        (item) =>
+          (item.opdVisitId ? visitById.get(item.opdVisitId)?.visitAt : null) ??
+          item.createdAt,
+      );
     const { daysCompleted, daysRemaining, status: computedStatus } =
-      computeInclusivePackageDays({
+      computePackageServiceDays({
         totalDays: entry.totalDays,
-        baseCompleted: sortedVisitIds.length > 0 ? 1 : 0,
+        serviceDates,
         startDate,
         todayStr,
       });

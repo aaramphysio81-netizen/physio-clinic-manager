@@ -438,18 +438,17 @@ export function parsePackageDaysFromName(name: string): number {
   return match ? Number(match[1]) : 0;
 }
 
-/**
- * Inclusive calendar-day package progress: e.g., 18, 19, and 20 Mangsir ->
- * (20 - 18) + 1 = 3 completed days out of 7, leaving 4 days remaining.
- */
-export function computeInclusivePackageDays({
+/** Counts only distinct package days on which at least one service was selected. */
+export function computePackageServiceDays({
   totalDays,
   baseCompleted = 0,
+  serviceDates,
   startDate,
   todayStr = todayISO(),
 }: {
   totalDays: number;
   baseCompleted?: number;
+  serviceDates?: unknown[];
   startDate: unknown;
   todayStr?: string;
 }): {
@@ -463,16 +462,21 @@ export function computeInclusivePackageDays({
   const startMs = toDayUtcMs(startDate);
   const endMs = toDayUtcMs(todayStr);
 
-  let daysCompleted: number;
-  if (startMs === null || endMs === null) {
-    daysCompleted = Math.min(safeTotal, safeBase);
-  } else if (endMs < startMs) {
-    daysCompleted = Math.min(safeTotal, safeBase);
-  } else {
-    const diffDays = Math.max(0, Math.floor((endMs - startMs) / MS_PER_DAY));
-    const inclusiveDays = diffDays + 1;
-    daysCompleted = Math.min(safeTotal, Math.max(safeBase, inclusiveDays));
-  }
+  const daysCompleted = serviceDates === undefined
+    ? Math.min(safeTotal, safeBase)
+    : Math.min(
+        safeTotal,
+        new Set(
+          serviceDates
+            .map(toDayUtcMs)
+            .filter(
+              (dayMs): dayMs is number =>
+                dayMs !== null &&
+                (startMs === null || dayMs >= startMs) &&
+                (endMs === null || dayMs <= endMs),
+            ),
+        ).size,
+      );
 
   const daysRemaining = Math.max(0, safeTotal - daysCompleted);
   const isCompleted = daysRemaining === 0;
@@ -512,7 +516,7 @@ export function getPatientPackageStatus(
       pkg.usedSessions ??
       pkg.usedDays;
     const baseCompleted =
-      completedRaw != null ? safeNum(completedRaw, 0) : opdVisits.length > 0 ? 1 : 0;
+      completedRaw != null ? safeNum(completedRaw, 0) : 0;
     const startDate =
       pkg.startedAt ??
       pkg.startDate ??
@@ -521,9 +525,18 @@ export function getPatientPackageStatus(
       (idx === 0 ? opdVisits[0]?.visitDate : undefined) ??
       fallbackStartDate;
 
-    const { daysCompleted, daysRemaining, isCompleted } = computeInclusivePackageDays({
+    const serviceVisitDataAvailable = opdVisits.some(
+      (visit) => "hasServices" in visit || "servicesSelected" in visit,
+    );
+    const serviceDates = serviceVisitDataAvailable
+      ? opdVisits
+          .filter((visit) => Boolean(visit.hasServices ?? visit.servicesSelected))
+          .map((visit) => visit.visitAt ?? visit.visitDate)
+      : undefined;
+    const { daysCompleted, daysRemaining, isCompleted } = computePackageServiceDays({
       totalDays: total,
       baseCompleted,
+      serviceDates,
       startDate,
       todayStr,
     });

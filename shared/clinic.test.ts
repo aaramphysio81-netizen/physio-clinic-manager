@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { adToBs, billStatus, billingDays, bsToAd, calcBill, dueOf, money, round2 } from "./clinic";
+import {
+  adToBs,
+  billStatus,
+  billingDays,
+  bsToAd,
+  calcBill,
+  computePackageServiceDays,
+  dueOf,
+  money,
+  round2,
+} from "./clinic";
 
 // The money math is the part a clinic cannot get wrong: a bill that disagrees
 // with the dashboard, or a day count that is off by one, is a real dispute at
@@ -25,6 +35,41 @@ describe("billingDays", () => {
 
   it("falls back to one day on unparseable input", () => {
     expect(billingDays("not-a-date", "2026-12-04")).toBe(1);
+  });
+});
+
+describe("computePackageServiceDays", () => {
+  it("counts distinct days with selected services, not elapsed calendar days", () => {
+    expect(
+      computePackageServiceDays({
+        totalDays: 5,
+        serviceDates: ["2026-12-01T08:00:00Z", "2026-12-01T14:00:00Z", "2026-12-03"],
+        startDate: "2026-12-01",
+        todayStr: "2026-12-10",
+      }),
+    ).toMatchObject({ daysCompleted: 2, daysRemaining: 3, isCompleted: false });
+  });
+
+  it("does not complete a day when no service was selected", () => {
+    expect(
+      computePackageServiceDays({
+        totalDays: 3,
+        serviceDates: [],
+        startDate: "2026-12-01",
+        todayStr: "2026-12-10",
+      }),
+    ).toMatchObject({ daysCompleted: 0, daysRemaining: 3, isCompleted: false });
+  });
+
+  it("ignores services selected before package start or after today", () => {
+    expect(
+      computePackageServiceDays({
+        totalDays: 3,
+        serviceDates: ["2026-11-30", "2026-12-01", "2026-12-11"],
+        startDate: "2026-12-01",
+        todayStr: "2026-12-10",
+      }),
+    ).toMatchObject({ daysCompleted: 1, daysRemaining: 2, isCompleted: false });
   });
 });
 

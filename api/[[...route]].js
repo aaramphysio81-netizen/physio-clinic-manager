@@ -1678,9 +1678,10 @@ function parsePackageDaysFromName(name) {
   const match = String(name || "").match(/(\d+)\s*[- ]?\s*day/i);
   return match ? Number(match[1]) : 0;
 }
-function computeInclusivePackageDays({
+function computePackageServiceDays({
   totalDays,
   baseCompleted = 0,
+  serviceDates,
   startDate,
   todayStr = todayISO()
 }) {
@@ -1688,16 +1689,14 @@ function computeInclusivePackageDays({
   const safeTotal = totalDays > 0 ? totalDays : Math.max(1, safeBase || 1);
   const startMs = toDayUtcMs(startDate);
   const endMs = toDayUtcMs(todayStr);
-  let daysCompleted;
-  if (startMs === null || endMs === null) {
-    daysCompleted = Math.min(safeTotal, safeBase);
-  } else if (endMs < startMs) {
-    daysCompleted = Math.min(safeTotal, safeBase);
-  } else {
-    const diffDays = Math.max(0, Math.floor((endMs - startMs) / MS_PER_DAY));
-    const inclusiveDays = diffDays + 1;
-    daysCompleted = Math.min(safeTotal, Math.max(safeBase, inclusiveDays));
-  }
+  const daysCompleted = serviceDates === void 0 ? Math.min(safeTotal, safeBase) : Math.min(
+    safeTotal,
+    new Set(
+      serviceDates.map(toDayUtcMs).filter(
+        (dayMs) => dayMs !== null && (startMs === null || dayMs >= startMs) && (endMs === null || dayMs <= endMs)
+      )
+    ).size
+  );
   const daysRemaining = Math.max(0, safeTotal - daysCompleted);
   const isCompleted = daysRemaining === 0;
   const status = isCompleted ? "completed" : daysRemaining <= 2 ? "expiring" : "active";
@@ -4922,7 +4921,7 @@ function isWithinFyWindow(dateIso, window) {
   return true;
 }
 async function getPatientPackageProgressList(ownerId, patientId, fallbackStartDate, runner = db) {
-  const [pkgItemRows, pkgRows, visitRows] = await Promise.all([
+  const [pkgItemRows, pkgRows, visitRows, serviceItemRows] = await Promise.all([
     runner.select().from(opdPatientItems).where(
       and5(
         eq7(opdPatientItems.ownerId, ownerId),
@@ -4931,7 +4930,14 @@ async function getPatientPackageProgressList(ownerId, patientId, fallbackStartDa
       )
     ).orderBy(asc3(opdPatientItems.createdAt)),
     runner.select().from(opdPackages).where(eq7(opdPackages.ownerId, ownerId)),
-    runner.select().from(opdVisits).where(and5(eq7(opdVisits.ownerId, ownerId), eq7(opdVisits.patientId, patientId))).orderBy(asc3(opdVisits.visitAt))
+    runner.select().from(opdVisits).where(and5(eq7(opdVisits.ownerId, ownerId), eq7(opdVisits.patientId, patientId))).orderBy(asc3(opdVisits.visitAt)),
+    runner.select().from(opdPatientItems).where(
+      and5(
+        eq7(opdPatientItems.ownerId, ownerId),
+        eq7(opdPatientItems.patientId, patientId),
+        eq7(opdPatientItems.itemType, "service")
+      )
+    )
   ]);
   const pkgById = new Map(pkgRows.map((p) => [p.id, p]));
   const visitById = new Map(visitRows.map((v) => [v.id, v]));
@@ -4975,9 +4981,12 @@ async function getPatientPackageProgressList(ownerId, patientId, fallbackStartDa
   return [...grouped.values()].map((entry) => {
     const firstVisit = entry.visitIds.length > 0 ? visitById.get(entry.visitIds[0]) : visitRows[0];
     const startDate = firstVisit?.visitAt ?? entry.createdAt ?? fallbackStartDate ?? todayStr;
-    const progress = computeInclusivePackageDays({
+    const serviceDates = serviceItemRows.map(
+      (item) => (item.opdVisitId ? visitById.get(item.opdVisitId)?.visitAt : null) ?? item.createdAt
+    );
+    const progress = computePackageServiceDays({
       totalDays: entry.totalDays,
-      baseCompleted: entry.visitIds.length > 0 ? 1 : 0,
+      serviceDates,
       startDate,
       todayStr
     });
@@ -5274,6 +5283,7 @@ async function getPatientDetail(ownerId, patientId) {
   const todayStr = todayISO();
   const packageByVisitId = /* @__PURE__ */ new Map();
   const itemsByVisitId = /* @__PURE__ */ new Map();
+  const visitsWithServices = /* @__PURE__ */ new Set();
   const groupedPackages = /* @__PURE__ */ new Map();
   for (const item of opdItemRows) {
     const pkg = item.packageId ? pkgById.get(item.packageId) : void 0;
@@ -5281,6 +5291,9 @@ async function getPatientDetail(ownerId, patientId) {
     const fallbackDays = nameDaysMatch ? Math.max(1, Number(nameDaysMatch[1]) || 1) : 1;
     const baseName = (pkg?.name ?? item.itemName.replace(/\s*\(\d+d\)\s*$/i, "")).trim() || "OPD Package";
     if (item.opdVisitId) {
+      if (item.itemType === "service") {
+        visitsWithServices.add(item.opdVisitId);
+      }
       const rawLabel = item.itemType === "package" ? baseName : item.itemName.trim().toLowerCase() === "opd session fee" ? "OPD Consultation" : item.itemName.replace(/\s*\(\d+d\)\s*$/i, "").trim();
       if (rawLabel) {
         const list = itemsByVisitId.get(item.opdVisitId) ?? [];
@@ -5336,9 +5349,12 @@ async function getPatientDetail(ownerId, patientId) {
     });
     const firstVisit = sortedVisitIds.length > 0 ? visitById.get(sortedVisitIds[0]) : opdRows[0];
     const startDate = firstVisit?.visitAt ?? entry.createdAt ?? patient.registeredAt ?? todayStr;
-    const { daysCompleted, daysRemaining, isCompleted: daysCompletedFlag } = computeInclusivePackageDays({
+    const serviceDates = opdItemRows.filter((item) => item.itemType === "service").map(
+      (item) => (item.opdVisitId ? visitById.get(item.opdVisitId)?.visitAt : null) ?? item.createdAt
+    );
+    const { daysCompleted, daysRemaining, isCompleted: daysCompletedFlag } = computePackageServiceDays({
       totalDays: entry.totalDays,
-      baseCompleted: sortedVisitIds.length > 0 ? 1 : 0,
+      serviceDates,
       startDate,
       todayStr
     });
@@ -5433,7 +5449,8 @@ async function getPatientDetail(ownerId, patientId) {
         sessionsPlanned: v.sessionsPlanned,
         packageId: linkedPkg?.packageId ?? null,
         packageName: linkedPkg?.packageName ?? null,
-        serviceNames: itemsByVisitId.get(v.id) ?? []
+        serviceNames: itemsByVisitId.get(v.id) ?? [],
+        hasServices: visitsWithServices.has(v.id)
       };
     }),
     opdPackages: opdPackagesSummary,
@@ -5453,12 +5470,17 @@ async function getPatientDetail(ownerId, patientId) {
   };
 }
 async function getPackageReport(ownerId) {
-  const [patientRows, pkgItemRows, pkgRows, opdRows, billRows] = await Promise.all([
+  const [patientRows, pkgItemRows, pkgRows, opdRows, billRows, serviceItemRows] = await Promise.all([
     db.select().from(patients).where(eq7(patients.ownerId, ownerId)),
-    db.select().from(opdPatientItems).where(and5(eq7(opdPatientItems.ownerId, ownerId), eq7(opdPatientItems.itemType, "package"))).orderBy(asc3(opdPatientItems.createdAt)),
+    db.select().from(opdPatientItems).where(
+      and5(eq7(opdPatientItems.ownerId, ownerId), eq7(opdPatientItems.itemType, "package"))
+    ).orderBy(asc3(opdPatientItems.createdAt)),
     db.select().from(opdPackages).where(eq7(opdPackages.ownerId, ownerId)),
     db.select().from(opdVisits).where(and5(eq7(opdVisits.ownerId, ownerId))).orderBy(asc3(opdVisits.visitAt)),
-    db.select().from(bills).where(eq7(bills.ownerId, ownerId))
+    db.select().from(bills).where(eq7(bills.ownerId, ownerId)),
+    db.select().from(opdPatientItems).where(
+      and5(eq7(opdPatientItems.ownerId, ownerId), eq7(opdPatientItems.itemType, "service"))
+    )
   ]);
   const patientById = new Map(patientRows.map((p) => [p.id, p]));
   const pkgById = new Map(pkgRows.map((pkg) => [pkg.id, pkg]));
@@ -5524,9 +5546,12 @@ async function getPackageReport(ownerId) {
     });
     const firstVisit = sortedVisitIds.length > 0 ? visitById.get(sortedVisitIds[0]) : patientVisits[0];
     const startDate = firstVisit?.visitAt ?? entry.createdAt ?? patient.registeredAt ?? todayStr;
-    const { daysCompleted, daysRemaining, status: computedStatus } = computeInclusivePackageDays({
+    const serviceDates = serviceItemRows.filter((item) => item.patientId === entry.patientId).map(
+      (item) => (item.opdVisitId ? visitById.get(item.opdVisitId)?.visitAt : null) ?? item.createdAt
+    );
+    const { daysCompleted, daysRemaining, status: computedStatus } = computePackageServiceDays({
       totalDays: entry.totalDays,
-      baseCompleted: sortedVisitIds.length > 0 ? 1 : 0,
+      serviceDates,
       startDate,
       todayStr
     });

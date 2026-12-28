@@ -1,6 +1,6 @@
 // File: lib/opdPackageCompletion.ts
 import {
-  computeInclusivePackageDays,
+  computePackageServiceDays,
   parsePackageDaysFromName,
   todayISO,
 } from "@shared/clinic";
@@ -184,9 +184,7 @@ export function evaluateOpdPackageCompletion(params?: {
       const baseCompleted =
         rawCompleted != null && Number.isFinite(Number(rawCompleted))
           ? Math.max(0, Math.floor(Number(rawCompleted)))
-          : Array.isArray(pkg.visits) && pkg.visits.length > 0
-            ? pkg.visits.length
-            : 0;
+          : 0;
 
       const startDate =
         pkg.startDate ??
@@ -198,9 +196,18 @@ export function evaluateOpdPackageCompletion(params?: {
         safeParams.fallbackStartDate ??
         null;
 
-      const computed = computeInclusivePackageDays({
+      const serviceVisitDataAvailable = visitsList.some(
+        (visit) => "hasServices" in visit || "servicesSelected" in visit,
+      );
+      const serviceDates = serviceVisitDataAvailable
+        ? visitsList
+            .filter((visit) => Boolean(visit.hasServices ?? visit.servicesSelected))
+            .map((visit) => visit.visitAt ?? visit.visitDate)
+        : undefined;
+      const computed = computePackageServiceDays({
         totalDays,
         baseCompleted,
+        serviceDates,
         startDate,
         todayStr,
       });
