@@ -39,6 +39,7 @@ import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
 import { ErrorState, SkeletonList } from "@/components/clinic/ui";
 import { todayISO, formatNepaliDate, bsToAd } from "@shared/clinic";
+import { NepaliCalendarDateInput } from "@/components/clinic/NepaliCalendarDateInput";
 
 type DraftLine = {
   itemId: string;
@@ -3957,7 +3958,11 @@ export default function SalesPurchase({
 
                   <div className="space-y-0.5">
                     <Label className="text-[11px]">Sale Date (BS)</Label>
-                    <BsDateInput valueIso={soldAt} onChangeIso={setSoldAt} />
+                    <NepaliCalendarDateInput
+                      value={soldAt}
+                      onChange={setSoldAt}
+                      ariaLabel="Sale date"
+                    />
                   </div>
 
                   {selectedPatientDueSummary && selectedPatientDueSummary.totalDue > 0 && (
@@ -5098,7 +5103,11 @@ export default function SalesPurchase({
                     </div>
                     <div className="space-y-0.5 sm:col-span-4">
                       <Label className="text-[11px]">Date (BS)</Label>
-                      <BsDateInput valueIso={purchasedAt} onChangeIso={setPurchasedAt} />
+                      <NepaliCalendarDateInput
+                        value={purchasedAt}
+                        onChange={setPurchasedAt}
+                        ariaLabel="Purchase bill date"
+                      />
                     </div>
                     <div className="space-y-0.5 sm:col-span-3">
                       <Label htmlFor="pur-method" className="text-[11px]">
@@ -5756,10 +5765,10 @@ export default function SalesPurchase({
                     <span className="mb-0.5 flex items-center gap-1 text-[9px] font-semibold text-muted-foreground">
                       <CalendarDays className="size-3" /> From (BS)
                     </span>
-                    <BsDateInput
-                      valueIso={salesBillsStartDate}
-                      onChangeIso={setSalesBillsStartDate}
-                      maxIso={salesBillsEndDate || undefined}
+                    <NepaliCalendarDateInput
+                      value={salesBillsStartDate}
+                      onChange={setSalesBillsStartDate}
+                      max={salesBillsEndDate || undefined}
                       allowEmpty
                       ariaLabel="Sales bills from date"
                     />
@@ -5768,11 +5777,12 @@ export default function SalesPurchase({
                     <span className="mb-0.5 block text-[9px] font-semibold text-muted-foreground">
                       To (BS)
                     </span>
-                    <BsDateInput
-                      valueIso={salesBillsEndDate}
-                      onChangeIso={setSalesBillsEndDate}
-                      minIso={salesBillsStartDate || undefined}
+                    <NepaliCalendarDateInput
+                      value={salesBillsEndDate}
+                      onChange={setSalesBillsEndDate}
+                      min={salesBillsStartDate || undefined}
                       allowEmpty
+                      align="end"
                       ariaLabel="Sales bills to date"
                     />
                   </label>
@@ -5914,10 +5924,10 @@ export default function SalesPurchase({
                     <span className="mb-0.5 flex items-center gap-1 text-[9px] font-semibold text-muted-foreground">
                       <CalendarDays className="size-3" /> From (BS)
                     </span>
-                    <BsDateInput
-                      valueIso={purchaseBillsStartDate}
-                      onChangeIso={setPurchaseBillsStartDate}
-                      maxIso={purchaseBillsEndDate || undefined}
+                    <NepaliCalendarDateInput
+                      value={purchaseBillsStartDate}
+                      onChange={setPurchaseBillsStartDate}
+                      max={purchaseBillsEndDate || undefined}
                       allowEmpty
                       ariaLabel="Purchase bills from date"
                     />
@@ -5926,11 +5936,12 @@ export default function SalesPurchase({
                     <span className="mb-0.5 block text-[9px] font-semibold text-muted-foreground">
                       To (BS)
                     </span>
-                    <BsDateInput
-                      valueIso={purchaseBillsEndDate}
-                      onChangeIso={setPurchaseBillsEndDate}
-                      minIso={purchaseBillsStartDate || undefined}
+                    <NepaliCalendarDateInput
+                      value={purchaseBillsEndDate}
+                      onChange={setPurchaseBillsEndDate}
+                      min={purchaseBillsStartDate || undefined}
                       allowEmpty
+                      align="end"
                       ariaLabel="Purchase bills to date"
                     />
                   </label>

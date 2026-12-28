@@ -4,7 +4,7 @@ import { trpc } from "@/_core/trpc";
 import { useAuth } from "@/_core/useAuth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { NepaliDateInput } from "@/components/clinic/actions";
+import { NepaliCalendarDateInput } from "@/components/clinic/NepaliCalendarDateInput";
 import { ErrorState, SkeletonList } from "@/components/clinic/ui";
 import { formatNepaliDate, money } from "@shared/clinic";
 
@@ -99,7 +99,7 @@ export default function SalesInvoices() {
             <span className="mb-0.5 flex items-center gap-1 text-[9px] font-semibold text-muted-foreground">
               <CalendarDays className="size-3" /> From (BS)
             </span>
-            <NepaliDateInput
+            <NepaliCalendarDateInput
               value={startDate}
               onChange={setStartDate}
               max={endDate || undefined}
@@ -112,11 +112,12 @@ export default function SalesInvoices() {
             <span className="mb-0.5 block text-[9px] font-semibold text-muted-foreground">
               To (BS)
             </span>
-            <NepaliDateInput
+            <NepaliCalendarDateInput
               value={endDate}
               onChange={setEndDate}
               min={startDate || undefined}
               allowEmpty
+              align="end"
               ariaLabel="Sales invoices to date"
               className="min-w-0"
             />
