@@ -238,6 +238,21 @@ export default function SalesInvoices() {
           </div>
         )}
       </section>
+
+      {invoicesQuery.data && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-primary/15 bg-primary/5 px-3 py-2">
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold text-muted-foreground">Total bill amount</p>
+            <p className="text-[9px] text-muted-foreground">
+              {filteredInvoices.length}{" "}
+              {filteredInvoices.length === 1 ? "invoice" : "invoices"} shown
+            </p>
+          </div>
+          <p className="whitespace-nowrap text-sm font-bold tabular-nums text-foreground">
+            {money(filteredInvoiceTotal, currency)}
+          </p>
+        </div>
+      )}
     </div>
   );
 }
