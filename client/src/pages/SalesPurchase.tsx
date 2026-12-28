@@ -298,24 +298,42 @@ function BsDateInput({
   valueIso,
   onChangeIso,
   disabled = false,
+  minIso,
+  maxIso,
+  allowEmpty = false,
+  ariaLabel = "BS date",
 }: {
   valueIso: string;
   onChangeIso: (nextIso: string) => void;
   disabled?: boolean;
+  minIso?: string;
+  maxIso?: string;
+  allowEmpty?: boolean;
+  ariaLabel?: string;
 }) {
   const initial = useMemo(() => parseBsDateString(valueIso), [valueIso]);
   const [bsMonth, setBsMonth] = useState<number>(initial.month);
-  const [bsDayText, setBsDayText] = useState<string>(String(initial.day));
-  const [bsYearText, setBsYearText] = useState<string>(String(initial.year));
+  const [bsDayText, setBsDayText] = useState<string>(() =>
+    allowEmpty && !valueIso ? "" : String(initial.day),
+  );
+  const [bsYearText, setBsYearText] = useState<string>(() =>
+    allowEmpty && !valueIso ? "" : String(initial.year),
+  );
 
   useEffect(() => {
+    if (allowEmpty && !valueIso) {
+      setBsDayText("");
+      setBsYearText("");
+      return;
+    }
     const parsed = parseBsDateString(valueIso);
     setBsMonth(parsed.month);
     setBsDayText(String(parsed.day));
     setBsYearText(String(parsed.year));
-  }, [valueIso]);
+  }, [valueIso, allowEmpty]);
 
   function commitBsDate(nextMonth: number, nextDayStr: string, nextYearStr: string) {
+    if (allowEmpty && (!nextDayStr.trim() || !nextYearStr.trim())) return;
     const yearNum = Number(nextYearStr);
     const dayNum = Number(nextDayStr);
     if (
@@ -326,7 +344,11 @@ function BsDateInput({
       dayNum >= 1 &&
       dayNum <= 32
     ) {
-      const nextIso = bsToAd(yearNum, nextMonth, dayNum);
+      let nextIso = bsToAd(yearNum, nextMonth, dayNum);
+      if (nextIso) {
+        if (minIso && nextIso < minIso) nextIso = minIso;
+        if (maxIso && nextIso > maxIso) nextIso = maxIso;
+      }
       if (nextIso && nextIso !== valueIso) {
         onChangeIso(nextIso);
       }
@@ -336,7 +358,7 @@ function BsDateInput({
   return (
     <div className="flex items-center gap-1">
       <select
-        aria-label="BS Month"
+        aria-label={`${ariaLabel} month`}
         disabled={disabled}
         value={bsMonth}
         onChange={(e) => {
@@ -354,11 +376,12 @@ function BsDateInput({
       </select>
 
       <Input
-        aria-label="BS Day"
+        aria-label={`${ariaLabel} day`}
         disabled={disabled}
         type="number"
         min={1}
         max={32}
+        placeholder={allowEmpty ? "DD" : undefined}
         value={bsDayText}
         onChange={(e) => setBsDayText(e.target.value)}
         onBlur={() => commitBsDate(bsMonth, bsDayText, bsYearText)}
@@ -366,11 +389,12 @@ function BsDateInput({
       />
 
       <Input
-        aria-label="BS Year"
+        aria-label={`${ariaLabel} year`}
         disabled={disabled}
         type="number"
         min={2070}
         max={2100}
+        placeholder={allowEmpty ? "YYYY" : undefined}
         value={bsYearText}
         onChange={(e) => setBsYearText(e.target.value)}
         onBlur={() => commitBsDate(bsMonth, bsDayText, bsYearText)}
@@ -461,6 +485,9 @@ export default function SalesPurchase({
   const [notice, setNotice] = useState<BannerNotice>(null);
   const [activeInvoice, setActiveInvoice] = useState<PrintableInvoice | null>(null);
   const [printTarget, setPrintTarget] = useState<PrintTarget>(null);
+  const [salesBillSearch, setSalesBillSearch] = useState("");
+  const [salesBillsStartDate, setSalesBillsStartDate] = useState("");
+  const [salesBillsEndDate, setSalesBillsEndDate] = useState("");
   const [purchaseBillSearch, setPurchaseBillSearch] = useState("");
   const [purchaseBillsStartDate, setPurchaseBillsStartDate] = useState("");
   const [purchaseBillsEndDate, setPurchaseBillsEndDate] = useState("");
@@ -692,6 +719,21 @@ export default function SalesPurchase({
     return buildChronologicalVoucherMap(rows, "PV");
   }, [purchasesQuery.data]);
 
+  const filteredSalesBills = useMemo(() => {
+    const query = salesBillSearch.trim().toLowerCase();
+    return (salesQuery.data ?? []).filter((bill) => {
+      const soldDate = String(bill.soldAt ?? "").slice(0, 10);
+      return (
+        (!query ||
+          `${bill.salesNo} ${bill.customerName} ${bill.customerPhone ?? ""} ${bill.paymentMethod ?? ""}`
+            .toLowerCase()
+            .includes(query)) &&
+        (!salesBillsStartDate || soldDate >= salesBillsStartDate) &&
+        (!salesBillsEndDate || soldDate <= salesBillsEndDate)
+      );
+    });
+  }, [salesQuery.data, salesBillSearch, salesBillsStartDate, salesBillsEndDate]);
+
   const filteredPurchaseBills = useMemo(() => {
     const query = purchaseBillSearch.trim().toLowerCase();
     return (purchasesQuery.data ?? []).filter((bill) => {
@@ -706,6 +748,15 @@ export default function SalesPurchase({
       );
     });
   }, [purchasesQuery.data, purchaseBillSearch, purchaseBillsStartDate, purchaseBillsEndDate]);
+
+  const filteredSalesBillTotal = useMemo(
+    () => filteredSalesBills.reduce((sum, bill) => sum + Number(bill.total || 0), 0),
+    [filteredSalesBills],
+  );
+  const filteredPurchaseBillTotal = useMemo(
+    () => filteredPurchaseBills.reduce((sum, bill) => sum + Number(bill.total || 0), 0),
+    [filteredPurchaseBills],
+  );
 
   const provisionVoucherNoById = useMemo(() => {
     const rows = (provisionsQuery.data ?? []).map((p) => ({
@@ -5681,8 +5732,66 @@ export default function SalesPurchase({
         >
           {showSalesSection && !isSalesReturnPage && !hideRecentSalesBills && (
             <Card>
-              <CardHeader className="px-3.5 py-2">
-                <CardTitle className="text-xs font-semibold">Recent Sales Bills</CardTitle>
+              <CardHeader className="flex flex-col gap-2 px-3.5 py-2">
+                <div>
+                  <CardTitle className="text-xs font-semibold">Sales Bills</CardTitle>
+                  <p className="mt-0.5 text-[10px] text-muted-foreground">
+                    {filteredSalesBills.length} of {(salesQuery.data ?? []).length} bills · Bill
+                    {" "}total: {fmtMoney(filteredSalesBillTotal, currency)}
+                  </p>
+                </div>
+                <div className="grid w-full grid-cols-1 items-end gap-1.5 sm:grid-cols-2">
+                  <label className="relative col-span-1 block min-w-0 sm:col-span-2">
+                    <span className="sr-only">Search sales bills</span>
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      value={salesBillSearch}
+                      onChange={(event) => setSalesBillSearch(event.currentTarget.value)}
+                      placeholder="Search sales no. or customer"
+                      className="h-8 rounded-lg bg-card pl-8 text-[0.68rem]"
+                      aria-label="Search sales number or customer name"
+                    />
+                  </label>
+                  <label className="block min-w-0">
+                    <span className="mb-0.5 flex items-center gap-1 text-[9px] font-semibold text-muted-foreground">
+                      <CalendarDays className="size-3" /> From (BS)
+                    </span>
+                    <BsDateInput
+                      valueIso={salesBillsStartDate}
+                      onChangeIso={setSalesBillsStartDate}
+                      maxIso={salesBillsEndDate || undefined}
+                      allowEmpty
+                      ariaLabel="Sales bills from date"
+                    />
+                  </label>
+                  <label className="block min-w-0">
+                    <span className="mb-0.5 block text-[9px] font-semibold text-muted-foreground">
+                      To (BS)
+                    </span>
+                    <BsDateInput
+                      valueIso={salesBillsEndDate}
+                      onChangeIso={setSalesBillsEndDate}
+                      minIso={salesBillsStartDate || undefined}
+                      allowEmpty
+                      ariaLabel="Sales bills to date"
+                    />
+                  </label>
+                  {(salesBillSearch || salesBillsStartDate || salesBillsEndDate) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSalesBillSearch("");
+                        setSalesBillsStartDate("");
+                        setSalesBillsEndDate("");
+                      }}
+                      className="col-span-1 inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border bg-card px-2 text-[10px] font-semibold text-muted-foreground transition-colors hover:text-foreground sm:col-span-2"
+                      aria-label="Clear sales bill search and date range"
+                    >
+                      <X className="size-3" />
+                      Clear
+                    </button>
+                  )}
+                </div>
               </CardHeader>
               <CardContent className="max-h-56 overflow-y-auto overflow-x-auto px-3.5 pt-0 pb-2.5">
                 <table className="w-full text-left text-xs">
@@ -5696,14 +5805,16 @@ export default function SalesPurchase({
                     </tr>
                   </thead>
                   <tbody>
-                    {(salesQuery.data ?? []).length === 0 ? (
+                    {filteredSalesBills.length === 0 ? (
                       <tr>
                         <td colSpan={5} className="py-3 text-center text-muted-foreground">
-                          No sales bills yet.
+                          {(salesQuery.data ?? []).length === 0
+                            ? "No sales bills yet."
+                            : "No sales bills match your filters."}
                         </td>
                       </tr>
                     ) : (
-                      (salesQuery.data ?? []).map((b) => {
+                      filteredSalesBills.map((b) => {
                         const svNo =
                           salesVoucherNoById.get(b.id) ?? formatTypedVoucherNo(b.salesNo, "SV");
                         const isDeletingThis =
@@ -5783,10 +5894,11 @@ export default function SalesPurchase({
                 <div className="shrink-0">
                   <CardTitle className="text-xs font-semibold">Purchase Bills</CardTitle>
                   <p className="mt-0.5 text-[10px] text-muted-foreground">
-                    {filteredPurchaseBills.length} of {(purchasesQuery.data ?? []).length} bills
+                    {filteredPurchaseBills.length} of {(purchasesQuery.data ?? []).length} bills ·
+                    {" "}Bill total: {fmtMoney(filteredPurchaseBillTotal, currency)}
                   </p>
                 </div>
-                <div className="grid w-full grid-cols-2 items-end gap-1.5 sm:w-auto sm:grid-cols-[minmax(11rem,15rem)_8rem_8rem_auto]">
+                <div className="grid w-full grid-cols-2 items-end gap-1.5 sm:w-auto sm:grid-cols-[minmax(11rem,15rem)_minmax(10rem,12rem)_minmax(10rem,12rem)_auto]">
                   <label className="relative col-span-2 block min-w-0 sm:col-span-1">
                     <span className="sr-only">Search purchase bills</span>
                     <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -5800,28 +5912,26 @@ export default function SalesPurchase({
                   </label>
                   <label className="block min-w-0">
                     <span className="mb-0.5 flex items-center gap-1 text-[9px] font-semibold text-muted-foreground">
-                      <CalendarDays className="size-3" /> From
+                      <CalendarDays className="size-3" /> From (BS)
                     </span>
-                    <Input
-                      type="date"
-                      value={purchaseBillsStartDate}
-                      max={purchaseBillsEndDate || undefined}
-                      onChange={(event) => setPurchaseBillsStartDate(event.currentTarget.value)}
-                      className="h-8 rounded-lg bg-card px-2 text-[0.65rem]"
-                      aria-label="Purchase bills from date"
+                    <BsDateInput
+                      valueIso={purchaseBillsStartDate}
+                      onChangeIso={setPurchaseBillsStartDate}
+                      maxIso={purchaseBillsEndDate || undefined}
+                      allowEmpty
+                      ariaLabel="Purchase bills from date"
                     />
                   </label>
                   <label className="block min-w-0">
                     <span className="mb-0.5 block text-[9px] font-semibold text-muted-foreground">
-                      To
+                      To (BS)
                     </span>
-                    <Input
-                      type="date"
-                      value={purchaseBillsEndDate}
-                      min={purchaseBillsStartDate || undefined}
-                      onChange={(event) => setPurchaseBillsEndDate(event.currentTarget.value)}
-                      className="h-8 rounded-lg bg-card px-2 text-[0.65rem]"
-                      aria-label="Purchase bills to date"
+                    <BsDateInput
+                      valueIso={purchaseBillsEndDate}
+                      onChangeIso={setPurchaseBillsEndDate}
+                      minIso={purchaseBillsStartDate || undefined}
+                      allowEmpty
+                      ariaLabel="Purchase bills to date"
                     />
                   </label>
                   {(purchaseBillSearch || purchaseBillsStartDate || purchaseBillsEndDate) && (
