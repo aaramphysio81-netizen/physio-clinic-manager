@@ -6,6 +6,7 @@ import { useAuth } from "@/_core/useAuth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { NepaliCalendarDateInput } from "@/components/clinic/NepaliCalendarDateInput";
 import { ErrorState, SkeletonList } from "@/components/clinic/ui";
 import { formatDate, money } from "@shared/clinic";
 
@@ -76,7 +77,7 @@ export default function Billing() {
           </h1>
         </div>
 
-        <div className="grid w-full grid-cols-2 items-end gap-1.5 md:w-auto md:grid-cols-[10rem_8rem_8rem_auto]">
+        <div className="grid w-full grid-cols-2 items-end gap-1.5 md:w-auto md:grid-cols-[10rem_12rem_12rem_auto]">
           <label className="relative col-span-2 block min-w-0 md:col-span-1">
             <span className="sr-only">Search by bill number</span>
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -91,29 +92,30 @@ export default function Billing() {
 
           <label className="block min-w-0">
             <span className="mb-0.5 flex items-center gap-1 text-[9px] font-semibold text-muted-foreground">
-              <CalendarDays className="size-3" /> From
+              <CalendarDays className="size-3" /> From (BS)
             </span>
-            <Input
-              type="date"
+            <NepaliCalendarDateInput
               value={startDate}
+              onChange={setStartDate}
               max={endDate || undefined}
-              onChange={(event) => setStartDate(event.currentTarget.value)}
-              className="h-8 rounded-lg bg-card px-2 text-[0.65rem]"
-              aria-label="Bills issued from date"
+              allowEmpty
+              ariaLabel="Bills issued from date"
+              className="min-w-0"
             />
           </label>
 
           <label className="block min-w-0">
             <span className="mb-0.5 block text-[9px] font-semibold text-muted-foreground">
-              To
+              To (BS)
             </span>
-            <Input
-              type="date"
+            <NepaliCalendarDateInput
               value={endDate}
+              onChange={setEndDate}
               min={startDate || undefined}
-              onChange={(event) => setEndDate(event.currentTarget.value)}
-              className="h-8 rounded-lg bg-card px-2 text-[0.65rem]"
-              aria-label="Bills issued to date"
+              allowEmpty
+              align="end"
+              ariaLabel="Bills issued to date"
+              className="min-w-0"
             />
           </label>
 
