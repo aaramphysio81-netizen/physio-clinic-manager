@@ -23,8 +23,6 @@ import { z } from "zod";
 import { TRPCError as TRPCError3 } from "@trpc/server";
 import { compare as compare2, hash as bcryptHash3 } from "bcryptjs";
 import { asc as asc4, eq as eq8 } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
 
 // server/_core/db.ts
 import { neon } from "@neondatabase/serverless";
@@ -9812,9 +9810,7 @@ async function syncDatabaseFromLive() {
   const liveClient = await livePool.connect();
   const localClient = await localPool.connect();
   try {
-    await migrate(drizzle(localPool), {
-      migrationsFolder: path2.resolve(process.cwd(), "drizzle", "migrations")
-    });
+    await ensureOpdSessionSchema(localClient);
     const { tablesSynced, totalRows } = await copyAllTablesBetweenClients(
       liveClient,
       localClient
@@ -9836,6 +9832,34 @@ async function syncDatabaseFromLive() {
     await localPool.end().catch(() => {
     });
   }
+}
+async function ensureOpdSessionSchema(client) {
+  const { rows } = await client.query(
+    `SELECT to_regclass('public.opd_visits') IS NOT NULL AS exists`
+  );
+  if (!rows[0]?.exists) return;
+  await client.query(`
+    ALTER TABLE "opd_visits"
+      ADD COLUMN IF NOT EXISTS "package_id" uuid,
+      ADD COLUMN IF NOT EXISTS "session_number" integer
+  `);
+  await client.query(`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'opd_visits_package_id_opd_packages_id_fk'
+          AND conrelid = 'public.opd_visits'::regclass
+      ) THEN
+        ALTER TABLE "opd_visits"
+          ADD CONSTRAINT "opd_visits_package_id_opd_packages_id_fk"
+          FOREIGN KEY ("package_id") REFERENCES "public"."opd_packages"("id")
+          ON DELETE SET NULL;
+      END IF;
+    END
+    $$;
+  `);
 }
 async function pushDatabaseToLive(_options) {
   const { livePool, localPool } = createSyncPools();
