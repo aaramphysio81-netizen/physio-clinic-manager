@@ -1904,6 +1904,7 @@ const opdRouter = router({
         treatmentNotes: z.string().trim().max(2000).nullable().optional(),
         sessionsPlanned: z.number().int().min(0).max(200).nullable().optional(),
         packageId: z.uuid().nullable().optional(),
+        completeSession: z.boolean().optional(),
         serviceIds: z.array(z.uuid()).optional(),
         serviceTimes: z.record(z.string(), z.number().int().min(1).max(200)).optional(),
         serviceRates: z.record(z.string(), money).optional(),
@@ -1939,16 +1940,12 @@ const opdRouter = router({
           const derivedServiceTimes: Record<string, number> = {
             ...(input.serviceTimes ?? {}),
           };
-          const customRateMap = new Map<string, number>();
-
-          if (input.serviceRates) {
-            for (const [svcId, rate] of Object.entries(input.serviceRates)) {
-              customRateMap.set(svcId, rate);
-            }
-          }
+          const derivedServiceRates: Record<string, number> = {
+            ...(input.serviceRates ?? {}),
+          };
           if (input.items) {
             for (const item of input.items) {
-              customRateMap.set(item.serviceId, item.rate);
+              derivedServiceRates[item.serviceId] = item.rate;
               derivedServiceTimes[item.serviceId] = item.quantity;
             }
           }
@@ -1957,8 +1954,20 @@ const opdRouter = router({
             ...input,
             serviceTimes:
               Object.keys(derivedServiceTimes).length > 0 ? derivedServiceTimes : input.serviceTimes,
-            serviceIds: hasCustomServiceItems ? [] : input.serviceIds,
-            fee: !input.packageId && (input.serviceIds?.length ?? 0) > 0 ? 0 : input.fee,
+            serviceIds: hasCustomServiceItems
+              ? input.items && input.items.length > 0
+                ? input.items.map((item) => item.serviceId)
+                : input.serviceIds
+              : input.serviceIds,
+            serviceRates:
+              Object.keys(derivedServiceRates).length > 0
+                ? derivedServiceRates
+                : input.serviceRates,
+            fee:
+              !input.packageId &&
+              ((input.serviceIds?.length ?? 0) > 0 || (input.items?.length ?? 0) > 0)
+                ? 0
+                : input.fee,
           };
 
           let visit: Awaited<ReturnType<typeof q.sendToOpd>>;
@@ -1982,31 +1991,6 @@ const opdRouter = router({
             typeof visit.id === "string"
               ? visit.id
               : null;
-
-          if (hasCustomServiceItems) {
-            const serviceIdsToInsert =
-              input.items && input.items.length > 0
-                ? input.items.map((item) => item.serviceId)
-                : (input.serviceIds ?? []);
-
-            await Promise.all(
-              serviceIdsToInsert.map((serviceId) => {
-                const quantity = Math.max(
-                  1,
-                  Math.floor(Number(derivedServiceTimes[serviceId]) || 1),
-                );
-                const customUnitPrice = customRateMap.get(serviceId);
-                return q.addOpdPatientItem(ctx.clinicOwnerId, {
-                  patientId: input.patientId,
-                  opdVisitId: visitId,
-                  itemType: "service",
-                  serviceId,
-                  quantity,
-                  customUnitPrice,
-                });
-              }),
-            );
-          }
 
           let bill = null;
           if (normalizedInput.issueBillImmediately) {

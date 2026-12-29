@@ -1,8 +1,7 @@
 // File: lib/opdPackageCompletion.ts
 import {
-  computePackageServiceDays,
-  parsePackageDaysFromName,
-  todayISO,
+  computePackageSessions,
+  parsePackageSessionsFromName,
 } from "@shared/clinic";
 
 export type PackageCompletionStatus =
@@ -15,10 +14,10 @@ export type EvaluatedPackage = {
   key: string;
   name: string;
   lastVisitAt: string | null;
-  totalDays: number;
-  daysCompleted: number;
-  daysRemaining: number;
-  allDaysCompleted: boolean;
+  totalSessions: number;
+  sessionsCompleted: number;
+  sessionsRemaining: number;
+  allSessionsCompleted: boolean;
   opdCompletedBillClicked: boolean;
   isCompleted: boolean;
   awaitingOpdBill: boolean;
@@ -139,7 +138,6 @@ export function evaluateOpdPackageCompletion(params?: {
     packageCompleted?: boolean;
     stage?: string;
   };
-  todayStr?: string;
 }): EvaluatedPackageSummary {
   try {
     const safeParams = params ?? {};
@@ -150,8 +148,6 @@ export function evaluateOpdPackageCompletion(params?: {
       : [];
     const visitsList = Array.isArray(safeParams.visitsList) ? safeParams.visitsList : [];
     const billsList = Array.isArray(safeParams.billsList) ? safeParams.billsList : [];
-    const todayStr = safeParams.todayStr || todayISO();
-
     const opdBills = billsList.filter(isOpdBillRecord);
 
     const items: EvaluatedPackage[] = validPackages.map((pkg, idx) => {
@@ -160,24 +156,24 @@ export function evaluateOpdPackageCompletion(params?: {
         "OPD Package";
 
       const rawTotal = Number(
-        pkg.totalDays ??
+        pkg.totalSessions ??
           pkg.sessionsIncluded ??
-          pkg.totalSessions ??
           pkg.daysIncluded ??
           pkg.days ??
-          parsePackageDaysFromName(name) ??
+          pkg.totalDays ??
+          parsePackageSessionsFromName(name) ??
           1,
       );
-      const totalDays = Math.max(
+      const totalSessions = Math.max(
         1,
         Math.floor(Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 1),
       );
 
       const rawCompleted =
-        pkg.daysCompleted ??
-        pkg.completedDays ??
         pkg.sessionsCompleted ??
         pkg.completedSessions ??
+        pkg.daysCompleted ??
+        pkg.completedDays ??
         pkg.usedDays ??
         pkg.usedSessions;
 
@@ -196,28 +192,43 @@ export function evaluateOpdPackageCompletion(params?: {
         safeParams.fallbackStartDate ??
         null;
 
-      const serviceVisitDataAvailable = visitsList.some(
-        (visit) => "hasServices" in visit || "servicesSelected" in visit,
-      );
-      const serviceDates = serviceVisitDataAvailable
-        ? visitsList
-            .filter((visit) => Boolean(visit.hasServices ?? visit.servicesSelected))
-            .map((visit) => visit.visitAt ?? visit.visitDate)
-        : undefined;
-      const computed = computePackageServiceDays({
-        totalDays,
+      const pkgId = pkg.packageId ?? pkg.id ?? pkg.key;
+      const startMs = startDate ? new Date(String(startDate)).getTime() : null;
+      const completedSessionCount = new Set(
+        visitsList
+          .filter((visit) => {
+            if (visit.sessionNumber != null) {
+              return pkgId != null && String(visit.packageId ?? "") === String(pkgId);
+            }
+            if (
+              visit.packageId != null ||
+              !Boolean(visit.hasServices ?? visit.servicesSelected)
+            ) {
+              return false;
+            }
+            const visitDate = new Date(
+              String(visit.visitAt ?? visit.visitDate ?? ""),
+            ).getTime();
+            return (
+              Number.isFinite(visitDate) &&
+              (startMs === null || !Number.isFinite(startMs) || visitDate >= startMs)
+            );
+          })
+          .map((visit, visitIndex) => String(visit.id ?? `visit-${visitIndex}`)),
+      ).size;
+      const computed = computePackageSessions({
+        totalSessions,
         baseCompleted,
-        serviceDates,
-        startDate,
-        todayStr,
+        completedSessionCount,
       });
 
-      const daysCompleted = Math.min(
-        totalDays,
-        Math.max(0, Number(computed.daysCompleted ?? 0)),
+      const sessionsCompleted = Math.min(
+        totalSessions,
+        Math.max(0, Number(computed.sessionsCompleted ?? 0)),
       );
-      const daysRemaining = Math.max(0, totalDays - daysCompleted);
-      const allDaysCompleted = daysRemaining === 0 && daysCompleted >= totalDays;
+      const sessionsRemaining = Math.max(0, totalSessions - sessionsCompleted);
+      const allSessionsCompleted =
+        sessionsRemaining === 0 && sessionsCompleted >= totalSessions;
 
       const pkgStartDateStr = toDateOnly(startDate);
       const opdCompletedBillClicked = hasOpdCompletionOrBillClick({
@@ -228,13 +239,16 @@ export function evaluateOpdPackageCompletion(params?: {
         flags: safeParams.flags,
       });
 
-      // Strictly completed ONLY when all package days are completed AND OPD bill/completion is issued
-      const isCompleted = allDaysCompleted && opdCompletedBillClicked;
-      const awaitingOpdBill = allDaysCompleted && !opdCompletedBillClicked;
+      // Strictly completed only when all package sessions are complete and the OPD bill is issued.
+      const isCompleted = allSessionsCompleted && opdCompletedBillClicked;
+      const awaitingOpdBill = allSessionsCompleted && !opdCompletedBillClicked;
 
-      const percent = allDaysCompleted
+      const percent = allSessionsCompleted
         ? 100
-        : Math.min(100, Math.max(0, Math.round((daysCompleted / totalDays) * 100)));
+        : Math.min(
+            100,
+            Math.max(0, Math.round((sessionsCompleted / totalSessions) * 100)),
+          );
 
       const status: PackageCompletionStatus = isCompleted
         ? "completed"
@@ -248,10 +262,10 @@ export function evaluateOpdPackageCompletion(params?: {
         key: String(pkg.id ?? pkg.packageId ?? `${name}-${idx}`),
         name,
         lastVisitAt: toDateOnly(startDate),
-        totalDays,
-        daysCompleted,
-        daysRemaining,
-        allDaysCompleted,
+        totalSessions,
+        sessionsCompleted,
+        sessionsRemaining,
+        allSessionsCompleted,
         opdCompletedBillClicked,
         isCompleted,
         awaitingOpdBill,

@@ -30,7 +30,7 @@ import { buildRegisterPackageHref } from "@/lib/patientLinks";
 import {
   STAGE_META,
   STAGES,
-  computePackageServiceDays as computeSharedPackageServiceDays,
+  computePackageSessions as computeSharedPackageSessions,
   formatNepaliDate,
   money,
   todayISO,
@@ -55,9 +55,9 @@ type PackageReportRow = {
   patientCode: string;
   phone?: string | null;
   packageName: string;
-  daysCompleted: number;
-  totalDays: number;
-  daysRemaining: number;
+  sessionsCompleted: number;
+  totalSessions: number;
+  sessionsRemaining: number;
   status: "active" | "expiring" | "awaiting_opd_bill" | "completed" | string;
   lastVisitAt?: string | null;
   opdCompleted?: boolean;
@@ -177,38 +177,34 @@ function hasIncompleteOpdPackageForPatient(patient: Record<string, any>): boolea
   return evalSummary.hasIncompletePackage;
 }
 
-function computePackageServiceProgress(
-  row: Pick<PackageReportRow, "totalDays" | "daysCompleted" | "status" | "lastVisitAt">,
-  todayStr: string,
+function computePackageSessionProgress(
+  row: Pick<PackageReportRow, "totalSessions" | "sessionsCompleted" | "status">,
 ) {
-  const totalDays = Math.max(1, Number(row.totalDays ?? 0));
-  const baseCompleted = Math.min(totalDays, Math.max(0, Number(row.daysCompleted ?? 0)));
+  const totalSessions = Math.max(1, Number(row.totalSessions ?? 0));
+  const baseCompleted = Math.min(
+    totalSessions,
+    Math.max(0, Number(row.sessionsCompleted ?? 0)),
+  );
 
-  return computeSharedPackageServiceDays({
-    totalDays,
+  return computeSharedPackageSessions({
+    totalSessions,
     baseCompleted,
-    startDate: null,
-    todayStr,
   });
 }
 
-export function computeInclusivePackageDaysForPatient(
+export function computePackageSessionProgressForPatient(
   pkg: {
-    totalDays?: number | null;
-    daysCompleted?: number | null;
+    totalSessions?: number | null;
+    sessionsCompleted?: number | null;
     status?: string | null;
-    lastVisitAt?: string | null;
   },
-  todayStr: string = todayISO(),
 ) {
-  return computePackageServiceProgress(
+  return computePackageSessionProgress(
     {
-      totalDays: pkg.totalDays ?? 7,
-      daysCompleted: pkg.daysCompleted ?? 0,
+      totalSessions: pkg.totalSessions ?? 7,
+      sessionsCompleted: pkg.sessionsCompleted ?? 0,
       status: pkg.status ?? "active",
-      lastVisitAt: pkg.lastVisitAt ?? null,
     },
-    todayStr,
   );
 }
 
@@ -258,8 +254,6 @@ function PackageSessionTracker({
 
   const normalizedRows = useMemo(() => {
     const rawRows = (packagesQuery.data ?? []) as PackageReportRow[];
-    const today = todayISO();
-
     return rawRows.map((row) => {
       const patientRecord = (patientsById.get(row.patientId) ?? {}) as Record<string, any>;
       const billsList = (patientRecord.bills ?? []) as Array<Record<string, any>>;
@@ -271,8 +265,8 @@ function PackageSessionTracker({
         packagesList: [
           {
             packageName: row.packageName,
-            totalDays: row.totalDays,
-            daysCompleted: row.daysCompleted,
+            totalSessions: row.totalSessions,
+            sessionsCompleted: row.sessionsCompleted,
             lastVisitAt: row.lastVisitAt,
             opdCompleted: row.opdCompleted,
             opdBilled: row.opdBilled,
@@ -289,16 +283,15 @@ function PackageSessionTracker({
           packageCompleted: Boolean(row.packageCompleted ?? patientRecord.packageCompleted),
           stage: String(patientRecord.stage ?? ""),
         },
-        todayStr: today,
       });
 
       const evaluated = evalResult.items[0];
       if (!evaluated) {
-        const fallback = computePackageServiceProgress(row, today);
+        const fallback = computePackageSessionProgress(row);
         return {
           ...row,
-          daysCompleted: fallback.daysCompleted,
-          daysRemaining: fallback.daysRemaining,
+          sessionsCompleted: fallback.sessionsCompleted,
+          sessionsRemaining: fallback.sessionsRemaining,
           status: fallback.status === "completed" ? "awaiting_opd_bill" : fallback.status,
           awaitingOpdBill: fallback.status === "completed",
         };
@@ -306,8 +299,8 @@ function PackageSessionTracker({
 
       return {
         ...row,
-        daysCompleted: evaluated.daysCompleted,
-        daysRemaining: evaluated.daysRemaining,
+        sessionsCompleted: evaluated.sessionsCompleted,
+        sessionsRemaining: evaluated.sessionsRemaining,
         status: evaluated.status,
         awaitingOpdBill: evaluated.awaitingOpdBill,
       };
@@ -321,15 +314,18 @@ function PackageSessionTracker({
       (r) => r.status === "expiring" || r.status === "awaiting_opd_bill",
     ).length;
     const completedCount = normalizedRows.filter((r) => r.status === "completed").length;
-    const maxRemainingDays =
-      activeRows.length > 0 ? Math.max(...activeRows.map((r) => r.daysRemaining)) : 0;
-    const sumPatientDaysRemaining = activeRows.reduce((sum, r) => sum + r.daysRemaining, 0);
+    const maxRemainingSessions =
+      activeRows.length > 0 ? Math.max(...activeRows.map((r) => r.sessionsRemaining)) : 0;
+    const sumPatientSessionsRemaining = activeRows.reduce(
+      (sum, r) => sum + r.sessionsRemaining,
+      0,
+    );
     return {
       activeCount,
       expiringCount,
       completedCount,
-      maxRemainingDays,
-      sumPatientDaysRemaining,
+      maxRemainingSessions,
+      sumPatientSessionsRemaining,
     };
   }, [normalizedRows]);
 
@@ -366,7 +362,7 @@ function PackageSessionTracker({
             <h2 className="font-display text-sm font-bold sm:text-base">Package session tracker</h2>
           </div>
           <p className="text-xs text-muted-foreground">
-            A day counts only when at least one service is selected. Packages complete after all service days and the OPD bill are issued.
+            A session is counted when it is marked complete. Packages complete after all sessions and the OPD bill are issued.
           </p>
         </div>
 
@@ -403,10 +399,10 @@ function PackageSessionTracker({
           <p className="mt-0.5 text-sm font-bold tabular-nums">{stats.activeCount}</p>
         </div>
         <div className="rounded-lg border border-border bg-muted/25 px-3 py-2">
-          <p className="text-[0.65rem] font-semibold text-muted-foreground">Days remaining (max)</p>
-          <p className="mt-0.5 text-sm font-bold tabular-nums">{stats.maxRemainingDays}d</p>
+          <p className="text-[0.65rem] font-semibold text-muted-foreground">Sessions remaining (max)</p>
+          <p className="mt-0.5 text-sm font-bold tabular-nums">{stats.maxRemainingSessions}</p>
           <p className="mt-0.5 text-[0.62rem] text-muted-foreground tabular-nums">
-            {stats.sumPatientDaysRemaining} patient-days sum
+            {stats.sumPatientSessionsRemaining} patient-sessions sum
           </p>
         </div>
         <div className="rounded-lg border border-border bg-muted/25 px-3 py-2">
@@ -460,8 +456,8 @@ function PackageSessionTracker({
               <tr className="border-b border-border text-left text-[0.65rem] font-bold tracking-wide text-muted-foreground uppercase">
                 <th className="py-1.5 pr-3">Patient</th>
                 <th className="py-1.5 pr-3">Package</th>
-                <th className="py-1.5 pr-3">Days completed</th>
-                <th className="py-1.5 pr-3">Days remaining</th>
+                <th className="py-1.5 pr-3">Sessions completed</th>
+                <th className="py-1.5 pr-3">Sessions remaining</th>
                 <th className="py-1.5 pr-3">Status</th>
                 <th className="py-1.5">Last visit</th>
               </tr>
@@ -483,20 +479,21 @@ function PackageSessionTracker({
                   </td>
                   <td className="py-2 pr-3 font-medium">{row.packageName}</td>
                   <td className="py-2 pr-3 tabular-nums">
-                    <span className="font-semibold">{row.daysCompleted}</span> / {row.totalDays} days
+                    <span className="font-semibold">{row.sessionsCompleted}</span> / {row.totalSessions} sessions
                   </td>
                   <td className="py-2 pr-3 tabular-nums">
                     <span
                       className={cn(
                         "font-semibold",
-                        row.daysRemaining === 0
+                        row.sessionsRemaining === 0
                           ? "text-muted-foreground"
-                          : row.daysRemaining <= 2
+                          : row.sessionsRemaining <= 2
                             ? "text-amber-700"
                             : "text-emerald-700",
                       )}
                     >
-                      {row.daysRemaining} {row.daysRemaining === 1 ? "day" : "days"} left
+                      {row.sessionsRemaining}{" "}
+                      {row.sessionsRemaining === 1 ? "session" : "sessions"} left
                     </span>
                   </td>
                   <td className="py-2 pr-3">
@@ -1337,7 +1334,7 @@ export default function ClinicBoard() {
                               variant="outline"
                               title={
                                 blockNewOpdPkg
-                                  ? "Complete all days and issue OPD bill before registering a new package"
+                                  ? "Complete all sessions and issue OPD bill before registering a new package"
                                   : "Package"
                               }
                               className="h-7 rounded-lg px-2 text-xs disabled:cursor-not-allowed disabled:opacity-50"
@@ -1490,7 +1487,7 @@ export default function ClinicBoard() {
                               variant="ghost"
                               title={
                                 blockNewOpdPkg
-                                  ? "Complete all days and issue OPD bill before registering a new package"
+                                  ? "Complete all sessions and issue OPD bill before registering a new package"
                                   : "Package"
                               }
                               className="h-7 rounded-lg px-2 text-xs disabled:cursor-not-allowed disabled:opacity-50"

@@ -71,6 +71,13 @@
       "when": 1797950871955,
       "tag": "0009_certain_sentinels",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1798538934171,
+      "tag": "0010_chubby_crusher_hogan",
+      "breakpoints": true
     }
   ]
 }

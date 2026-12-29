@@ -5,7 +5,7 @@ import {
   billingDays,
   bsToAd,
   calcBill,
-  computePackageServiceDays,
+  computePackageSessions,
   dueOf,
   money,
   round2,
@@ -38,38 +38,32 @@ describe("billingDays", () => {
   });
 });
 
-describe("computePackageServiceDays", () => {
-  it("counts distinct days with selected services, not elapsed calendar days", () => {
+describe("computePackageSessions", () => {
+  it("counts completed sessions without deduplicating by calendar date", () => {
     expect(
-      computePackageServiceDays({
-        totalDays: 5,
-        serviceDates: ["2026-12-01T08:00:00Z", "2026-12-01T14:00:00Z", "2026-12-03"],
-        startDate: "2026-12-01",
-        todayStr: "2026-12-10",
+      computePackageSessions({
+        totalSessions: 5,
+        completedSessionCount: 3,
       }),
-    ).toMatchObject({ daysCompleted: 2, daysRemaining: 3, isCompleted: false });
+    ).toMatchObject({ sessionsCompleted: 3, sessionsRemaining: 2, isCompleted: false });
   });
 
-  it("does not complete a day when no service was selected", () => {
+  it("does not complete a session until it is explicitly counted", () => {
     expect(
-      computePackageServiceDays({
-        totalDays: 3,
-        serviceDates: [],
-        startDate: "2026-12-01",
-        todayStr: "2026-12-10",
+      computePackageSessions({
+        totalSessions: 3,
+        completedSessionCount: 0,
       }),
-    ).toMatchObject({ daysCompleted: 0, daysRemaining: 3, isCompleted: false });
+    ).toMatchObject({ sessionsCompleted: 0, sessionsRemaining: 3, isCompleted: false });
   });
 
-  it("ignores services selected before package start or after today", () => {
+  it("caps completed sessions at the package size", () => {
     expect(
-      computePackageServiceDays({
-        totalDays: 3,
-        serviceDates: ["2026-11-30", "2026-12-01", "2026-12-11"],
-        startDate: "2026-12-01",
-        todayStr: "2026-12-10",
+      computePackageSessions({
+        totalSessions: 3,
+        completedSessionCount: 5,
       }),
-    ).toMatchObject({ daysCompleted: 1, daysRemaining: 2, isCompleted: false });
+    ).toMatchObject({ sessionsCompleted: 3, sessionsRemaining: 0, isCompleted: true });
   });
 });
 

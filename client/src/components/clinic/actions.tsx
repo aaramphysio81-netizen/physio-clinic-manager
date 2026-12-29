@@ -28,6 +28,7 @@ import {
   calcBill,
   dueOf,
   formatDate,
+  formatPackageSessionName as formatPackageNameWithSessions,
   getPatientPackageStatus,
   money,
   round2,
@@ -215,26 +216,27 @@ function persistRoomOptions(options: RoomTypeOption[]) {
   }
 }
 
-function extractPackageDays(
+function extractPackageSessions(
   pkg?: Record<string, unknown> | null,
-  fallbackDays?: number | null,
+  fallbackSessions?: number | null,
 ): number | null {
   if (pkg) {
-    const rawDays = Number(
-      pkg.days ??
-        pkg.totalDays ??
-        pkg.durationDays ??
-        pkg.packageDays ??
+    const rawSessions = Number(
+      pkg.totalSessions ??
         pkg.sessionsIncluded ??
         pkg.sessions ??
+        pkg.totalDays ??
+        pkg.days ??
+        pkg.durationDays ??
+        pkg.packageDays ??
         0,
     );
-    if (Number.isFinite(rawDays) && rawDays > 0) {
-      return Math.floor(rawDays);
+    if (Number.isFinite(rawSessions) && rawSessions > 0) {
+      return Math.floor(rawSessions);
     }
 
     const nameText = String(pkg.name ?? pkg.packageName ?? pkg.label ?? "");
-    const match = nameText.match(/\b(\d+)\s*[\s-]*days?\b/i);
+    const match = nameText.match(/\b(\d+)\s*[\s-]*(?:sessions?|days?)\b/i);
     if (match && Number(match[1]) > 0) {
       return Math.floor(Number(match[1]));
     }
@@ -243,55 +245,20 @@ function extractPackageDays(
     }
   }
 
-  if (typeof fallbackDays === "number" && Number.isFinite(fallbackDays) && fallbackDays > 0) {
-    return Math.floor(fallbackDays);
+  if (
+    typeof fallbackSessions === "number" &&
+    Number.isFinite(fallbackSessions) &&
+    fallbackSessions > 0
+  ) {
+    return Math.floor(fallbackSessions);
   }
 
   return null;
 }
 
-function isSingleSessionPackage(
-  pkg?: Record<string, unknown> | null,
-  days?: number | null,
-  nameCandidate?: string | null,
-): boolean {
-  if (typeof days === "number" && Number.isFinite(days) && days === 1) {
-    return true;
-  }
-  const combined = `${String(pkg?.name ?? pkg?.packageName ?? pkg?.label ?? "")} ${String(nameCandidate ?? "")}`;
-  return /\bsingle\s*session\b/i.test(combined);
-}
-
 function isPackageLabel(text?: string | null): boolean {
   if (!text) return false;
-  return /\b(\d+[\s-]*days?|package|single\s*session)\b/i.test(text);
-}
-
-function formatPackageNameWithDays(
-  rawName?: string | null,
-  days?: number | null,
-): string {
-  const rawStr = String(rawName ?? "").trim();
-  const inlineMatch = rawStr.match(/\b(\d+)\s*[\s-]*days?\b/i);
-  const resolvedDays =
-    typeof days === "number" && Number.isFinite(days) && days > 0
-      ? Math.floor(days)
-      : inlineMatch && Number(inlineMatch[1]) > 0
-        ? Math.floor(Number(inlineMatch[1]))
-        : /\bsingle\s*session\b/i.test(rawStr)
-          ? 1
-          : null;
-
-  const cleanedName = rawStr
-    .replace(/\s*[-–—·|]*\s*\d+\s*[\s-]*days?\b/gi, "")
-    .replace(/\s*\(\s*\d+\s*[\s-]*days?\s*\)/gi, "")
-    .trim();
-
-  const baseName = cleanedName || "Package name";
-  if (resolvedDays && resolvedDays > 0) {
-    return `${baseName} - ${resolvedDays} ${resolvedDays === 1 ? "day" : "days"}`;
-  }
-  return baseName;
+  return /\b(\d+[\s-]*(?:days?|sessions?)|package|single\s*session)\b/i.test(text);
 }
 
 // ── Per-Patient Fixed Service Rates (until completion) ───────────────────────
@@ -351,7 +318,6 @@ function evaluatePatientOpdPackageState(
 ) {
   const pkgList = (patientData?.opdPackages ?? []) as Array<Record<string, unknown>>;
   const visitList = (patientData?.opdVisits ?? []) as Array<Record<string, unknown>>;
-  const billsList = (patientData?.bills ?? []) as Array<Record<string, unknown>>;
   const patientRecord = (patientData?.patient ?? {}) as Record<string, unknown>;
 
   const activePackage = getPatientPackageStatus(
@@ -372,75 +338,48 @@ function evaluatePatientOpdPackageState(
 
   const hasOpdPackage = hasPkgRecord || hasVisitPkgText || hasUnbilledPkg;
 
-  const latestPkg = pkgList.length > 0 ? pkgList[pkgList.length - 1] : null;
-  const resolvedPkgDays = extractPackageDays(
-    latestPkg,
-    Number(activePackage.totalDays ?? 0) > 0 ? Number(activePackage.totalDays) : null,
+  const activePkg =
+    pkgList.find(
+      (pkg) =>
+        String(pkg.packageId ?? pkg.id ?? "") === String(activePackage.activePackageId ?? ""),
+    ) ?? pkgList[pkgList.length - 1] ?? null;
+  const resolvedPkgSessions = extractPackageSessions(
+    activePkg,
+    Number(activePackage.totalSessions ?? 0) > 0 ? Number(activePackage.totalSessions) : null,
   );
 
-  const totalDays = Number(activePackage.totalDays ?? resolvedPkgDays ?? 0);
-  const singleSession = isSingleSessionPackage(
-    latestPkg,
-    totalDays > 0 ? totalDays : resolvedPkgDays,
-    activePackage.activePackageName,
+  const totalSessions = Number(activePackage.totalSessions ?? resolvedPkgSessions ?? 0);
+
+  const completedSessions = Math.max(
+    Number(activePackage.completedSessions ?? 0),
+    Number(activePkg?.sessionsCompleted ?? 0),
   );
-
-  const hasMultiDayPackage =
-    !singleSession &&
-    (Boolean(resolvedPkgDays && resolvedPkgDays > 1) ||
-      totalDays > 1 ||
-      pkgList.some((pkg) => {
-        const daysCount = extractPackageDays(pkg, null);
-        return (
-          (daysCount && daysCount > 1) ||
-          (!isSingleSessionPackage(pkg, daysCount) &&
-            isPackageLabel(String(pkg.name ?? pkg.packageName ?? "")))
-        );
-      }));
-
-  const latestOpdBill = billsList.find((b) => {
-    const kind = String(b.type ?? b.billType ?? b.category ?? "").toLowerCase();
-    return kind === "opd" || kind === "" || !b.admissionId;
-  });
-  const opdCompletedFlag = Boolean(
-    patientRecord.opdCompleted ||
-      patientRecord.packageCompleted ||
-      String(patientRecord.status ?? "").toLowerCase() === "completed",
-  );
-
-  const completedDays = Number(activePackage.completedDays ?? 0);
-  const remainingDays = Number(activePackage.remainingDays ?? 0);
-
-  let isPackageCompleted = true;
-  if (hasMultiDayPackage && !opdCompletedFlag) {
-    if (totalDays > 0) {
-      isPackageCompleted = remainingDays <= 0 && completedDays >= totalDays;
-    } else {
-      isPackageCompleted = !activePackage.hasIncompletePackage && Boolean(latestOpdBill);
-    }
-  }
+  const isPackageCompleted = !activePackage.hasIncompletePackage;
 
   const rawCandidate =
     activePackage.activePackageName ||
-    String(latestPkg?.name ?? latestPkg?.packageName ?? "") ||
+    String(activePkg?.name ?? activePkg?.packageName ?? "") ||
     String(visitList.find((v) => Boolean(v.packageName))?.packageName ?? "") ||
     "Package name";
 
-  const pkgTotalDays = Math.max(1, totalDays || resolvedPkgDays || 1);
-  const pkgDoneDays = Math.max(0, Math.min(pkgTotalDays, completedDays || 0));
+  const pkgTotalSessions = Math.max(1, totalSessions || resolvedPkgSessions || 1);
+  const pkgDoneSessions = Math.max(
+    0,
+    Math.min(pkgTotalSessions, completedSessions || 0),
+  );
 
   return {
     activePackage,
     hasOpdPackage,
-    hasDurationPackage: hasMultiDayPackage,
+    hasSessionPackage: hasPkgRecord || hasVisitPkgText || hasUnbilledPkg,
     isPackageCompleted,
-    hasIncompletePackage: hasMultiDayPackage && !isPackageCompleted,
-    packageLineLabel: formatPackageNameWithDays(
+    hasIncompletePackage: hasPkgRecord && !isPackageCompleted,
+    packageLineLabel: formatPackageNameWithSessions(
       rawCandidate,
-      totalDays > 0 ? totalDays : resolvedPkgDays,
+      totalSessions > 0 ? totalSessions : resolvedPkgSessions,
     ),
-    pkgTotalDays,
-    pkgDoneDays,
+    pkgTotalSessions,
+    pkgDoneSessions,
   };
 }
 
@@ -474,6 +413,10 @@ export function OpdDialog({
   const packagesQuery = trpc.opd.listPackages.useQuery(undefined, {
     enabled: open && effectivePackageMode,
   });
+  const patientQuery = trpc.patients.get.useQuery(
+    { id: patientId },
+    { enabled: open && !effectivePackageMode },
+  );
   const servicesQuery = trpc.opd.listServices.useQuery(undefined, {
     enabled: open && !effectivePackageMode,
   });
@@ -500,6 +443,19 @@ export function OpdDialog({
         : packages.find((pkg) => String(pkg.id) === selectedPackageId) ?? null,
     [packages, selectedPackageId, isOpdPackageBlocked],
   );
+  const packageSessionState = useMemo(
+    () =>
+      evaluatePatientOpdPackageState(
+        patientQuery.data as unknown as Record<string, unknown> | undefined,
+      ),
+    [patientQuery.data],
+  );
+  const isCompletingPackageSession =
+    !isOpdPackageBlocked && !effectivePackageMode && packageSessionState.hasIncompletePackage;
+  const currentSessionNumber = packageSessionState.pkgDoneSessions + 1;
+  const totalPackageSessions = packageSessionState.pkgTotalSessions;
+  const packageStateUnavailable =
+    !effectivePackageMode && !isOpdPackageBlocked && (patientQuery.isLoading || patientQuery.isError);
 
   const services = useMemo(
     () =>
@@ -736,9 +692,9 @@ export function OpdDialog({
 
   const formattedSelectedPkgLabel =
     !isOpdPackageBlocked && selectedPackage
-      ? formatPackageNameWithDays(
+      ? formatPackageNameWithSessions(
           String(selectedPackage.name ?? selectedPackage.packageName ?? ""),
-          extractPackageDays(selectedPackage, null),
+          extractPackageSessions(selectedPackage, null),
         )
       : "No package selected";
 
@@ -746,13 +702,21 @@ export function OpdDialog({
     <Modal
       open={open}
       onClose={onClose}
-      title={effectivePackageMode ? "Select OPD package" : "Daily services & treatment"}
+      title={
+        effectivePackageMode
+          ? "Select OPD package"
+          : isCompletingPackageSession
+            ? "Complete OPD session"
+            : "Daily services & treatment"
+      }
       description={
         effectivePackageMode
           ? `${patientName} · record package name only (not charged as a service)`
-          : isAdmitted
-            ? `${patientName} · admitted in IPD (OPD package disabled; stays in IPD until Discharge)`
-            : `${patientName} · select daily services used today`
+          : isCompletingPackageSession
+            ? `${patientName} · complete session ${currentSessionNumber} of ${totalPackageSessions}`
+            : isAdmitted
+              ? `${patientName} · admitted in IPD (OPD package disabled; stays in IPD until Discharge)`
+              : `${patientName} · select daily services used today`
       }
       footer={
         <div className="flex gap-2">
@@ -768,7 +732,11 @@ export function OpdDialog({
           <Button
             size="sm"
             className="h-8 flex-[1.4] text-xs"
-            disabled={send.isPending || (effectivePackageMode && !selectedPackageId)}
+            disabled={
+              send.isPending ||
+              packageStateUnavailable ||
+              (effectivePackageMode && !selectedPackageId)
+            }
             onClick={() => {
               setError(null);
               if (isOpdPackageBlocked && selectPackageFirst) {
@@ -782,9 +750,9 @@ export function OpdDialog({
                   setError("Please select an OPD package before saving.");
                   return;
                 }
-                const pkgLabel = formatPackageNameWithDays(
+                const pkgLabel = formatPackageNameWithSessions(
                   String(selectedPackage?.name ?? selectedPackage?.packageName ?? ""),
-                  extractPackageDays(selectedPackage, null),
+                  extractPackageSessions(selectedPackage, null),
                 );
                 const combinedNotes = [notes.trim(), `Package: ${pkgLabel}`]
                   .filter(Boolean)
@@ -820,6 +788,7 @@ export function OpdDialog({
                 patientId,
                 packageId: null,
                 packageName: null,
+                completeSession: isCompletingPackageSession,
                 serviceIds: selectedServiceIds,
                 serviceRates: Object.fromEntries(
                   selectedEntries.map((entry) => [entry.id, entry.rate]),
@@ -843,7 +812,13 @@ export function OpdDialog({
             ) : (
               <Stethoscope className="size-3.5" />
             )}
-            {effectivePackageMode ? "Save OPD package" : "Save daily services"}
+            {effectivePackageMode
+              ? "Save OPD package"
+              : isCompletingPackageSession
+                ? `Complete session ${currentSessionNumber}`
+                : packageStateUnavailable
+                  ? "Loading package status…"
+                : "Save daily services"}
           </Button>
         </div>
       }
@@ -867,9 +842,9 @@ export function OpdDialog({
               </option>
               {packages.map((pkg) => (
                 <option key={String(pkg.id)} value={String(pkg.id)}>
-                  {formatPackageNameWithDays(
+                  {formatPackageNameWithSessions(
                     String(pkg.name ?? pkg.packageName ?? ""),
-                    extractPackageDays(pkg, null),
+                    extractPackageSessions(pkg, null),
                   )}
                 </option>
               ))}
@@ -908,6 +883,11 @@ export function OpdDialog({
         </div>
       ) : (
         <div className="space-y-2 text-xs">
+          {patientQuery.isError && (
+            <p className="rounded-lg bg-destructive/10 px-2.5 py-1.5 text-[11px] font-medium text-destructive">
+              Could not load package status: {patientQuery.error.message}
+            </p>
+          )}
           {isOpdPackageBlocked && (
             <div className="rounded-lg border border-amber-300/70 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-950">
               <p className="font-semibold">OPD package registration disabled in IPD</p>
@@ -919,7 +899,11 @@ export function OpdDialog({
           )}
 
           <Field
-            label="Daily services used (bed charge excluded)"
+            label={
+              isCompletingPackageSession
+                ? "Services used in this session (bed charge excluded)"
+                : "Daily services used (bed charge excluded)"
+            }
             htmlFor="opd-extra-services"
             hint={
               isAdmitted
@@ -1061,7 +1045,7 @@ export function OpdDialog({
           </Field>
 
           <Field
-            label="Treatment given today"
+            label={isCompletingPackageSession ? "Treatment given this session" : "Treatment given today"}
             htmlFor="opd-notes"
             hint="Modality, exercises, manual therapy…"
           >
@@ -1191,14 +1175,14 @@ export function CompleteOpdDialog({
 
   const {
     hasOpdPackage,
-    hasDurationPackage,
+    hasSessionPackage,
     isPackageCompleted,
     packageLineLabel,
-    pkgTotalDays,
-    pkgDoneDays,
+    pkgTotalSessions,
+    pkgDoneSessions,
   } = pkgEvaluation;
 
-  const isEarlyStopIncompletePackage = hasDurationPackage && !isPackageCompleted;
+  const isEarlyStopIncompletePackage = hasSessionPackage && !isPackageCompleted;
   const staffBlockedForEarlyStop = isEarlyStopIncompletePackage && !isOwner;
 
   const advanceReceipts = useMemo(() => {
@@ -1319,7 +1303,7 @@ export function CompleteOpdDialog({
             onClick={() => {
               if (staffBlockedForEarlyStop) {
                 setError(
-                  "Package days are not completed. Only the owner can issue a bill when a patient stops early.",
+                  "Package sessions are not completed. Only the owner can issue a bill when a patient stops early.",
                 );
                 return;
               }
@@ -1358,12 +1342,12 @@ export function CompleteOpdDialog({
         {isEarlyStopIncompletePackage && (
           <div className="rounded-xl border border-amber-200 bg-amber-50/90 p-3 text-xs text-amber-950">
             <p className="font-semibold">
-              {packageLineLabel} incomplete ({pkgDoneDays}/{pkgTotalDays} days completed)
+              {packageLineLabel} incomplete ({pkgDoneSessions}/{pkgTotalSessions} sessions completed)
             </p>
             <p className="mt-0.5 text-[11px] text-amber-800">
               {staffBlockedForEarlyStop
-                ? "Patient stopped before completing all package days. Only the owner can issue a bill."
-                : "Package ended early before all days were completed."}
+                ? "Patient stopped before completing all package sessions. Only the owner can issue a bill."
+                : "Package ended early before all sessions were completed."}
             </p>
           </div>
         )}
@@ -1831,7 +1815,8 @@ export function AdmitDialog({
             <p className="mt-0.5 text-[11px]">
               <strong>{patientName}</strong> is currently registered under{" "}
               <strong>{pkgEvaluation.packageLineLabel}</strong> (
-              {pkgEvaluation.pkgDoneDays}/{pkgEvaluation.pkgTotalDays} days completed). Complete
+              {pkgEvaluation.pkgDoneSessions}/{pkgEvaluation.pkgTotalSessions} sessions completed).
+              Complete
               the OPD package and issue the OPD bill before admitting to IPD.
             </p>
           </div>

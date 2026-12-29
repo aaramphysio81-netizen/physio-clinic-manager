@@ -15,9 +15,9 @@ export type VisitDetailEntry = {
 
 export type VisitPackageSummary = {
   name: string;
-  daysCompleted: number;
-  totalDays: number;
-  daysRemaining: number;
+  sessionsCompleted: number;
+  totalSessions: number;
+  sessionsRemaining: number;
   statusText: string;
   isCompleted: boolean;
 };
@@ -70,7 +70,6 @@ export type BuildVisitWiseHistoryInput = {
   billsList?: Array<Record<string, any>> | null;
   receiptsList?: Array<Record<string, any>> | null;
   currency?: string;
-  todayStr?: string;
 };
 
 function safeArray<T = Record<string, any>>(val: unknown): T[] {
@@ -141,7 +140,6 @@ export function buildVisitWiseHistory({
   billsList,
   receiptsList,
   currency = "NPR",
-  todayStr,
 }: BuildVisitWiseHistoryInput): VisitHistoryGroup[] {
   const patientObj = patient && typeof patient === "object" ? patient : {};
   const visits = safeArray(opdVisits ?? patientObj.opdVisits ?? patientObj.visits);
@@ -161,7 +159,6 @@ export function buildVisitWiseHistory({
       packageCompleted: Boolean(patientObj.packageCompleted),
       stage: String(patientObj.stage ?? ""),
     },
-    todayStr,
   });
 
   const opdBills = bills.filter((b) => {
@@ -260,16 +257,16 @@ export function buildVisitWiseHistory({
         ? "Completed"
         : pkg.awaitingOpdBill
           ? "Pending OPD bill"
-          : `${pkg.daysRemaining}d left`;
+          : `${pkg.sessionsRemaining} sessions left`;
       const datePrefix = pkgDate ? `${safeFormatDate(pkgDate)} · ` : "";
       pushUnique(
-        `${datePrefix}${pkgName}: ${pkg.daysCompleted}/${pkg.totalDays} days (${statusText})`,
+        `${datePrefix}${pkgName}: ${pkg.sessionsCompleted}/${pkg.totalSessions} sessions (${statusText})`,
       );
       mappedPackages.push({
         name: pkgName,
-        daysCompleted: Number(pkg.daysCompleted ?? 0),
-        totalDays: Number(pkg.totalDays ?? 0),
-        daysRemaining: Number(pkg.daysRemaining ?? 0),
+        sessionsCompleted: Number(pkg.sessionsCompleted ?? 0),
+        totalSessions: Number(pkg.totalSessions ?? 0),
+        sessionsRemaining: Number(pkg.sessionsRemaining ?? 0),
         statusText,
         isCompleted: Boolean(pkg.isCompleted),
       });

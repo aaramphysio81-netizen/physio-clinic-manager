@@ -44,9 +44,9 @@ function checkHasActiveOpd(
       return false;
     }
 
-    const daysRemaining = Number(pkg?.daysRemaining);
+    const sessionsRemaining = Number(pkg?.sessionsRemaining);
     const hasBillIssued = Boolean(pkg?.hasBillIssued || pkg?.billId);
-    if (Number.isFinite(daysRemaining) && daysRemaining <= 0 && hasBillIssued) {
+    if (Number.isFinite(sessionsRemaining) && sessionsRemaining <= 0 && hasBillIssued) {
       return false;
     }
 

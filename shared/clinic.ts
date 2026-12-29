@@ -428,84 +428,91 @@ export type ActivePackageStatus = {
   hasIncompletePackage: boolean;
   activePackageId: string | null;
   activePackageName: string | null;
-  completedDays: number;
-  totalDays: number;
-  remainingDays: number;
+  completedSessions: number;
+  totalSessions: number;
+  remainingSessions: number;
 };
 
-export function parsePackageDaysFromName(name: string): number {
-  const match = String(name || "").match(/(\d+)\s*[- ]?\s*day/i);
+export function parsePackageSessionsFromName(name: string): number {
+  const match = String(name || "").match(/(\d+)\s*[- ]?\s*(?:sessions?|days?|d)\b/i);
   return match ? Number(match[1]) : 0;
 }
 
-/** Counts only distinct package days on which at least one service was selected. */
-export function computePackageServiceDays({
-  totalDays,
+export function formatPackageSessionName(name?: string | null, sessions?: number | null): string {
+  const rawName = String(name ?? "").trim();
+  const inlineCount = parsePackageSessionsFromName(rawName);
+  const sessionCount =
+    typeof sessions === "number" && Number.isFinite(sessions) && sessions > 0
+      ? Math.floor(sessions)
+      : inlineCount > 0
+        ? inlineCount
+        : /\bsingle\s*session\b/i.test(rawName)
+          ? 1
+          : null;
+  const baseName =
+    rawName
+      .replace(/\s*[-–—·|]*\s*\d+\s*[- ]*(?:sessions?|days?|d)\b/gi, "")
+      .replace(/\s*\(\s*\d+\s*[- ]*(?:sessions?|days?|d)\s*\)/gi, "")
+      .trim() || "Package name";
+
+  return sessionCount
+    ? `${baseName} - ${sessionCount} ${sessionCount === 1 ? "session" : "sessions"}`
+    : baseName;
+}
+
+/** Counts completed OPD sessions, independent of the dates they occurred on. */
+export function computePackageSessions({
+  totalSessions,
   baseCompleted = 0,
-  serviceDates,
-  startDate,
-  todayStr = todayISO(),
+  completedSessionCount,
 }: {
-  totalDays: number;
+  totalSessions: number;
   baseCompleted?: number;
-  serviceDates?: unknown[];
-  startDate: unknown;
-  todayStr?: string;
+  completedSessionCount?: number;
 }): {
-  daysCompleted: number;
-  daysRemaining: number;
+  sessionsCompleted: number;
+  sessionsRemaining: number;
   isCompleted: boolean;
   status: "active" | "expiring" | "completed";
 } {
   const safeBase = Math.max(0, safeNum(baseCompleted, 0));
-  const safeTotal = totalDays > 0 ? totalDays : Math.max(1, safeBase || 1);
-  const startMs = toDayUtcMs(startDate);
-  const endMs = toDayUtcMs(todayStr);
+  const safeTotal = totalSessions > 0 ? totalSessions : Math.max(1, safeBase || 1);
+  const sessionsCompleted = Math.min(
+    safeTotal,
+    Math.max(safeBase, Math.max(0, safeNum(completedSessionCount ?? safeBase, 0))),
+  );
+  const sessionsRemaining = Math.max(0, safeTotal - sessionsCompleted);
+  const isCompleted = sessionsRemaining === 0;
+  const status = isCompleted
+    ? "completed"
+    : sessionsRemaining <= 2
+      ? "expiring"
+      : "active";
 
-  const daysCompleted = serviceDates === undefined
-    ? Math.min(safeTotal, safeBase)
-    : Math.min(
-        safeTotal,
-        new Set(
-          serviceDates
-            .map(toDayUtcMs)
-            .filter(
-              (dayMs): dayMs is number =>
-                dayMs !== null &&
-                (startMs === null || dayMs >= startMs) &&
-                (endMs === null || dayMs <= endMs),
-            ),
-        ).size,
-      );
-
-  const daysRemaining = Math.max(0, safeTotal - daysCompleted);
-  const isCompleted = daysRemaining === 0;
-  const status = isCompleted ? "completed" : daysRemaining <= 2 ? "expiring" : "active";
-
-  return { daysCompleted, daysRemaining, isCompleted, status };
+  return { sessionsCompleted, sessionsRemaining, isCompleted, status };
 }
 
 /**
  * Checks whether a patient currently has an incomplete OPD package.
  * - Blocks assigning another package while `hasIncompletePackage` is true.
- * - Blocks issuing a bill for the package until `remainingDays === 0`.
+ * - Blocks issuing a bill for the package until `remainingSessions === 0`.
  */
 export function getPatientPackageStatus(
   packages: Array<Record<string, any>>,
   opdVisits: Array<Record<string, any>> = [],
   fallbackStartDate?: unknown,
-  todayStr: string = todayISO(),
+  _todayStr: string = todayISO(),
 ): ActivePackageStatus {
   for (let idx = 0; idx < packages.length; idx += 1) {
     const pkg = packages[idx];
     const pkgName = String(pkg.packageName ?? pkg.name ?? "OPD Package");
-    const total = safeNum(
+    const totalSessions = safeNum(
       pkg.sessionsIncluded ??
         pkg.totalSessions ??
-        pkg.totalDays ??
         pkg.daysIncluded ??
         pkg.days ??
-        parsePackageDaysFromName(pkgName),
+        pkg.totalDays ??
+        parsePackageSessionsFromName(pkgName),
       0,
     );
     const completedRaw =
@@ -514,7 +521,8 @@ export function getPatientPackageStatus(
       pkg.completedDays ??
       pkg.daysCompleted ??
       pkg.usedSessions ??
-      pkg.usedDays;
+      pkg.usedDays ??
+      0;
     const baseCompleted =
       completedRaw != null ? safeNum(completedRaw, 0) : 0;
     const startDate =
@@ -525,30 +533,40 @@ export function getPatientPackageStatus(
       (idx === 0 ? opdVisits[0]?.visitDate : undefined) ??
       fallbackStartDate;
 
-    const serviceVisitDataAvailable = opdVisits.some(
-      (visit) => "hasServices" in visit || "servicesSelected" in visit,
-    );
-    const serviceDates = serviceVisitDataAvailable
-      ? opdVisits
-          .filter((visit) => Boolean(visit.hasServices ?? visit.servicesSelected))
-          .map((visit) => visit.visitAt ?? visit.visitDate)
-      : undefined;
-    const { daysCompleted, daysRemaining, isCompleted } = computePackageServiceDays({
-      totalDays: total,
+    const packageId = pkg.packageId ?? pkg.id;
+    const startMs = toDayUtcMs(startDate);
+    const completedSessionCount = new Set(
+      opdVisits
+        .filter((visit) => {
+          if (visit.sessionNumber != null) {
+            return packageId != null && String(visit.packageId ?? "") === String(packageId);
+          }
+          if (
+            visit.packageId != null ||
+            !Boolean(visit.hasServices ?? visit.servicesSelected)
+          ) {
+            return false;
+          }
+          const visitMs = toDayUtcMs(visit.visitAt ?? visit.visitDate);
+          return visitMs !== null && (startMs === null || visitMs >= startMs);
+        })
+        .map((visit, visitIndex) => String(visit.id ?? `visit-${visitIndex}`)),
+    ).size;
+    const progress = computePackageSessions({
+      totalSessions,
       baseCompleted,
-      serviceDates,
-      startDate,
-      todayStr,
+      completedSessionCount,
     });
 
-    if (!isCompleted) {
+    if (!progress.isCompleted) {
       return {
         hasIncompletePackage: true,
-        activePackageId: pkg.id != null ? String(pkg.id) : null,
+        activePackageId: (pkg.packageId ?? pkg.id) != null ? String(pkg.packageId ?? pkg.id) : null,
         activePackageName: pkgName,
-        completedDays: daysCompleted,
-        totalDays: total > 0 ? total : Math.max(1, daysCompleted),
-        remainingDays: daysRemaining,
+        completedSessions: progress.sessionsCompleted,
+        totalSessions:
+          totalSessions > 0 ? totalSessions : Math.max(1, progress.sessionsCompleted),
+        remainingSessions: progress.sessionsRemaining,
       };
     }
   }
@@ -557,8 +575,8 @@ export function getPatientPackageStatus(
     hasIncompletePackage: false,
     activePackageId: null,
     activePackageName: null,
-    completedDays: 0,
-    totalDays: 0,
-    remainingDays: 0,
+    completedSessions: 0,
+    totalSessions: 0,
+    remainingSessions: 0,
   };
 }

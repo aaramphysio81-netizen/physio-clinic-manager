@@ -163,6 +163,8 @@ export const opdVisits = pgTable(
     fee: numeric("fee", { precision: 12, scale: 2 }).notNull().default("0"),
     treatmentNotes: text("treatment_notes"),
     sessionsPlanned: integer("sessions_planned"),
+    packageId: uuid("package_id").references(() => opdPackages.id, { onDelete: "set null" }),
+    sessionNumber: integer("session_number"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [

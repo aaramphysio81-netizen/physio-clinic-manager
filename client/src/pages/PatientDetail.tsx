@@ -184,10 +184,10 @@ function VisitDetailModal({
                   <div>
                     <p className="font-semibold">{pkg.name}</p>
                     <p className="text-[0.68rem] text-muted-foreground">
-                      {pkg.daysCompleted} / {pkg.totalDays} days ·{" "}
-                      {pkg.daysRemaining === 0
-                        ? "0 days left"
-                        : `${pkg.daysRemaining} ${pkg.daysRemaining === 1 ? "day" : "days"} left`}
+                      {pkg.sessionsCompleted} / {pkg.totalSessions} sessions ·{" "}
+                      {pkg.sessionsRemaining === 0
+                        ? "0 sessions left"
+                        : `${pkg.sessionsRemaining} ${pkg.sessionsRemaining === 1 ? "session" : "sessions"} left`}
                     </p>
                   </div>
                   <Pill
@@ -725,7 +725,7 @@ function computeLiveDays(admittedAt: string | null | undefined): number {
 
 function isMultiDayPackageText(input?: string | null): boolean {
   if (!input) return false;
-  return /\b(7[\s-]*day|15[\s-]*day|30[\s-]*day|package)\b/i.test(input);
+  return /\b(7[\s-]*(?:day|session)|15[\s-]*(?:day|session)|30[\s-]*(?:day|session)|package)\b/i.test(input);
 }
 
 export default function PatientDetail({
@@ -908,7 +908,7 @@ export default function PatientDetail({
     ],
   );
 
-  // Completed ONLY when all package days are done AND OPD completion / bill has been issued
+  // Completed only when all package sessions are done and the OPD bill has been issued.
   const hasIncompleteOpdPackage = packageEval.hasIncompletePackage;
 
   const hasOpdPackage = useMemo(() => {
@@ -1296,11 +1296,15 @@ export default function PatientDetail({
                   <Button
                     type="button"
                     size="sm"
-                    disabled={!hasOpdServicesOrVisits}
+                    disabled={
+                      !hasOpdServicesOrVisits || (pkgStatus.hasIncompletePackage && !isOwner)
+                    }
                     title={
-                      hasOpdServicesOrVisits
-                        ? "OPD completed / Issue bill"
-                        : "Add an OPD visit, package, or service first"
+                      !hasOpdServicesOrVisits
+                        ? "Add an OPD visit, package, or service first"
+                        : pkgStatus.hasIncompletePackage && !isOwner
+                          ? "Complete all package sessions before issuing the OPD bill"
+                          : "OPD completed / Issue bill"
                     }
                     className="h-6 gap-1 rounded-md bg-teal-700 px-2 text-[0.64rem] font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50"
                     onClick={() => setDialog({ kind: "complete_opd" })}
@@ -1389,7 +1393,7 @@ export default function PatientDetail({
                   <PackageCheck className="size-3.5 text-muted-foreground" /> OPD packages
                 </h2>
                 <span className="text-[0.6rem] text-muted-foreground">
-                  Completed only after all days & OPD bill issued
+                  Completed only after all sessions & OPD bill issued
                 </span>
               </div>
 
@@ -1422,14 +1426,14 @@ export default function PatientDetail({
                     </div>
                     <div className="mt-1 flex items-center justify-between gap-2 text-[0.6rem] tabular-nums">
                       <span className="text-muted-foreground">
-                        {pkg.daysCompleted} / {pkg.totalDays} days completed
+                        {pkg.sessionsCompleted} / {pkg.totalSessions} sessions completed
                       </span>
                       <span className="font-semibold text-foreground">
-                        {pkg.allDaysCompleted
-                          ? "0 days remaining"
-                          : pkg.daysRemaining === 1
-                            ? "1 day remaining"
-                            : `${pkg.daysRemaining} days remaining`}
+                        {pkg.allSessionsCompleted
+                          ? "0 sessions remaining"
+                          : pkg.sessionsRemaining === 1
+                            ? "1 session remaining"
+                            : `${pkg.sessionsRemaining} sessions remaining`}
                       </span>
                     </div>
                   </div>

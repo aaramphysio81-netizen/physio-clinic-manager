@@ -32,7 +32,11 @@ import { Select } from "@/components/clinic/form";
 import { useInstallPrompt } from "@/components/clinic/useInstallPrompt";
 import { ChartOfAccountsSection } from "@/pages/Accounting";
 import { FiscalYearManager } from "@/components/FiscalYearManager";
-import { formatNepaliDate, todayISO } from "@shared/clinic";
+import {
+  formatNepaliDate,
+  formatPackageSessionName,
+  todayISO,
+} from "@shared/clinic";
 import {
   USER_ROLES,
   ROLE_LABELS,
@@ -442,7 +446,7 @@ export default function Settings() {
   // Add / Edit / Delete OPD Package state
   const [addPkgOpen, setAddPkgOpen] = useState(false);
   const [pkgName, setPkgName] = useState("");
-  const [pkgDays, setPkgDays] = useState("7");
+  const [pkgSessions, setPkgSessions] = useState("7");
   const [pkgPrice, setPkgPrice] = useState("");
   const [pkgDesc, setPkgDesc] = useState("");
   const [pkgErr, setPkgErr] = useState<string | null>(null);
@@ -450,7 +454,7 @@ export default function Settings() {
 
   const [editingPackage, setEditingPackage] = useState<EditableOpdPackage | null>(null);
   const [editPkgName, setEditPkgName] = useState("");
-  const [editPkgDays, setEditPkgDays] = useState("7");
+  const [editPkgSessions, setEditPkgSessions] = useState("7");
   const [editPkgPrice, setEditPkgPrice] = useState("");
   const [editPkgDesc, setEditPkgDesc] = useState("");
   const [editPkgErr, setEditPkgErr] = useState<string | null>(null);
@@ -553,10 +557,10 @@ export default function Settings() {
     onSuccess: async (created) => {
       setPkgErr(null);
       setPkgMsg(
-        `Added "${created.name}" (${created.sessionsIncluded} days · ${activeCurrency} ${Number(created.price)}).`,
+        `Added "${created.name}" (${created.sessionsIncluded} sessions · ${activeCurrency} ${Number(created.price)}).`,
       );
       setPkgName("");
-      setPkgDays("7");
+      setPkgSessions("7");
       setPkgPrice("");
       setPkgDesc("");
       setAddPkgOpen(false);
@@ -577,7 +581,7 @@ export default function Settings() {
       setPkgErr(null);
       setEditingPackage(null);
       setPkgMsg(
-        `Updated "${updated.name}" (${updated.sessionsIncluded} days · ${activeCurrency} ${Number(updated.price)}).`,
+        `Updated "${updated.name}" (${updated.sessionsIncluded} sessions · ${activeCurrency} ${Number(updated.price)}).`,
       );
       await Promise.all([
         utils.opd.listPackages.invalidate(),
@@ -691,7 +695,7 @@ export default function Settings() {
     setConfirmDeletePackageId(null);
     setEditingPackage(pkg);
     setEditPkgName(pkg.name);
-    setEditPkgDays(String(pkg.sessionsIncluded || 1));
+    setEditPkgSessions(String(pkg.sessionsIncluded || 1));
     setEditPkgPrice(String(Number(pkg.price) || 0));
     setEditPkgDesc(pkg.description ?? "");
   }
@@ -701,14 +705,14 @@ export default function Settings() {
     if (!editingPackage || !isStrictOwner) return;
     setEditPkgErr(null);
 
-    const parsedDays = Number(editPkgDays);
+    const parsedSessions = Number(editPkgSessions);
     const parsedPrice = Number(editPkgPrice);
 
     if (!editPkgName.trim() || editPkgName.trim().length < 2) {
       return setEditPkgErr("Package name must be at least 2 characters.");
     }
-    if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 500) {
-      return setEditPkgErr("Enter a valid number of days/sessions (1 to 500).");
+    if (!Number.isInteger(parsedSessions) || parsedSessions < 1 || parsedSessions > 500) {
+      return setEditPkgErr("Enter a valid number of sessions (1 to 500).");
     }
     if (Number.isNaN(parsedPrice) || parsedPrice < 0) {
       return setEditPkgErr("Enter a valid package rate.");
@@ -717,7 +721,7 @@ export default function Settings() {
     updatePackage.mutate({
       id: editingPackage.id,
       name: editPkgName.trim(),
-      sessionsIncluded: parsedDays,
+      sessionsIncluded: parsedSessions,
       price: parsedPrice,
       description: editPkgDesc.trim() || null,
     });
@@ -819,12 +823,17 @@ export default function Settings() {
     });
   }
 
-  function openPackagePreset(name: string, days: number, price: number, description?: string) {
+  function openPackagePreset(
+    name: string,
+    sessions: number,
+    price: number,
+    description?: string,
+  ) {
     if (!canEditSettings) return;
     setPkgErr(null);
     setPkgMsg(null);
     setPkgName(name);
-    setPkgDays(String(days));
+    setPkgSessions(String(sessions));
     setPkgPrice(String(price));
     setPkgDesc(description ?? "");
     setAddPkgOpen(true);
@@ -867,14 +876,14 @@ export default function Settings() {
     setPkgErr(null);
     setPkgMsg(null);
 
-    const parsedDays = Number(pkgDays);
+    const parsedSessions = Number(pkgSessions);
     const parsedPrice = Number(pkgPrice);
 
     if (!pkgName.trim()) {
       return setPkgErr("Enter a package name.");
     }
-    if (!Number.isInteger(parsedDays) || parsedDays < 1) {
-      return setPkgErr("Enter a valid number of days/sessions (at least 1).");
+    if (!Number.isInteger(parsedSessions) || parsedSessions < 1) {
+      return setPkgErr("Enter a valid number of sessions (at least 1).");
     }
     if (Number.isNaN(parsedPrice) || parsedPrice < 0) {
       return setPkgErr("Enter a valid package price.");
@@ -883,7 +892,7 @@ export default function Settings() {
     createPackage.mutate({
       name: pkgName.trim(),
       description: pkgDesc.trim() || null,
-      sessionsIncluded: parsedDays,
+      sessionsIncluded: parsedSessions,
       price: parsedPrice,
     });
   }
@@ -1012,7 +1021,7 @@ export default function Settings() {
 
       <Panel
         title="OPD packages"
-        hint="Multi-day or session packages for OPD patients (e.g. 7 days for 2500 or 15 days for 4500)."
+        hint="Session-based OPD packages (e.g. 7 sessions for 2500 or 15 sessions for 4500)."
       >
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1030,10 +1039,10 @@ export default function Settings() {
                   size="sm"
                   className="rounded-lg text-xs"
                   onClick={() =>
-                    openPackagePreset("7-Day OPD Package", 7, 2500, "7 days OPD treatment package")
+                    openPackagePreset("7-Session OPD Package", 7, 2500, "7-session OPD treatment package")
                   }
                 >
-                  7 days · 2500
+                  7 sessions · 2500
                 </Button>
                 <Button
                   type="button"
@@ -1041,10 +1050,10 @@ export default function Settings() {
                   size="sm"
                   className="rounded-lg text-xs"
                   onClick={() =>
-                    openPackagePreset("15-Day OPD Package", 15, 4500, "15 days OPD treatment package")
+                    openPackagePreset("15-Session OPD Package", 15, 4500, "15-session OPD treatment package")
                   }
                 >
-                  15 days · 4500
+                  15 sessions · 4500
                 </Button>
                 <Button
                   type="button"
@@ -1054,7 +1063,7 @@ export default function Settings() {
                     setPkgErr(null);
                     setPkgMsg(null);
                     setPkgName("");
-                    setPkgDays("7");
+                    setPkgSessions("7");
                     setPkgPrice("");
                     setPkgDesc("");
                     setAddPkgOpen(true);
@@ -1097,10 +1106,13 @@ export default function Settings() {
                     className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
                   >
                     <div className="min-w-0 flex-1">
-                      <p className="truncate font-medium">{pkg.name}</p>
+                      <p className="truncate font-medium">
+                        {formatPackageSessionName(pkg.name, pkg.sessionsIncluded)}
+                      </p>
                       <p className="truncate text-xs text-muted-foreground">
                         {pkg.sessionsIncluded}{" "}
-                        {pkg.sessionsIncluded === 1 ? "day/session" : "days/sessions"}
+                        {pkg.sessionsIncluded}{" "}
+                        {pkg.sessionsIncluded === 1 ? "session" : "sessions"}
                         {pkg.description ? ` · ${pkg.description}` : ""}
                       </p>
                     </div>
@@ -1638,7 +1650,7 @@ export default function Settings() {
               <div>
                 <h3 className="text-base font-semibold">Edit OPD package</h3>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  Update the package title, number of days/sessions, rate, or description.
+                  Update the package title, number of sessions, rate, or description.
                 </p>
               </div>
               <Button
@@ -1659,20 +1671,20 @@ export default function Settings() {
                   id="epkg-name"
                   value={editPkgName}
                   onChange={(e) => setEditPkgName(e.target.value)}
-                  placeholder="e.g. 7-Day OPD Package"
+                  placeholder="e.g. 7-Session OPD Package"
                   required
                 />
               </Field>
 
               <div className="grid grid-cols-2 gap-3">
-                <Field label="Days / sessions" htmlFor="epkg-days" hint="e.g. 7 or 15">
+                <Field label="Sessions included" htmlFor="epkg-sessions" hint="e.g. 7 or 15">
                   <Input
-                    id="epkg-days"
+                    id="epkg-sessions"
                     type="number"
                     min={1}
                     max={500}
-                    value={editPkgDays}
-                    onChange={(e) => setEditPkgDays(e.target.value)}
+                    value={editPkgSessions}
+                    onChange={(e) => setEditPkgSessions(e.target.value)}
                     required
                   />
                 </Field>
@@ -1907,7 +1919,7 @@ export default function Settings() {
               <div>
                 <h3 className="text-base font-semibold">Add OPD package</h3>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  Set the package title, number of days/sessions, and total rate.
+                  Set the package title, number of sessions, and total rate.
                 </p>
               </div>
               <Button
@@ -1928,20 +1940,20 @@ export default function Settings() {
                   id="pkg-name"
                   value={pkgName}
                   onChange={(e) => setPkgName(e.target.value)}
-                  placeholder="e.g. 7-Day OPD Package"
+                  placeholder="e.g. 7-Session OPD Package"
                   required
                 />
               </Field>
 
               <div className="grid grid-cols-2 gap-3">
-                <Field label="Days / sessions" htmlFor="pkg-days" hint="e.g. 7 or 15">
+                <Field label="Sessions included" htmlFor="pkg-sessions" hint="e.g. 7 or 15">
                   <Input
-                    id="pkg-days"
+                    id="pkg-sessions"
                     type="number"
                     min={1}
                     max={500}
-                    value={pkgDays}
-                    onChange={(e) => setPkgDays(e.target.value)}
+                    value={pkgSessions}
+                    onChange={(e) => setPkgSessions(e.target.value)}
                     required
                   />
                 </Field>

@@ -204,6 +204,8 @@ var opdVisits = pgTable(
     fee: numeric("fee", { precision: 12, scale: 2 }).notNull().default("0"),
     treatmentNotes: text("treatment_notes"),
     sessionsPlanned: integer("sessions_planned"),
+    packageId: uuid("package_id").references(() => opdPackages.id, { onDelete: "set null" }),
+    sessionNumber: integer("session_number"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
   },
   (t2) => [
@@ -1674,33 +1676,25 @@ var BS_MONTH_DAYS = {
 };
 var BS_YEARS = Object.keys(BS_MONTH_DAYS).map(Number);
 var ANCHOR_AD_UTC_MS = Date.UTC(2023, 3, 14);
-function parsePackageDaysFromName(name) {
-  const match = String(name || "").match(/(\d+)\s*[- ]?\s*day/i);
+function parsePackageSessionsFromName(name) {
+  const match = String(name || "").match(/(\d+)\s*[- ]?\s*(?:sessions?|days?|d)\b/i);
   return match ? Number(match[1]) : 0;
 }
-function computePackageServiceDays({
-  totalDays,
+function computePackageSessions({
+  totalSessions,
   baseCompleted = 0,
-  serviceDates,
-  startDate,
-  todayStr = todayISO()
+  completedSessionCount
 }) {
   const safeBase = Math.max(0, safeNum(baseCompleted, 0));
-  const safeTotal = totalDays > 0 ? totalDays : Math.max(1, safeBase || 1);
-  const startMs = toDayUtcMs(startDate);
-  const endMs = toDayUtcMs(todayStr);
-  const daysCompleted = serviceDates === void 0 ? Math.min(safeTotal, safeBase) : Math.min(
+  const safeTotal = totalSessions > 0 ? totalSessions : Math.max(1, safeBase || 1);
+  const sessionsCompleted = Math.min(
     safeTotal,
-    new Set(
-      serviceDates.map(toDayUtcMs).filter(
-        (dayMs) => dayMs !== null && (startMs === null || dayMs >= startMs) && (endMs === null || dayMs <= endMs)
-      )
-    ).size
+    Math.max(safeBase, Math.max(0, safeNum(completedSessionCount ?? safeBase, 0)))
   );
-  const daysRemaining = Math.max(0, safeTotal - daysCompleted);
-  const isCompleted = daysRemaining === 0;
-  const status = isCompleted ? "completed" : daysRemaining <= 2 ? "expiring" : "active";
-  return { daysCompleted, daysRemaining, isCompleted, status };
+  const sessionsRemaining = Math.max(0, safeTotal - sessionsCompleted);
+  const isCompleted = sessionsRemaining === 0;
+  const status = isCompleted ? "completed" : sessionsRemaining <= 2 ? "expiring" : "active";
+  return { sessionsCompleted, sessionsRemaining, isCompleted, status };
 }
 
 // shared/accounting.ts
@@ -4167,7 +4161,7 @@ async function assertNoActiveOpdPackageForAdmission(ownerId, patientId, fallback
   const activeIncomplete = pkgList.find((p) => !p.isCompleted);
   if (activeIncomplete) {
     throw new Error(
-      `Cannot admit patient to IPD while OPD package "${activeIncomplete.packageName}" is still in progress (${activeIncomplete.daysCompleted}/${activeIncomplete.totalDays} days completed, ${activeIncomplete.daysRemaining} days remaining). Complete the current OPD package first.`
+      `Cannot admit patient to IPD while OPD package "${activeIncomplete.packageName}" is still in progress (${activeIncomplete.sessionsCompleted}/${activeIncomplete.totalSessions} sessions completed, ${activeIncomplete.sessionsRemaining} sessions remaining). Complete the current OPD package first.`
     );
   }
 }
@@ -4941,16 +4935,18 @@ async function getPatientPackageProgressList(ownerId, patientId, fallbackStartDa
   ]);
   const pkgById = new Map(pkgRows.map((p) => [p.id, p]));
   const visitById = new Map(visitRows.map((v) => [v.id, v]));
-  const todayStr = todayISO();
+  const serviceVisitIds = new Set(
+    serviceItemRows.map((item) => item.opdVisitId).filter((id) => Boolean(id))
+  );
   const grouped = /* @__PURE__ */ new Map();
   for (const item of pkgItemRows) {
     const pkg = item.packageId ? pkgById.get(item.packageId) : void 0;
     const baseName = (pkg?.name ?? item.itemName.replace(/\s*\(\d+d\)\s*$/i, "")).trim() || "OPD Package";
     const key = item.packageId ?? `name:${baseName.toLowerCase()}`;
-    const rawSessions = pkg?.sessionsIncluded ?? parsePackageDaysFromName(item.itemName) ?? 1;
+    const rawSessions = pkg?.sessionsIncluded ?? parsePackageSessionsFromName(item.itemName) ?? 1;
     const sessionsPerUnit = Math.max(1, Number(rawSessions) || 1);
     const qty = Math.max(1, Number(item.quantity) || 1);
-    const itemDays = Math.max(1, sessionsPerUnit * qty);
+    const itemSessions = Math.max(1, sessionsPerUnit * qty);
     let entry = grouped.get(key);
     if (!entry) {
       entry = {
@@ -4959,7 +4955,7 @@ async function getPatientPackageProgressList(ownerId, patientId, fallbackStartDa
         unbilledAmount: item.billId ? 0 : num2(item.lineTotal),
         packageId: item.packageId,
         packageName: baseName,
-        totalDays: itemDays,
+        totalSessions: itemSessions,
         visitIds: [],
         createdAt: item.createdAt
       };
@@ -4967,7 +4963,7 @@ async function getPatientPackageProgressList(ownerId, patientId, fallbackStartDa
     } else {
       entry.itemIds.push(item.id);
       if (num2(item.unitPrice) > 0) {
-        entry.totalDays += itemDays;
+        entry.totalSessions += itemSessions;
       }
       if (!item.billId) {
         entry.unbilledItemIds.push(item.id);
@@ -4980,15 +4976,21 @@ async function getPatientPackageProgressList(ownerId, patientId, fallbackStartDa
   }
   return [...grouped.values()].map((entry) => {
     const firstVisit = entry.visitIds.length > 0 ? visitById.get(entry.visitIds[0]) : visitRows[0];
-    const startDate = firstVisit?.visitAt ?? entry.createdAt ?? fallbackStartDate ?? todayStr;
-    const serviceDates = serviceItemRows.map(
-      (item) => (item.opdVisitId ? visitById.get(item.opdVisitId)?.visitAt : null) ?? item.createdAt
-    );
-    const progress = computePackageServiceDays({
-      totalDays: entry.totalDays,
-      serviceDates,
-      startDate,
-      todayStr
+    const startDate = firstVisit?.visitAt ?? entry.createdAt ?? fallbackStartDate ?? todayISO();
+    const startMs = toDateInput(startDate)?.getTime() ?? null;
+    const completedSessionCount = new Set(
+      visitRows.filter((visit) => {
+        if (visit.sessionNumber != null) {
+          return entry.packageId != null && visit.packageId === entry.packageId;
+        }
+        if (visit.packageId != null || !serviceVisitIds.has(visit.id)) return false;
+        const visitMs = toDateInput(visit.visitAt)?.getTime() ?? null;
+        return visitMs !== null && (startMs === null || visitMs >= startMs);
+      }).map((visit) => visit.id)
+    ).size;
+    const progress = computePackageSessions({
+      totalSessions: entry.totalSessions,
+      completedSessionCount
     });
     return {
       ...entry,
@@ -5008,11 +5010,11 @@ async function assertCanAssignPackage(ownerId, patientId, targetPackageId, fallb
   const isSamePackage = Boolean(activeIncomplete.packageId) && activeIncomplete.packageId === targetPackageId;
   if (isSamePackage) {
     throw new Error(
-      `Package "${activeIncomplete.packageName}" is already assigned and in progress (${activeIncomplete.daysCompleted}/${activeIncomplete.totalDays} days completed, ${activeIncomplete.daysRemaining} days remaining). Log a regular OPD visit/service instead of assigning the package again.`
+      `Package "${activeIncomplete.packageName}" is already assigned and in progress (${activeIncomplete.sessionsCompleted}/${activeIncomplete.totalSessions} sessions completed, ${activeIncomplete.sessionsRemaining} sessions remaining). Complete the current session instead of assigning the package again.`
     );
   }
   throw new Error(
-    `Cannot assign another package while "${activeIncomplete.packageName}" is still in progress (${activeIncomplete.daysCompleted}/${activeIncomplete.totalDays} days completed, ${activeIncomplete.daysRemaining} days remaining). Complete the current package first; you can still add other OPD services.`
+    `Cannot assign another package while "${activeIncomplete.packageName}" is still in progress (${activeIncomplete.sessionsCompleted}/${activeIncomplete.totalSessions} sessions completed, ${activeIncomplete.sessionsRemaining} sessions remaining). Complete the current package first; you can still add other OPD services.`
   );
 }
 async function assertPackageBillingAllowed(ownerId, patientId, fallbackStartDate, runner = db) {
@@ -5027,7 +5029,7 @@ async function assertPackageBillingAllowed(ownerId, patientId, fallbackStartDate
   );
   if (incompleteWithUnbilled) {
     throw new Error(
-      `Cannot issue bill for package "${incompleteWithUnbilled.packageName}" until all ${incompleteWithUnbilled.totalDays} days are completed (${incompleteWithUnbilled.daysRemaining} days remaining). You can still issue a bill for other OPD services.`
+      `Cannot issue bill for package "${incompleteWithUnbilled.packageName}" until all ${incompleteWithUnbilled.totalSessions} sessions are completed (${incompleteWithUnbilled.sessionsRemaining} sessions remaining). You can still issue a bill for other OPD services.`
     );
   }
 }
@@ -5280,21 +5282,19 @@ async function getPatientDetail(ownerId, patientId) {
   }
   const pkgById = new Map(pkgRows.map((pkg) => [pkg.id, pkg]));
   const visitById = new Map(opdRows.map((v) => [v.id, v]));
-  const todayStr = todayISO();
   const packageByVisitId = /* @__PURE__ */ new Map();
   const itemsByVisitId = /* @__PURE__ */ new Map();
   const visitsWithServices = /* @__PURE__ */ new Set();
   const groupedPackages = /* @__PURE__ */ new Map();
   for (const item of opdItemRows) {
     const pkg = item.packageId ? pkgById.get(item.packageId) : void 0;
-    const nameDaysMatch = item.itemName.match(/\((\d+)d\)\s*$/i);
-    const fallbackDays = nameDaysMatch ? Math.max(1, Number(nameDaysMatch[1]) || 1) : 1;
-    const baseName = (pkg?.name ?? item.itemName.replace(/\s*\(\d+d\)\s*$/i, "")).trim() || "OPD Package";
+    const fallbackSessions = parsePackageSessionsFromName(item.itemName) || 1;
+    const baseName = (pkg?.name ?? item.itemName.replace(/\s*\(\s*\d+\s*(?:d|sessions?)\s*\)\s*$/i, "")).trim() || "OPD Package";
     if (item.opdVisitId) {
       if (item.itemType === "service") {
         visitsWithServices.add(item.opdVisitId);
       }
-      const rawLabel = item.itemType === "package" ? baseName : item.itemName.trim().toLowerCase() === "opd session fee" ? "OPD Consultation" : item.itemName.replace(/\s*\(\d+d\)\s*$/i, "").trim();
+      const rawLabel = item.itemType === "package" ? baseName : item.itemName.trim().toLowerCase() === "opd session fee" ? "OPD Consultation" : item.itemName.replace(/\s*\(\s*\d+\s*(?:d|sessions?)\s*\)\s*$/i, "").trim();
       if (rawLabel) {
         const list = itemsByVisitId.get(item.opdVisitId) ?? [];
         if (!list.includes(rawLabel)) list.push(rawLabel);
@@ -5303,17 +5303,17 @@ async function getPatientDetail(ownerId, patientId) {
     }
     if (item.itemType !== "package") continue;
     const key = item.packageId ?? `name:${baseName.toLowerCase()}`;
-    const rawSessions = pkg?.sessionsIncluded ?? fallbackDays;
+    const rawSessions = pkg?.sessionsIncluded ?? fallbackSessions;
     const sessionsPerUnit = Math.max(1, Number(rawSessions) || 1);
     const qty = Math.max(1, Number(item.quantity) || 1);
-    const itemDays = Math.max(1, sessionsPerUnit * qty);
+    const itemSessions = Math.max(1, sessionsPerUnit * qty);
     let entry = groupedPackages.get(key);
     if (!entry) {
       entry = {
         id: item.id,
         packageId: item.packageId,
         packageName: baseName,
-        totalDays: itemDays,
+        totalSessions: itemSessions,
         visitIds: [],
         createdAt: item.createdAt,
         billedItemIds: item.billId ? [item.billId] : [],
@@ -5322,7 +5322,7 @@ async function getPatientDetail(ownerId, patientId) {
       groupedPackages.set(key, entry);
     } else {
       if (num2(item.unitPrice) > 0) {
-        entry.totalDays += itemDays;
+        entry.totalSessions += itemSessions;
       }
       if (item.billId) {
         entry.hasBilledItem = true;
@@ -5342,46 +5342,42 @@ async function getPatientDetail(ownerId, patientId) {
     }
   }
   const opdPackagesSummary = [...groupedPackages.values()].map((entry) => {
-    const sortedVisitIds = [...entry.visitIds].sort((a, b) => {
-      const timeA = toDateInput(visitById.get(a)?.visitAt)?.getTime() ?? 0;
-      const timeB = toDateInput(visitById.get(b)?.visitAt)?.getTime() ?? 0;
-      return timeA - timeB;
-    });
-    const firstVisit = sortedVisitIds.length > 0 ? visitById.get(sortedVisitIds[0]) : opdRows[0];
-    const startDate = firstVisit?.visitAt ?? entry.createdAt ?? patient.registeredAt ?? todayStr;
-    const serviceDates = opdItemRows.filter((item) => item.itemType === "service").map(
-      (item) => (item.opdVisitId ? visitById.get(item.opdVisitId)?.visitAt : null) ?? item.createdAt
-    );
-    const { daysCompleted, daysRemaining, isCompleted: daysCompletedFlag } = computePackageServiceDays({
-      totalDays: entry.totalDays,
-      serviceDates,
-      startDate,
-      todayStr
-    });
+    const firstVisit = entry.visitIds.length > 0 ? visitById.get(entry.visitIds[0]) : opdRows[0];
+    const startDate = firstVisit?.visitAt ?? entry.createdAt ?? patient.registeredAt ?? todayISO();
+    const startMs = toDateInput(startDate)?.getTime() ?? null;
+    const sessionVisits = opdRows.filter((visit) => {
+      if (visit.sessionNumber != null) {
+        return entry.packageId != null && visit.packageId === entry.packageId;
+      }
+      if (visit.packageId != null || !visitsWithServices.has(visit.id)) return false;
+      const visitMs = toDateInput(visit.visitAt)?.getTime() ?? null;
+      return visitMs !== null && (startMs === null || visitMs >= startMs);
+    }).sort((a, b) => a.visitAt.getTime() - b.visitAt.getTime());
+    const completedSessions = Math.min(entry.totalSessions, sessionVisits.length);
+    const sessionsRemaining = Math.max(0, entry.totalSessions - completedSessions);
+    const allSessionsCompleted = sessionsRemaining === 0;
     const hasBillIssued = entry.hasBilledItem || hasAnyOpdOrPackageBill;
-    const isFullyCompleted = daysCompletedFlag && hasBillIssued;
-    const visits = sortedVisitIds.map((vid, idx) => {
-      const visit = visitById.get(vid);
-      const visitIso = visit ? toIsoOrNow(visit.visitAt) : (/* @__PURE__ */ new Date()).toISOString();
-      const completed = Math.min(entry.totalDays, Math.max(1, idx + 1));
-      const remaining = Math.max(0, entry.totalDays - completed);
+    const isFullyCompleted = allSessionsCompleted && hasBillIssued;
+    const visits = sessionVisits.map((visit, idx) => {
+      const completed = Math.min(entry.totalSessions, Math.max(1, visit.sessionNumber ?? idx + 1));
+      const remaining = Math.max(0, entry.totalSessions - completed);
       return {
-        visitId: vid,
-        visitAt: visitIso,
-        dayNumber: completed,
-        daysCompleted: completed,
-        daysRemaining: remaining
+        visitId: visit.id,
+        visitAt: toIsoOrNow(visit.visitAt),
+        sessionNumber: completed,
+        sessionsCompleted: completed,
+        sessionsRemaining: remaining
       };
     });
     return {
       id: entry.id,
       packageId: entry.packageId,
       packageName: entry.packageName,
-      totalDays: entry.totalDays,
-      daysCompleted,
-      daysRemaining,
+      totalSessions: entry.totalSessions,
+      sessionsCompleted: completedSessions,
+      sessionsRemaining,
+      allSessionsCompleted,
       isCompleted: isFullyCompleted,
-      daysCompletedFlag,
       hasBillIssued,
       billId: entry.billedItemIds[0] ?? null,
       visits
@@ -5447,7 +5443,8 @@ async function getPatientDetail(ownerId, patientId) {
         fee: num2(v.fee),
         treatmentNotes: v.treatmentNotes,
         sessionsPlanned: v.sessionsPlanned,
-        packageId: linkedPkg?.packageId ?? null,
+        packageId: v.packageId ?? linkedPkg?.packageId ?? null,
+        sessionNumber: v.sessionNumber,
         packageName: linkedPkg?.packageName ?? null,
         serviceNames: itemsByVisitId.get(v.id) ?? [],
         hasServices: visitsWithServices.has(v.id)
@@ -5500,21 +5497,20 @@ async function getPackageReport(ownerId) {
     const patient = patientById.get(item.patientId);
     if (!patient) continue;
     const pkg = item.packageId ? pkgById.get(item.packageId) : void 0;
-    const nameDaysMatch = item.itemName.match(/\((\d+)d\)\s*$/i);
-    const fallbackDays = nameDaysMatch ? Math.max(1, Number(nameDaysMatch[1]) || 1) : 1;
-    const baseName = (pkg?.name ?? item.itemName.replace(/\s*\(\d+d\)\s*$/i, "")).trim() || "OPD Package";
+    const fallbackSessions = parsePackageSessionsFromName(item.itemName) || 1;
+    const baseName = (pkg?.name ?? item.itemName.replace(/\s*\(\s*\d+\s*(?:d|sessions?)\s*\)\s*$/i, "")).trim() || "OPD Package";
     const key = `${item.patientId}::${item.packageId ?? `name:${baseName.toLowerCase()}`}`;
-    const rawSessions = pkg?.sessionsIncluded ?? fallbackDays;
+    const rawSessions = pkg?.sessionsIncluded ?? fallbackSessions;
     const sessionsPerUnit = Math.max(1, Number(rawSessions) || 1);
     const qty = Math.max(1, Number(item.quantity) || 1);
-    const itemDays = Math.max(1, sessionsPerUnit * qty);
+    const itemSessions = Math.max(1, sessionsPerUnit * qty);
     let entry = grouped.get(key);
     if (!entry) {
       entry = {
         patientId: item.patientId,
         packageId: item.packageId,
         packageName: baseName,
-        totalDays: itemDays,
+        totalSessions: itemSessions,
         visitIds: [],
         createdAt: item.createdAt,
         billedItemIds: item.billId ? [item.billId] : [],
@@ -5523,7 +5519,7 @@ async function getPackageReport(ownerId) {
       grouped.set(key, entry);
     } else {
       if (num2(item.unitPrice) > 0) {
-        entry.totalDays += itemDays;
+        entry.totalSessions += itemSessions;
       }
       if (item.billId) {
         entry.hasBilledItem = true;
@@ -5546,15 +5542,25 @@ async function getPackageReport(ownerId) {
     });
     const firstVisit = sortedVisitIds.length > 0 ? visitById.get(sortedVisitIds[0]) : patientVisits[0];
     const startDate = firstVisit?.visitAt ?? entry.createdAt ?? patient.registeredAt ?? todayStr;
-    const serviceDates = serviceItemRows.filter((item) => item.patientId === entry.patientId).map(
-      (item) => (item.opdVisitId ? visitById.get(item.opdVisitId)?.visitAt : null) ?? item.createdAt
+    const startMs = toDateInput(startDate)?.getTime() ?? null;
+    const serviceVisitIds = new Set(
+      serviceItemRows.filter((item) => item.patientId === entry.patientId && item.opdVisitId).map((item) => item.opdVisitId)
     );
-    const { daysCompleted, daysRemaining, status: computedStatus } = computePackageServiceDays({
-      totalDays: entry.totalDays,
-      serviceDates,
-      startDate,
-      todayStr
+    const completedSessionVisits = patientVisits.filter((visit) => {
+      if (visit.sessionNumber != null) {
+        return entry.packageId != null && visit.packageId === entry.packageId;
+      }
+      if (visit.packageId != null || !serviceVisitIds.has(visit.id)) return false;
+      const visitMs = toDateInput(visit.visitAt)?.getTime() ?? null;
+      return visitMs !== null && (startMs === null || visitMs >= startMs);
     });
+    const progress = computePackageSessions({
+      totalSessions: entry.totalSessions,
+      completedSessionCount: completedSessionVisits.length
+    });
+    const sessionsCompleted = progress.sessionsCompleted;
+    const sessionsRemaining = progress.sessionsRemaining;
+    const computedStatus = progress.status;
     const hasBillIssued = entry.hasBilledItem || patientsWithOpdOrPackageBill.has(entry.patientId);
     const status = computedStatus === "completed" && hasBillIssued ? "completed" : computedStatus === "completed" && !hasBillIssued ? "expiring" : computedStatus;
     let lastVisitAt = null;
@@ -5572,9 +5578,9 @@ async function getPackageReport(ownerId) {
       phone: patient.phone,
       packageId: entry.packageId,
       packageName: entry.packageName,
-      totalDays: entry.totalDays,
-      daysCompleted,
-      daysRemaining,
+      totalSessions: entry.totalSessions,
+      sessionsCompleted,
+      sessionsRemaining,
       status,
       hasBillIssued,
       billId: entry.billedItemIds[0] ?? null,
@@ -5584,7 +5590,7 @@ async function getPackageReport(ownerId) {
   rows.sort((a, b) => {
     const order = { expiring: 0, active: 1, completed: 2 };
     if (order[a.status] !== order[b.status]) return order[a.status] - order[b.status];
-    return a.daysRemaining - b.daysRemaining;
+    return a.sessionsRemaining - b.sessionsRemaining;
   });
   return rows;
 }
@@ -5753,7 +5759,7 @@ async function addOpdPatientItem(ownerId, input) {
       );
       const [pkg] = await tx.select().from(opdPackages).where(and5(eq7(opdPackages.id, input.packageId), eq7(opdPackages.ownerId, ownerId))).limit(1);
       if (!pkg) return null;
-      itemName = `${pkg.name} (${pkg.sessionsIncluded}d)`;
+      itemName = `${pkg.name} (${pkg.sessionsIncluded} sessions)`;
       if (input.customUnitPrice === void 0) unitPrice = num2(pkg.price);
     } else {
       if (!input.serviceId) throw new Error("Select an OPD service.");
@@ -5824,6 +5830,12 @@ async function sendToOpd(ownerId, patientId, input) {
       tx
     );
     const activeIncompletePkg = pkgProgressList.find((p) => !p.isCompleted) ?? null;
+    if (input.completeSession && isIpdContext) {
+      throw new Error("OPD package sessions cannot be completed while the patient is admitted in IPD.");
+    }
+    if (input.completeSession && !activeIncompletePkg) {
+      throw new Error("There is no active OPD package session to complete.");
+    }
     if (input.packageId) {
       await assertCanAssignPackage(
         ownerId,
@@ -5834,6 +5846,10 @@ async function sendToOpd(ownerId, patientId, input) {
       );
     }
     const resolvedPackageId = isIpdContext ? null : input.packageId ?? activeIncompletePkg?.packageId ?? null;
+    const completedSessionNumber = input.completeSession ? (activeIncompletePkg?.sessionsCompleted ?? 0) + 1 : null;
+    if (input.completeSession && activeIncompletePkg && completedSessionNumber !== null && completedSessionNumber > activeIncompletePkg.totalSessions) {
+      throw new Error("All sessions in this OPD package have already been completed.");
+    }
     const isContinuingExistingPackage = Boolean(
       !isIpdContext && activeIncompletePkg && (!input.packageId || input.packageId === activeIncompletePkg.packageId)
     );
@@ -5870,7 +5886,12 @@ async function sendToOpd(ownerId, patientId, input) {
       }
     }
     const servicesTotal = round2(
-      selectedServices.reduce((sum, entry) => sum + round2(num2(entry.svc.rate) * entry.qty), 0)
+      selectedServices.reduce(
+        (sum, entry) => sum + round2(
+          Math.max(0, round2(num2(input.serviceRates?.[entry.svc.id] ?? entry.svc.rate))) * entry.qty
+        ),
+        0
+      )
     );
     const totalVisitCharge = round2(packageCharge + servicesTotal);
     const nextStage = isIpdContext ? "ipd" : "opd";
@@ -5879,7 +5900,9 @@ async function sendToOpd(ownerId, patientId, input) {
       patientId,
       fee: str2(totalVisitCharge),
       treatmentNotes: input.treatmentNotes ?? null,
-      sessionsPlanned: packageSessions
+      sessionsPlanned: packageSessions,
+      packageId: resolvedPackageId,
+      sessionNumber: completedSessionNumber
     }).returning();
     if (selectedPkg && !isContinuingExistingPackage) {
       await tx.insert(opdPatientItems).values({
@@ -5889,7 +5912,7 @@ async function sendToOpd(ownerId, patientId, input) {
         itemType: "package",
         serviceId: null,
         packageId: selectedPkg.id,
-        itemName: `${selectedPkg.name} (${selectedPkg.sessionsIncluded}d)`,
+        itemName: `${selectedPkg.name} (${selectedPkg.sessionsIncluded} sessions)`,
         quantity: 1,
         unitPrice: str2(packageCharge),
         lineTotal: str2(packageCharge),
@@ -5897,7 +5920,10 @@ async function sendToOpd(ownerId, patientId, input) {
       });
     }
     for (const { svc, qty } of selectedServices) {
-      const unitPrice = num2(svc.rate);
+      const unitPrice = Math.max(
+        0,
+        round2(num2(input.serviceRates?.[svc.id] ?? svc.rate))
+      );
       await tx.insert(opdPatientItems).values({
         ownerId,
         patientId,
@@ -10274,6 +10300,7 @@ var opdRouter = router({
       treatmentNotes: z.string().trim().max(2e3).nullable().optional(),
       sessionsPlanned: z.number().int().min(0).max(200).nullable().optional(),
       packageId: z.uuid().nullable().optional(),
+      completeSession: z.boolean().optional(),
       serviceIds: z.array(z.uuid()).optional(),
       serviceTimes: z.record(z.string(), z.number().int().min(1).max(200)).optional(),
       serviceRates: z.record(z.string(), money).optional(),
@@ -10302,23 +10329,21 @@ var opdRouter = router({
         const derivedServiceTimes = {
           ...input.serviceTimes ?? {}
         };
-        const customRateMap = /* @__PURE__ */ new Map();
-        if (input.serviceRates) {
-          for (const [svcId, rate] of Object.entries(input.serviceRates)) {
-            customRateMap.set(svcId, rate);
-          }
-        }
+        const derivedServiceRates = {
+          ...input.serviceRates ?? {}
+        };
         if (input.items) {
           for (const item of input.items) {
-            customRateMap.set(item.serviceId, item.rate);
+            derivedServiceRates[item.serviceId] = item.rate;
             derivedServiceTimes[item.serviceId] = item.quantity;
           }
         }
         const normalizedInput = {
           ...input,
           serviceTimes: Object.keys(derivedServiceTimes).length > 0 ? derivedServiceTimes : input.serviceTimes,
-          serviceIds: hasCustomServiceItems ? [] : input.serviceIds,
-          fee: !input.packageId && (input.serviceIds?.length ?? 0) > 0 ? 0 : input.fee
+          serviceIds: hasCustomServiceItems ? input.items && input.items.length > 0 ? input.items.map((item) => item.serviceId) : input.serviceIds : input.serviceIds,
+          serviceRates: Object.keys(derivedServiceRates).length > 0 ? derivedServiceRates : input.serviceRates,
+          fee: !input.packageId && ((input.serviceIds?.length ?? 0) > 0 || (input.items?.length ?? 0) > 0) ? 0 : input.fee
         };
         let visit;
         try {
@@ -10334,26 +10359,6 @@ var opdRouter = router({
           throw new TRPCError3({ code: "NOT_FOUND", message: "Patient not found." });
         }
         const visitId = typeof visit === "object" && visit !== null && "id" in visit && typeof visit.id === "string" ? visit.id : null;
-        if (hasCustomServiceItems) {
-          const serviceIdsToInsert = input.items && input.items.length > 0 ? input.items.map((item) => item.serviceId) : input.serviceIds ?? [];
-          await Promise.all(
-            serviceIdsToInsert.map((serviceId) => {
-              const quantity = Math.max(
-                1,
-                Math.floor(Number(derivedServiceTimes[serviceId]) || 1)
-              );
-              const customUnitPrice = customRateMap.get(serviceId);
-              return addOpdPatientItem(ctx.clinicOwnerId, {
-                patientId: input.patientId,
-                opdVisitId: visitId,
-                itemType: "service",
-                serviceId,
-                quantity,
-                customUnitPrice
-              });
-            })
-          );
-        }
         let bill = null;
         if (normalizedInput.issueBillImmediately) {
           try {
