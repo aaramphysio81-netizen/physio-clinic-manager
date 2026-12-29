@@ -23,6 +23,8 @@ import { z } from "zod";
 import { TRPCError as TRPCError3 } from "@trpc/server";
 import { compare as compare2, hash as bcryptHash3 } from "bcryptjs";
 import { asc as asc4, eq as eq8 } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { migrate } from "drizzle-orm/node-postgres/migrator";
 
 // server/_core/db.ts
 import { neon } from "@neondatabase/serverless";
@@ -9810,6 +9812,9 @@ async function syncDatabaseFromLive() {
   const liveClient = await livePool.connect();
   const localClient = await localPool.connect();
   try {
+    await migrate(drizzle(localPool), {
+      migrationsFolder: path2.resolve(process.cwd(), "drizzle", "migrations")
+    });
     const { tablesSynced, totalRows } = await copyAllTablesBetweenClients(
       liveClient,
       localClient

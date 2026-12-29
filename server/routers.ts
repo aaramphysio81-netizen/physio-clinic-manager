@@ -9,6 +9,8 @@ import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { compare, hash as bcryptHash } from "bcryptjs";
 import { asc, eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { db } from "./_core/db";
 import { users } from "../drizzle/schema";
 import {
@@ -1285,6 +1287,9 @@ async function syncDatabaseFromLive() {
   const localClient = await localPool.connect();
 
   try {
+    await migrate(drizzle(localPool), {
+      migrationsFolder: path.resolve(process.cwd(), "drizzle", "migrations"),
+    });
     const { tablesSynced, totalRows } = await copyAllTablesBetweenClients(
       liveClient,
       localClient,
