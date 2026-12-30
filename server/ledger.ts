@@ -2399,8 +2399,8 @@ export async function settleLiability(
 export async function transferCashBank(
   ownerId: string,
   input: {
-    from: "cash" | "bank";
-    to: "cash" | "bank";
+    from: string;
+    to: string;
     amount: number;
     movedAt: string;
     notes?: string | null;
@@ -2414,20 +2414,45 @@ export async function transferCashBank(
   return await withLedgerTx(tx, async (d) => {
     await acquireOwnerLock(d, ownerId);
     await ensureChart(ownerId, d);
-    const fromCode = accountForPaidFrom(input.from);
-    const toCode = accountForPaidFrom(input.to);
+
+    const resolveAccount = async (value: string) => {
+      const normalized = value.trim().toLowerCase();
+      if (normalized === "cash" || normalized === "bank") {
+        const code = accountForPaidFrom(normalized);
+        const [ledger] = await d
+          .select({ code: ledgers.code, name: ledgers.name })
+          .from(ledgers)
+          .where(and(eq(ledgers.ownerId, ownerId), eq(ledgers.code, code)))
+          .limit(1);
+        if (!ledger) throw new Error("The selected cash/bank account was not found.");
+        return ledger;
+      }
+
+      const [ledger] = await d
+        .select({ code: ledgers.code, name: ledgers.name, type: ledgers.type, subgroup: ledgers.subgroup, isCashBank: ledgers.isCashBank })
+        .from(ledgers)
+        .where(and(eq(ledgers.ownerId, ownerId), eq(ledgers.id, value)))
+        .limit(1);
+      if (!ledger || !isCashBankLedger(ledger)) {
+        throw new Error("The selected account is not a cash or bank ledger.");
+      }
+      return ledger;
+    };
+
+    const fromAccount = await resolveAccount(input.from);
+    const toAccount = await resolveAccount(input.to);
 
     const id = crypto.randomUUID();
     await postEntry(
       ownerId,
       {
         entryDate: toLocalDateISO(input.movedAt) ?? todayISO(),
-        description: `Transfer ${input.from} → ${input.to}${input.notes ? `: ${input.notes}` : ""}`,
+        description: `Transfer ${fromAccount.name} → ${toAccount.name}${input.notes ? `: ${input.notes}` : ""}`,
         sourceType: "transfer",
         sourceId: id,
         lines: [
-          { code: toCode, debit: amount, memo: `from ${input.from}` },
-          { code: fromCode, credit: amount, memo: `to ${input.to}` },
+          { code: toAccount.code, debit: amount, memo: `from ${fromAccount.name}` },
+          { code: fromAccount.code, credit: amount, memo: `to ${toAccount.name}` },
         ],
       },
       d,

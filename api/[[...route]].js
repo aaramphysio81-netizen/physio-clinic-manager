@@ -3440,19 +3440,33 @@ async function transferCashBank(ownerId, input, tx) {
   return await withLedgerTx(tx, async (d) => {
     await acquireOwnerLock(d, ownerId);
     await ensureChart(ownerId, d);
-    const fromCode = accountForPaidFrom(input.from);
-    const toCode = accountForPaidFrom(input.to);
+    const resolveAccount = async (value) => {
+      const normalized = value.trim().toLowerCase();
+      if (normalized === "cash" || normalized === "bank") {
+        const code = accountForPaidFrom(normalized);
+        const [ledger2] = await d.select({ code: ledgers.code, name: ledgers.name }).from(ledgers).where(and4(eq6(ledgers.ownerId, ownerId), eq6(ledgers.code, code))).limit(1);
+        if (!ledger2) throw new Error("The selected cash/bank account was not found.");
+        return ledger2;
+      }
+      const [ledger] = await d.select({ code: ledgers.code, name: ledgers.name, type: ledgers.type, subgroup: ledgers.subgroup, isCashBank: ledgers.isCashBank }).from(ledgers).where(and4(eq6(ledgers.ownerId, ownerId), eq6(ledgers.id, value))).limit(1);
+      if (!ledger || !isCashBankLedger(ledger)) {
+        throw new Error("The selected account is not a cash or bank ledger.");
+      }
+      return ledger;
+    };
+    const fromAccount = await resolveAccount(input.from);
+    const toAccount = await resolveAccount(input.to);
     const id = crypto2.randomUUID();
     await postEntry(
       ownerId,
       {
         entryDate: toLocalDateISO(input.movedAt) ?? todayISO(),
-        description: `Transfer ${input.from} \u2192 ${input.to}${input.notes ? `: ${input.notes}` : ""}`,
+        description: `Transfer ${fromAccount.name} \u2192 ${toAccount.name}${input.notes ? `: ${input.notes}` : ""}`,
         sourceType: "transfer",
         sourceId: id,
         lines: [
-          { code: toCode, debit: amount, memo: `from ${input.from}` },
-          { code: fromCode, credit: amount, memo: `to ${input.to}` }
+          { code: toAccount.code, debit: amount, memo: `from ${fromAccount.name}` },
+          { code: fromAccount.code, credit: amount, memo: `to ${toAccount.name}` }
         ]
       },
       d
@@ -11980,8 +11994,8 @@ var accountingRouter = router({
   }),
   transfer: activeMemberProcedure.input(
     z.object({
-      from: z.enum(["cash", "bank"]),
-      to: z.enum(["cash", "bank"]),
+      from: z.string().trim().min(1),
+      to: z.string().trim().min(1),
       amount: positiveMoney,
       movedAt: isoDate,
       notes: z.string().trim().max(300).nullable().optional(),

@@ -3933,8 +3933,8 @@ const accountingRouter = router({
   transfer: activeMemberProcedure
     .input(
       z.object({
-        from: z.enum(["cash", "bank"]),
-        to: z.enum(["cash", "bank"]),
+        from: z.string().trim().min(1),
+        to: z.string().trim().min(1),
         amount: positiveMoney,
         movedAt: isoDate,
         notes: z.string().trim().max(300).nullable().optional(),

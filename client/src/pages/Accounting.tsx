@@ -2774,6 +2774,7 @@ export default function Accounting() {
       {transfer && canAct && (
         <TransferDialog
           currency={currency}
+          balances={(overview.data?.balances ?? []) as Balance[]}
           onClose={() => setTransfer(false)}
           onDone={(voucher) => {
             refresh();
@@ -6430,15 +6431,24 @@ function AddLiabilityDialog({
 
 function TransferDialog({
   currency,
+  balances,
   onClose,
   onDone,
 }: {
   currency: string;
+  balances: Balance[];
   onClose: () => void;
   onDone: (voucher?: PrintableVoucher) => void;
 }) {
-  const [from, setFrom] = useState<"cash" | "bank">("cash");
-  const [to, setTo] = useState<"cash" | "bank">("bank");
+  const cashBankOptions = useMemo(
+    () =>
+      balances
+        .filter((balance) => !balance.isBlocked && isCashBankLedger(balance))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [balances],
+  );
+  const [from, setFrom] = useState("cash");
+  const [to, setTo] = useState("bank");
   const [amount, setAmount] = useState("");
   const [movedAt, setMovedAt] = useState(todayISO());
   const [notes, setNotes] = useState("");
@@ -6446,8 +6456,20 @@ function TransferDialog({
 
   const create = trpc.accounting.transfer.useMutation({
     onSuccess: (_res, variables) => {
-      const toLabel = variables.to === "bank" ? "Bank Account" : "Cash in Hand";
-      const fromLabel = variables.from === "bank" ? "Bank Account" : "Cash in Hand";
+      const optionLabel = (value: string) =>
+        value === "cash"
+          ? "Cash in Hand"
+          : value === "bank"
+            ? "Bank Account"
+            : cashBankOptions.find((option) => option.id === value)?.name ?? value;
+      const toLabel = optionLabel(variables.to);
+      const fromLabel = optionLabel(variables.from);
+      const optionCode = (value: string) =>
+        value === "cash"
+          ? "1000"
+          : value === "bank"
+            ? "1010"
+            : cashBankOptions.find((option) => option.id === value)?.code ?? "";
       const voucher: PrintableVoucher = {
         voucherType: "Contra Voucher (Cash ↔ Bank Transfer)",
         date: variables.movedAt,
@@ -6455,13 +6477,13 @@ function TransferDialog({
         notes: variables.notes,
         lines: [
           {
-            code: variables.to === "bank" ? "1010" : "1000",
+            code: optionCode(variables.to),
             account: toLabel,
             debit: variables.amount,
             credit: 0,
           },
           {
-            code: variables.from === "bank" ? "1010" : "1000",
+            code: optionCode(variables.from),
             account: fromLabel,
             debit: 0,
             credit: variables.amount,
@@ -6512,14 +6534,28 @@ function TransferDialog({
       <div className="space-y-4">
         <div className="grid grid-cols-2 gap-3">
           <Field label="From" htmlFor="tr-from">
-            <Select id="tr-from" value={from} onChange={(e) => setFrom(e.target.value as "cash" | "bank")}>
+            <Select id="tr-from" value={from} onChange={(e) => setFrom(e.target.value)}>
               <option value="cash">Cash in hand</option>
+              {cashBankOptions
+                .filter((option) => option.code !== "1000" && option.code !== "1010")
+                .map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.name}
+                  </option>
+                ))}
               <option value="bank">Bank account</option>
             </Select>
           </Field>
           <Field label="To" htmlFor="tr-to">
-            <Select id="tr-to" value={to} onChange={(e) => setTo(e.target.value as "cash" | "bank")}>
+            <Select id="tr-to" value={to} onChange={(e) => setTo(e.target.value)}>
               <option value="bank">Bank account</option>
+              {cashBankOptions
+                .filter((option) => option.code !== "1000" && option.code !== "1010")
+                .map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.name}
+                  </option>
+                ))}
               <option value="cash">Cash in hand</option>
             </Select>
           </Field>
