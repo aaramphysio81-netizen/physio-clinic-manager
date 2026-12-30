@@ -294,6 +294,7 @@ export function buildVisitWiseHistory({
       const note =
         rawNote && matchesKnownPackageName(rawNote, evaluatedPkgNames) ? "" : rawNote;
       const vDate = resolveDateValue(
+        v.visitAt,
         v.visitDate,
         v.visitedAt,
         v.date,
