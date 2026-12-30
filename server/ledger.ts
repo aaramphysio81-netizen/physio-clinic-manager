@@ -35,6 +35,7 @@ import {
   accountForMethod,
   accountForPaidFrom,
   calculateActualClosingStock,
+  isCashBankLedger,
   isDebitNormal,
   normalizeCustomerIdentity,
   signedBalance,
@@ -838,7 +839,7 @@ export async function listLedgers(ownerId: string, tx?: LedgerExecutor) {
     type: l.type as LedgerType,
     group: l.group,
     subgroup: l.subgroup,
-    isCashBank: l.isCashBank,
+    isCashBank: isCashBankLedger(l),
     isSystem: l.isSystem,
     isBlocked: l.isBlocked,
   }));
@@ -898,12 +899,18 @@ export async function updateLedger(
         : existing.group === "supplier"
           ? `Supplier payable ledger for ${partyName}`
           : null);
+    const resolvedSubgroup = input.subgroup?.trim() || null;
     const [ledger] = await d
       .update(ledgers)
       .set({
         name: input.name.trim(),
         type: input.type.trim().toLowerCase(),
-        subgroup: input.subgroup?.trim() || null,
+        subgroup: resolvedSubgroup,
+        isCashBank: isCashBankLedger({
+          type: existing.type,
+          subgroup: resolvedSubgroup,
+          isCashBank: existing.isCashBank,
+        }),
         ...(partyNotes ? { notes: partyNotes } : {}),
       })
       .where(and(eq(ledgers.id, cleanId), eq(ledgers.ownerId, ownerId)))
@@ -1372,10 +1379,21 @@ export async function createLedger(
       code = String(n);
     }
 
-    const isCashBank = Boolean(
-      input.isCashBank ?? (normalizedType === "asset" && /cash|bank/i.test(input.name)),
-    );
-    const resolvedGroup = input.group?.trim() || (isCashBank ? "cash_bank" : defaultGroup);
+    const resolvedSubgroup = input.subgroup?.trim() || null;
+    const isCashBank = isCashBankLedger({
+      type: normalizedType,
+      subgroup: resolvedSubgroup,
+      isCashBank:
+        input.isCashBank ??
+        (normalizedType === "asset" && /cash|bank/i.test(input.name)),
+    });
+    const resolvedGroup =
+      input.group?.trim() ||
+      (isCashBankLedger({ type: normalizedType, subgroup: resolvedSubgroup })
+        ? "bank"
+        : isCashBank
+          ? "cash_bank"
+          : defaultGroup);
 
     const [row] = await d
       .insert(ledgers)
@@ -1385,7 +1403,7 @@ export async function createLedger(
         name: input.name.trim(),
         type: normalizedType,
         group: resolvedGroup,
-        subgroup: input.subgroup?.trim() || null,
+        subgroup: resolvedSubgroup,
         isCashBank,
         isSystem: false,
         notes: input.notes?.trim() || null,
@@ -2805,7 +2823,7 @@ export async function ledgerBalances(
       type,
       group: r.group,
       subgroup: r.subgroup,
-      isCashBank: r.isCashBank,
+      isCashBank: isCashBankLedger(r),
       isSystem: r.isSystem,
       isBlocked: r.isBlocked,
       debit,

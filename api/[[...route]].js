@@ -1741,6 +1741,15 @@ function isDebitNormal(type) {
   }
   return normalized === "asset" || normalized === "expense" || normalized.includes("asset") || normalized.includes("expense") || normalized.includes("cost") || normalized.includes("purchase");
 }
+function isBankSubgroup(subgroup) {
+  const normalized = String(subgroup ?? "").trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+  return ["bank", "banks", "bank account", "bank accounts"].includes(normalized);
+}
+function isCashBankLedger(ledger) {
+  return Boolean(
+    ledger.isCashBank || String(ledger.type ?? "").trim().toLowerCase() === "asset" && isBankSubgroup(ledger.subgroup)
+  );
+}
 function signedBalance(type, debit, credit) {
   const d = Number.isFinite(Number(debit)) ? Number(debit) : 0;
   const c = Number.isFinite(Number(credit)) ? Number(credit) : 0;
@@ -2435,7 +2444,7 @@ async function listLedgers(ownerId, tx) {
     type: l.type,
     group: l.group,
     subgroup: l.subgroup,
-    isCashBank: l.isCashBank,
+    isCashBank: isCashBankLedger(l),
     isSystem: l.isSystem,
     isBlocked: l.isBlocked
   }));
@@ -2466,10 +2475,16 @@ async function updateLedger(ownerId, ledgerId, input, tx) {
     }
     const partyName = existing.name.replace(/^(customer|supplier)\s*-\s*/i, "").trim();
     const partyNotes = existing.notes ?? (existing.group === "customer" ? `Customer/patient ledger for ${partyName}` : existing.group === "supplier" ? `Supplier payable ledger for ${partyName}` : null);
+    const resolvedSubgroup = input.subgroup?.trim() || null;
     const [ledger] = await d.update(ledgers).set({
       name: input.name.trim(),
       type: input.type.trim().toLowerCase(),
-      subgroup: input.subgroup?.trim() || null,
+      subgroup: resolvedSubgroup,
+      isCashBank: isCashBankLedger({
+        type: existing.type,
+        subgroup: resolvedSubgroup,
+        isCashBank: existing.isCashBank
+      }),
       ...partyNotes ? { notes: partyNotes } : {}
     }).where(and4(eq6(ledgers.id, cleanId), eq6(ledgers.ownerId, ownerId))).returning({
       id: ledgers.id,
@@ -2752,17 +2767,20 @@ async function createLedger(ownerId, input, tx) {
       while (used.has(String(n))) n += 1;
       code = String(n);
     }
-    const isCashBank = Boolean(
-      input.isCashBank ?? (normalizedType === "asset" && /cash|bank/i.test(input.name))
-    );
-    const resolvedGroup = input.group?.trim() || (isCashBank ? "cash_bank" : defaultGroup);
+    const resolvedSubgroup = input.subgroup?.trim() || null;
+    const isCashBank = isCashBankLedger({
+      type: normalizedType,
+      subgroup: resolvedSubgroup,
+      isCashBank: input.isCashBank ?? (normalizedType === "asset" && /cash|bank/i.test(input.name))
+    });
+    const resolvedGroup = input.group?.trim() || (isCashBankLedger({ type: normalizedType, subgroup: resolvedSubgroup }) ? "bank" : isCashBank ? "cash_bank" : defaultGroup);
     const [row] = await d.insert(ledgers).values({
       ownerId,
       code,
       name: input.name.trim(),
       type: normalizedType,
       group: resolvedGroup,
-      subgroup: input.subgroup?.trim() || null,
+      subgroup: resolvedSubgroup,
       isCashBank,
       isSystem: false,
       notes: input.notes?.trim() || null
@@ -3738,7 +3756,7 @@ async function ledgerBalances(ownerId, tx, opts) {
       type,
       group: r.group,
       subgroup: r.subgroup,
-      isCashBank: r.isCashBank,
+      isCashBank: isCashBankLedger(r),
       isSystem: r.isSystem,
       isBlocked: r.isBlocked,
       debit,
@@ -4324,6 +4342,7 @@ function validateManualVoucherLedgers(kind, lines, ledgerRows) {
   for (const line of lines) {
     const ledger = byId.get(line.ledgerId);
     if (!ledger) throw new Error("Selected ledger was not found.");
+    const ledgerIsCashBank = isCashBankLedger(ledger);
     if (ledger.isBlocked) throw new Error(`Ledger "${ledger.name}" is blocked.`);
     if (kind !== "payment" && isSystemManaged(ledger)) {
       throw new Error(
@@ -4334,25 +4353,25 @@ function validateManualVoucherLedgers(kind, lines, ledgerRows) {
     const credit = Math.max(0, line.credit);
     if (debit > 0 && credit > 0) throw new Error("A voucher line cannot have both debit and credit.");
     if (kind === "payment") {
-      if (debit > 0 && ledger.isCashBank) {
+      if (debit > 0 && ledgerIsCashBank) {
         throw new Error("Payment: Cash and Bank ledgers cannot be debited.");
       }
-      if (credit > 0 && !ledger.isCashBank) {
+      if (credit > 0 && !ledgerIsCashBank) {
         throw new Error("Payment: credit only Cash or Bank.");
       }
     } else if (kind === "receipt") {
-      if (debit > 0 && !ledger.isCashBank) {
+      if (debit > 0 && !ledgerIsCashBank) {
         throw new Error("Receipt: debit only Cash or Bank.");
       }
-      if (credit > 0 && ledger.isCashBank) {
+      if (credit > 0 && ledgerIsCashBank) {
         throw new Error("Receipt: credit customer, supplier, income, or other ledger; not Cash or Bank.");
       }
     } else if (kind === "contra") {
-      if (!ledger.isCashBank) {
+      if (!ledgerIsCashBank) {
         throw new Error("Contra: only Cash or Bank ledgers are allowed.");
       }
     } else if (kind === "journal") {
-      if (ledger.isCashBank) {
+      if (ledgerIsCashBank) {
         throw new Error("Journal: Cash and Bank ledgers are not allowed.");
       }
     }
@@ -4383,6 +4402,7 @@ async function createManualVoucher(ownerId, input) {
       code: ledgers.code,
       type: ledgers.type,
       group: ledgers.group,
+      subgroup: ledgers.subgroup,
       name: ledgers.name,
       isCashBank: ledgers.isCashBank,
       isBlocked: ledgers.isBlocked
@@ -4437,6 +4457,7 @@ async function updateManualVoucher(ownerId, input) {
       code: ledgers.code,
       type: ledgers.type,
       group: ledgers.group,
+      subgroup: ledgers.subgroup,
       name: ledgers.name,
       isCashBank: ledgers.isCashBank,
       isBlocked: ledgers.isBlocked

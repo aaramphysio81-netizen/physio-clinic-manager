@@ -42,6 +42,7 @@ import {
 import {
   allocateOldestReceivables,
   EXPENSE_CODE,
+  isCashBankLedger,
   normalizeCustomerIdentity,
   PURCHASE_CODE,
   REVENUE_CODE,
@@ -415,7 +416,7 @@ async function recalculateLedgerBalancesWith(
 function validateManualVoucherLedgers(
   kind: "payment" | "receipt" | "contra" | "journal",
   lines: Array<{ ledgerId: string; debit: number; credit: number }>,
-  ledgerRows: Array<{ id: string; code: string; type: string; group: string | null; name: string; isCashBank: boolean; isBlocked: boolean }>,
+  ledgerRows: Array<{ id: string; code: string; type: string; group: string | null; subgroup: string | null; name: string; isCashBank: boolean; isBlocked: boolean }>,
 ) {
   const byId = new Map(ledgerRows.map((ledger) => [ledger.id, ledger]));
   const isSystemManaged = (ledger: (typeof ledgerRows)[number]) => {
@@ -436,6 +437,7 @@ function validateManualVoucherLedgers(
   for (const line of lines) {
     const ledger = byId.get(line.ledgerId);
     if (!ledger) throw new Error("Selected ledger was not found.");
+    const ledgerIsCashBank = isCashBankLedger(ledger);
     if (ledger.isBlocked) throw new Error(`Ledger "${ledger.name}" is blocked.`);
     if (kind !== "payment" && isSystemManaged(ledger)) {
       throw new Error(
@@ -448,25 +450,25 @@ function validateManualVoucherLedgers(
     if (debit > 0 && credit > 0) throw new Error("A voucher line cannot have both debit and credit.");
 
     if (kind === "payment") {
-      if (debit > 0 && ledger.isCashBank) {
+      if (debit > 0 && ledgerIsCashBank) {
         throw new Error("Payment: Cash and Bank ledgers cannot be debited.");
       }
-      if (credit > 0 && !ledger.isCashBank) {
+      if (credit > 0 && !ledgerIsCashBank) {
         throw new Error("Payment: credit only Cash or Bank.");
       }
     } else if (kind === "receipt") {
-      if (debit > 0 && !ledger.isCashBank) {
+      if (debit > 0 && !ledgerIsCashBank) {
         throw new Error("Receipt: debit only Cash or Bank.");
       }
-      if (credit > 0 && ledger.isCashBank) {
+      if (credit > 0 && ledgerIsCashBank) {
         throw new Error("Receipt: credit customer, supplier, income, or other ledger; not Cash or Bank.");
       }
     } else if (kind === "contra") {
-      if (!ledger.isCashBank) {
+      if (!ledgerIsCashBank) {
         throw new Error("Contra: only Cash or Bank ledgers are allowed.");
       }
     } else if (kind === "journal") {
-      if (ledger.isCashBank) {
+      if (ledgerIsCashBank) {
         throw new Error("Journal: Cash and Bank ledgers are not allowed.");
       }
     }
@@ -515,6 +517,7 @@ export async function createManualVoucher(
         code: ledgers.code,
         type: ledgers.type,
         group: ledgers.group,
+        subgroup: ledgers.subgroup,
         name: ledgers.name,
         isCashBank: ledgers.isCashBank,
         isBlocked: ledgers.isBlocked,
@@ -589,6 +592,7 @@ export async function updateManualVoucher(
         code: ledgers.code,
         type: ledgers.type,
         group: ledgers.group,
+        subgroup: ledgers.subgroup,
         name: ledgers.name,
         isCashBank: ledgers.isCashBank,
         isBlocked: ledgers.isBlocked,

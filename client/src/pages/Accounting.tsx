@@ -46,6 +46,7 @@ import {
 import {
   formatLedgerTypeLabel,
   EXPENSE_CODE,
+  isCashBankLedger,
   LEDGER_TYPE_LABEL,
   LIABILITY_KINDS,
   PURCHASE_CODE,
@@ -4471,21 +4472,22 @@ function ManualVoucherModal({
     return balances.filter((balance) => {
       if (balance.isBlocked) return false;
       if (kind !== "payment" && isSystemManagedVoucherLedger(balance)) return false;
+      const ledgerIsCashBank = isCashBankLedger(balance);
       if (kind === "payment") {
-        if (line.credit > 0) return balance.isCashBank;
-        if (line.debit > 0) return !balance.isCashBank;
+        if (line.credit > 0) return ledgerIsCashBank;
+        if (line.debit > 0) return !ledgerIsCashBank;
         return true;
       }
       if (kind === "receipt") {
-        if (line.debit > 0) return balance.isCashBank;
-        if (line.credit > 0) return !balance.isCashBank;
-        return !balance.isCashBank || balance.isCashBank;
+        if (line.debit > 0) return ledgerIsCashBank;
+        if (line.credit > 0) return !ledgerIsCashBank;
+        return true;
       }
-      if (kind === "contra") return balance.isCashBank;
+      if (kind === "contra") return ledgerIsCashBank;
       if (kind === "journal") {
-        return balance.type === "liability" || isPartyLedger(balance) || !balance.isCashBank;
+        return balance.type === "liability" || isPartyLedger(balance) || !ledgerIsCashBank;
       }
-      return !balance.isCashBank && !isPartyLedger(balance);
+      return !ledgerIsCashBank && !isPartyLedger(balance);
     });
   };
   const totalDebit = roundMoney(lines.reduce((sum, line) => sum + (Number(line.debit) || 0), 0));

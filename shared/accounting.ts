@@ -135,6 +135,27 @@ export function isDebitNormal(type: string): boolean {
   );
 }
 
+export function isBankSubgroup(subgroup: string | null | undefined): boolean {
+  const normalized = String(subgroup ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ");
+  return ["bank", "banks", "bank account", "bank accounts"].includes(normalized);
+}
+
+export function isCashBankLedger(ledger: {
+  type?: string | null;
+  subgroup?: string | null;
+  isCashBank?: boolean | null;
+}): boolean {
+  return Boolean(
+    ledger.isCashBank ||
+      (String(ledger.type ?? "").trim().toLowerCase() === "asset" &&
+        isBankSubgroup(ledger.subgroup)),
+  );
+}
+
 /** Positive = the account's natural balance. */
 export function signedBalance(type: string, debit: number, credit: number): number {
   const d = Number.isFinite(Number(debit)) ? Number(debit) : 0;

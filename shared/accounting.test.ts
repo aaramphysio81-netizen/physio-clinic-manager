@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   allocateOldestReceivables,
+  isCashBankLedger,
   normalizeCustomerIdentity,
   uniqueCustomerNames,
 } from "./accounting";
@@ -14,6 +15,28 @@ describe("customer identity names", () => {
     expect(
       uniqueCustomerNames(["Jane Doe", "Customer - jane doe", "  JANE   DOE ", "Alex Smith"]),
     ).toEqual(["alex smith", "jane doe"]);
+  });
+});
+
+describe("cash and bank ledger classification", () => {
+  it("treats asset ledgers in a bank subgroup as cash/bank ledgers", () => {
+    expect(
+      isCashBankLedger({
+        type: "asset",
+        subgroup: "Bank Accounts",
+        isCashBank: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("does not classify non-asset ledgers from a bank subgroup as cash/bank", () => {
+    expect(
+      isCashBankLedger({
+        type: "liability",
+        subgroup: "Bank",
+        isCashBank: false,
+      }),
+    ).toBe(false);
   });
 });
 
