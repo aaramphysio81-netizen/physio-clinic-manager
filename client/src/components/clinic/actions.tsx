@@ -429,6 +429,7 @@ export function OpdDialog({
   const [serviceSearch, setServiceSearch] = useState("");
   const [selectedOnly, setSelectedOnly] = useState(false);
   const [notes, setNotes] = useState("");
+  const [entryDate, setEntryDate] = useState(todayISO());
   const [error, setError] = useState<string | null>(null);
 
   const packages = useMemo(
@@ -476,6 +477,7 @@ export function OpdDialog({
     setServiceSearch("");
     setSelectedOnly(false);
     setNotes("");
+    setEntryDate(todayISO());
   }, [open, patientId]);
 
   useEffect(() => {
@@ -767,6 +769,7 @@ export function OpdDialog({
                   treatmentNotes: combinedNotes || null,
                   issueBillImmediately: false,
                   keepInIpd: false,
+                  entryDate,
                 } as Parameters<typeof send.mutate>[0]);
                 return;
               }
@@ -804,6 +807,7 @@ export function OpdDialog({
                 treatmentNotes: combinedNotes || null,
                 issueBillImmediately: false,
                 keepInIpd: Boolean(isAdmitted),
+                entryDate,
               } as Parameters<typeof send.mutate>[0]);
             }}
           >
@@ -896,6 +900,19 @@ export function OpdDialog({
                 admitted; you can still add individual daily services below.
               </p>
             </div>
+          )}
+
+          {isCompletingPackageSession && (
+            <Field
+              label="Completion / entry date (BS)"
+              htmlFor="opd-session-entry-date"
+              hint="Defaults to today. This date is saved as the OPD entry date."
+            >
+              <NepaliDateInput
+                value={entryDate}
+                onChange={setEntryDate}
+              />
+            </Field>
           )}
 
           <Field

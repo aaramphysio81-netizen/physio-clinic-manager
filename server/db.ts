@@ -2675,6 +2675,7 @@ export async function sendToOpd(
     sessionsPlanned?: number | null;
     packageId?: string | null;
     completeSession?: boolean;
+    entryDate?: string;
     serviceIds?: string[];
     serviceTimes?: Record<string, number>;
     serviceRates?: Record<string, number>;
@@ -2819,6 +2820,9 @@ export async function sendToOpd(
       .values({
         ownerId,
         patientId,
+        visitAt: input.entryDate
+          ? new Date(`${input.entryDate}T12:00:00`)
+          : undefined,
         fee: str(totalVisitCharge),
         treatmentNotes: input.treatmentNotes ?? null,
         sessionsPlanned: packageSessions,

@@ -5898,6 +5898,7 @@ async function sendToOpd(ownerId, patientId, input) {
     const [visit] = await tx.insert(opdVisits).values({
       ownerId,
       patientId,
+      visitAt: input.entryDate ? /* @__PURE__ */ new Date(`${input.entryDate}T12:00:00`) : void 0,
       fee: str2(totalVisitCharge),
       treatmentNotes: input.treatmentNotes ?? null,
       sessionsPlanned: packageSessions,
@@ -10330,6 +10331,7 @@ var opdRouter = router({
       sessionsPlanned: z.number().int().min(0).max(200).nullable().optional(),
       packageId: z.uuid().nullable().optional(),
       completeSession: z.boolean().optional(),
+      entryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Enter a valid date").optional(),
       serviceIds: z.array(z.uuid()).optional(),
       serviceTimes: z.record(z.string(), z.number().int().min(1).max(200)).optional(),
       serviceRates: z.record(z.string(), money).optional(),

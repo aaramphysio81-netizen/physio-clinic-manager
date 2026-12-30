@@ -52,18 +52,30 @@ try {
             throw "Only one app port is available; refusing to start a duplicate or partial instance."
         }
 
-        $pnpmPath = Join-Path $env:APPDATA "npm\pnpm.cmd"
-        if (-not (Test-Path -LiteralPath $pnpmPath)) {
-            throw "pnpm was not found at $pnpmPath."
-        }
         if (-not (Test-Path -LiteralPath (Join-Path $repoRoot "node_modules"))) {
             throw "Dependencies are not installed in $repoRoot."
         }
 
         $env:PORT = "$webPort"
         $env:API_PORT = "$apiPort"
+        $tsxPath = Join-Path $repoRoot "node_modules\.bin\tsx.cmd"
+        $vitePath = Join-Path $repoRoot "node_modules\.bin\vite.cmd"
+        if (-not (Test-Path -LiteralPath $tsxPath)) {
+            throw "The local tsx executable was not found."
+        }
+        if (-not (Test-Path -LiteralPath $vitePath)) {
+            throw "The local Vite executable was not found."
+        }
+
         Start-Process -FilePath $env:ComSpec `
-            -ArgumentList "/d /c call `"$pnpmPath`" dev" `
+            -ArgumentList "/d /c call `"$tsxPath`" server\_core\index.ts" `
+            -WorkingDirectory $repoRoot `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $serverOutputPath `
+            -RedirectStandardError $serverErrorPath
+
+        Start-Process -FilePath $env:ComSpec `
+            -ArgumentList "/d /c call `"$vitePath`" --host" `
             -WorkingDirectory $repoRoot `
             -WindowStyle Hidden `
             -RedirectStandardOutput $serverOutputPath `
