@@ -2428,7 +2428,8 @@ const billsRouter = router({
       z.object({
         billId: z.uuid(),
         amount: positiveMoney,
-        method: z.enum(["cash", "card", "upi", "bank", "other"]),
+        method: z.string().trim().min(1).max(100),
+        accountLedgerId: z.uuid().nullable().optional(),
         reference: z.string().trim().max(120).nullable().optional(),
         notes: z.string().trim().max(500).nullable().optional(),
         receivedAt: z.string().optional(),
@@ -2459,7 +2460,8 @@ const billsRouter = router({
       z.object({
         patientId: z.uuid(),
         amount: positiveMoney,
-        method: z.enum(["cash", "card", "upi", "bank", "other"]),
+        method: z.string().trim().min(1).max(100),
+        accountLedgerId: z.uuid().nullable().optional(),
         reference: z.string().trim().max(120).nullable().optional(),
         notes: z.string().trim().max(500).nullable().optional(),
         receivedAt: z.string().optional(),

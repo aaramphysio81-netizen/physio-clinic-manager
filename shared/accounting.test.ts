@@ -29,6 +29,16 @@ describe("cash and bank ledger classification", () => {
     ).toBe(true);
   });
 
+  it("treats asset ledgers in a cash and bank subgroup as cash/bank ledgers", () => {
+    expect(
+      isCashBankLedger({
+        type: "asset",
+        subgroup: "Cash and Bank",
+        isCashBank: false,
+      }),
+    ).toBe(true);
+  });
+
   it("does not classify non-asset ledgers from a bank subgroup as cash/bank", () => {
     expect(
       isCashBankLedger({

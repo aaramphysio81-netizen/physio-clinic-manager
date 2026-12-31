@@ -144,6 +144,24 @@ export function isBankSubgroup(subgroup: string | null | undefined): boolean {
   return ["bank", "banks", "bank account", "bank accounts"].includes(normalized);
 }
 
+export function isCashBankSubgroup(subgroup: string | null | undefined): boolean {
+  const normalized = String(subgroup ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ");
+  return [
+    "cash",
+    "cash in hand",
+    "cash accounts",
+    "bank",
+    "banks",
+    "bank account",
+    "bank accounts",
+    "cash and bank",
+  ].includes(normalized);
+}
+
 export function isCashBankLedger(ledger: {
   type?: string | null;
   subgroup?: string | null;
@@ -152,7 +170,7 @@ export function isCashBankLedger(ledger: {
   return Boolean(
     ledger.isCashBank ||
       (String(ledger.type ?? "").trim().toLowerCase() === "asset" &&
-        isBankSubgroup(ledger.subgroup)),
+        isCashBankSubgroup(ledger.subgroup)),
   );
 }
 

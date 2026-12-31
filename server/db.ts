@@ -3733,6 +3733,7 @@ export async function addReceipt(
     billId: string;
     amount: number;
     method: string;
+    accountLedgerId?: string | null;
     reference?: string | null;
     notes?: string | null;
     receivedAt?: string;
@@ -3745,6 +3746,29 @@ export async function addReceipt(
   }
 
   const addReceiptInTransaction = async (tx: DbExecutor) => {
+    let accountCode: string | null = null;
+    if (input.accountLedgerId) {
+      const [accountLedger] = await tx
+        .select({
+          code: ledgers.code,
+          type: ledgers.type,
+          subgroup: ledgers.subgroup,
+          isCashBank: ledgers.isCashBank,
+          isBlocked: ledgers.isBlocked,
+        })
+        .from(ledgers)
+        .where(and(eq(ledgers.id, input.accountLedgerId), eq(ledgers.ownerId, ownerId)))
+        .limit(1);
+      if (
+        !accountLedger ||
+        accountLedger.isBlocked ||
+        !isCashBankLedger(accountLedger)
+      ) {
+        throw new Error("Selected receipt account is not an active cash or bank ledger.");
+      }
+      accountCode = accountLedger.code;
+    }
+
     const [bill] = await tx
       .select()
       .from(bills)
@@ -3795,6 +3819,7 @@ export async function addReceipt(
         id: row.id,
         amount: num(row.amount),
         method: row.method,
+        accountCode,
         billNo: bill.billNo,
         patientName: p?.fullName ?? "Patient",
         receivedAt: toIsoOrNow(row.receivedAt),
@@ -3956,6 +3981,7 @@ export async function addAdvanceReceipt(
     patientId: string;
     amount: number;
     method: string;
+    accountLedgerId?: string | null;
     reference?: string | null;
     notes?: string | null;
     receivedAt?: string;
@@ -3967,6 +3993,29 @@ export async function addAdvanceReceipt(
   }
 
   return await runTx(async (tx) => {
+    let accountCode: string | null = null;
+    if (input.accountLedgerId) {
+      const [accountLedger] = await tx
+        .select({
+          code: ledgers.code,
+          type: ledgers.type,
+          subgroup: ledgers.subgroup,
+          isCashBank: ledgers.isCashBank,
+          isBlocked: ledgers.isBlocked,
+        })
+        .from(ledgers)
+        .where(and(eq(ledgers.id, input.accountLedgerId), eq(ledgers.ownerId, ownerId)))
+        .limit(1);
+      if (
+        !accountLedger ||
+        accountLedger.isBlocked ||
+        !isCashBankLedger(accountLedger)
+      ) {
+        throw new Error("Selected receipt account is not an active cash or bank ledger.");
+      }
+      accountCode = accountLedger.code;
+    }
+
     const [patient] = await tx
       .select()
       .from(patients)
@@ -4000,6 +4049,7 @@ export async function addAdvanceReceipt(
         id: row.id,
         amount: num(row.amount),
         method: row.method,
+        accountCode,
         billNo: receiptNo,
         patientName: patient.fullName,
         receivedAt: toIsoOrNow(row.receivedAt),

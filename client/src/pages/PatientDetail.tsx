@@ -39,6 +39,7 @@ import {
   type PaymentMethod,
   type Stage,
 } from "@shared/clinic";
+import { isCashBankSubgroup } from "@shared/accounting";
 import { canEditPostedEntries, canPerformActivity } from "@shared/constants";
 
 type DialogState =
@@ -558,13 +559,27 @@ function PatientReceiptModal({
     defaultAmount && defaultAmount > 0 ? String(defaultAmount) : "",
   );
   const [method, setMethod] = useState<PaymentMethod>("cash");
+  const [accountLedgerId, setAccountLedgerId] = useState<string | null>(null);
   const [reference, setReference] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const ledgersQuery = trpc.accounting.ledgers.useQuery();
+  const receiptLedgers = useMemo(
+    () =>
+      (ledgersQuery.data ?? []).filter(
+        (ledger) =>
+          !ledger.isBlocked &&
+          !ledger.isSystem &&
+          ledger.type === "asset" &&
+          isCashBankSubgroup(ledger.subgroup),
+      ),
+    [ledgersQuery.data],
+  );
 
   useEffect(() => {
     if (open) {
       setAmount(defaultAmount && defaultAmount > 0 ? String(defaultAmount) : "");
       setMethod("cash");
+      setAccountLedgerId(null);
       setReference("");
       setErrorMsg(null);
     }
@@ -619,6 +634,7 @@ function PatientReceiptModal({
         billId,
         amount: parsed,
         method,
+        accountLedgerId,
         notes: trimmedRef,
         receivedAt: todayISO(),
       });
@@ -627,6 +643,7 @@ function PatientReceiptModal({
         patientId,
         amount: parsed,
         method,
+        accountLedgerId,
         notes: trimmedRef,
         receivedAt: todayISO(),
       });
@@ -676,13 +693,29 @@ function PatientReceiptModal({
           <div>
             <label className="mb-1 block text-xs font-semibold">Payment method</label>
             <select
-              value={method}
-              onChange={(e) => setMethod(e.target.value as PaymentMethod)}
+              value={accountLedgerId ? `ledger:${accountLedgerId}` : method}
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value.startsWith("ledger:")) {
+                  setAccountLedgerId(value.slice("ledger:".length));
+                  setMethod("bank");
+                } else {
+                  setAccountLedgerId(null);
+                  setMethod(value as PaymentMethod);
+                }
+              }}
               className="h-9 w-full rounded-md border bg-background px-3 text-sm"
             >
-              {Object.entries(PAYMENT_LABEL).map(([key, label]) => (
-                <option key={key} value={key}>
-                  {label}
+              {Object.entries(PAYMENT_LABEL)
+                .filter(([key]) => key !== "upi")
+                .map(([key, label]) => (
+                  <option key={key} value={key}>
+                    {label}
+                  </option>
+                ))}
+              {receiptLedgers.map((ledger) => (
+                <option key={ledger.id} value={`ledger:${ledger.id}`}>
+                  {ledger.name}
                 </option>
               ))}
             </select>

@@ -1662,6 +1662,7 @@ export async function postReceipt(
     id: string;
     amount: number;
     method: string;
+    accountCode?: string | null;
     billNo: string;
     patientName: string;
     receivedAt: string;
@@ -1688,7 +1689,7 @@ export async function postReceipt(
         sourceType: "receipt",
         sourceId: receipt.id,
         lines: [
-          { code: accountForMethod(receipt.method), debit: amount, memo: receipt.method },
+          { code: receipt.accountCode ?? accountForMethod(receipt.method), debit: amount, memo: receipt.method },
           { code: partyLedger.code, credit: amount, memo: receipt.patientName },
         ],
       },
