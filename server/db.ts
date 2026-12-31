@@ -43,6 +43,7 @@ import {
   allocateOldestReceivables,
   EXPENSE_CODE,
   isCashBankLedger,
+  isQrLedger,
   normalizeCustomerIdentity,
   PURCHASE_CODE,
   REVENUE_CODE,
@@ -453,8 +454,8 @@ function validateManualVoucherLedgers(
       if (debit > 0 && ledgerIsCashBank) {
         throw new Error("Payment: Cash and Bank ledgers cannot be debited.");
       }
-      if (credit > 0 && !ledgerIsCashBank) {
-        throw new Error("Payment: credit only Cash or Bank.");
+      if (credit > 0 && (!ledgerIsCashBank || isQrLedger(ledger))) {
+        throw new Error("Payment: credit only Cash or Bank; QR is not allowed.");
       }
     } else if (kind === "receipt") {
       if (debit > 0 && !ledgerIsCashBank) {
