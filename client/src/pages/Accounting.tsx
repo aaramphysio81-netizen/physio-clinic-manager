@@ -47,7 +47,6 @@ import {
   formatLedgerTypeLabel,
   EXPENSE_CODE,
   isCashBankLedger,
-  isQrLedger,
   LEDGER_TYPE_LABEL,
   LIABILITY_KINDS,
   PURCHASE_CODE,
@@ -4476,7 +4475,7 @@ function ManualVoucherModal({
       if (kind !== "payment" && isSystemManagedVoucherLedger(balance)) return false;
       const ledgerIsCashBank = isCashBankLedger(balance);
       if (kind === "payment") {
-        if (line.credit > 0) return ledgerIsCashBank && !isQrLedger(balance);
+        if (line.credit > 0) return ledgerIsCashBank;
         if (line.debit > 0) return !ledgerIsCashBank;
         return true;
       }

@@ -141,35 +141,7 @@ export function isBankSubgroup(subgroup: string | null | undefined): boolean {
     .toLowerCase()
     .replace(/[_-]+/g, " ")
     .replace(/\s+/g, " ");
-  return [
-    "bank",
-    "banks",
-    "bank account",
-    "bank accounts",
-    "qr",
-    "qr account",
-    "qr accounts",
-  ].includes(normalized);
-}
-
-export function isQrLedger(ledger: {
-  name?: string | null;
-  subgroup?: string | null;
-}): boolean {
-  const normalizedName = String(ledger.name ?? "")
-    .trim()
-    .toLowerCase()
-    .replace(/[_-]+/g, " ")
-    .replace(/\s+/g, " ");
-  const normalizedSubgroup = String(ledger.subgroup ?? "")
-    .trim()
-    .toLowerCase()
-    .replace(/[_-]+/g, " ")
-    .replace(/\s+/g, " ");
-  return (
-    ["qr", "qr account", "qr accounts"].includes(normalizedSubgroup) ||
-    ["qr", "qr account", "qr accounts"].includes(normalizedName)
-  );
+  return ["bank", "banks", "bank account", "bank accounts"].includes(normalized);
 }
 
 export function isCashBankLedger(ledger: {

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   allocateOldestReceivables,
   isCashBankLedger,
-  isQrLedger,
   normalizeCustomerIdentity,
   uniqueCustomerNames,
 } from "./accounting";
@@ -28,20 +27,6 @@ describe("cash and bank ledger classification", () => {
         isCashBank: false,
       }),
     ).toBe(true);
-  });
-
-  it("treats asset ledgers in a QR subgroup as cash/bank ledgers", () => {
-    expect(
-      isCashBankLedger({
-        type: "asset",
-        subgroup: "QR",
-        isCashBank: false,
-      }),
-    ).toBe(true);
-  });
-
-  it("identifies QR ledgers separately from bank ledgers", () => {
-    expect(isQrLedger({ name: "QR Account", subgroup: "QR" })).toBe(true);
   });
 
   it("does not classify non-asset ledgers from a bank subgroup as cash/bank", () => {
