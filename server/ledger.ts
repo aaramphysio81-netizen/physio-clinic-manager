@@ -2940,7 +2940,12 @@ export async function journal(ownerId: string, limit = 200, tx?: LedgerExecutor)
   }));
 }
 
-export async function ledgerStatement(ownerId: string, ledgerId: string, tx?: LedgerExecutor) {
+export async function ledgerStatement(
+  ownerId: string,
+  ledgerId: string,
+  opts?: { dateFrom?: string | null; dateTo?: string | null },
+  tx?: LedgerExecutor,
+) {
   const runner = tx ?? db;
   const [ledger] = await runner
     .select()
@@ -2970,8 +2975,22 @@ export async function ledgerStatement(ownerId: string, ledgerId: string, tx?: Le
     );
 
   const type = ledger.type as LedgerType;
-  let running = 0;
-  const movements = rows.map((r) => {
+  const dateFrom = opts?.dateFrom?.trim() || null;
+  const dateTo = opts?.dateTo?.trim() || null;
+  const priorRows = dateFrom
+    ? rows.filter((row) => String(row.entryDate) < dateFrom)
+    : [];
+  const filteredRows = rows.filter(
+    (row) =>
+      (!dateFrom || String(row.entryDate) >= dateFrom) &&
+      (!dateTo || String(row.entryDate) <= dateTo),
+  );
+  let running = priorRows.reduce(
+    (sum, row) =>
+      round2(sum + signedBalance(type, round2(num(row.debit)), round2(num(row.credit)))),
+    0,
+  );
+  const movements = filteredRows.map((r) => {
     const debit = round2(num(r.debit));
     const credit = round2(num(r.credit));
     running = round2(running + signedBalance(type, debit, credit));
@@ -2998,6 +3017,11 @@ export async function ledgerStatement(ownerId: string, ledgerId: string, tx?: Le
       isCashBank: ledger.isCashBank,
     },
     movements,
+    openingBalance: round2(priorRows.reduce(
+      (sum, row) =>
+        round2(sum + signedBalance(type, round2(num(row.debit)), round2(num(row.credit)))),
+      0,
+    )),
     debit: round2(movements.reduce((s, m) => s + m.debit, 0)),
     credit: round2(movements.reduce((s, m) => s + m.credit, 0)),
     balance: running,

@@ -5195,8 +5195,10 @@ function StatementSheet({
   currency: string;
   onClose: () => void;
 }) {
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState(todayISO());
   const statement = trpc.accounting.statement.useQuery(
-    { ledgerId },
+    { ledgerId, dateFrom: dateFrom || null, dateTo: dateTo || null },
     { ...STANDARD_QUERY_OPTIONS, enabled: Boolean(ledgerId) },
   );
 
@@ -5207,14 +5209,41 @@ function StatementSheet({
       title={statement.data?.ledger.name ?? "Ledger statement"}
       description={
         statement.data
-          ? `Ledger ${statement.data.ledger.code} · ${formatLedgerTypeLabel(statement.data.ledger.type)} · closing ${money(statement.data.balance, currency)}`
+          ? `Ledger ${statement.data.ledger.code} · ${formatLedgerTypeLabel(statement.data.ledger.type)} · balance as on ${dateTo || "latest"} ${money(statement.data.balance, currency)}`
           : "Loading…"
       }
     >
+      <div className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <Field label="From date" htmlFor="statement-from">
+          <Input
+            id="statement-from"
+            type="date"
+            value={dateFrom}
+            onChange={(event) => setDateFrom(event.target.value)}
+          />
+        </Field>
+        <Field label="To date" htmlFor="statement-to">
+          <Input
+            id="statement-to"
+            type="date"
+            value={dateTo}
+            onChange={(event) => setDateTo(event.target.value)}
+          />
+        </Field>
+      </div>
       {statement.isLoading && <SkeletonList rows={3} />}
       {statement.isError && <ErrorState message={statement.error.message} onRetry={() => statement.refetch()} />}
       {statement.data && (
-        <div className="max-h-[60vh] overflow-y-auto rounded-xl border border-border/85">
+        <div>
+          <div className="mb-2 flex items-center justify-between rounded-lg bg-muted/40 px-3 py-2 text-xs">
+            <span className="text-muted-foreground">Opening balance</span>
+            <span className="font-semibold tabular-nums">{money(statement.data.openingBalance, currency)}</span>
+          </div>
+          <div className="mb-2 flex items-center justify-between rounded-lg bg-primary/10 px-3 py-2 text-xs">
+            <span className="font-semibold">Balance as on {dateTo || "latest"}</span>
+            <span className="font-bold tabular-nums">{money(statement.data.balance, currency)}</span>
+          </div>
+          <div className="max-h-[60vh] overflow-y-auto rounded-xl border border-border/85">
           {statement.data.movements.length === 0 ? (
             <EmptyState
               compact
@@ -5251,6 +5280,7 @@ function StatementSheet({
               </tbody>
             </table>
           )}
+          </div>
         </div>
       )}
     </Modal>

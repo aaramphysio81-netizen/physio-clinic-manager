@@ -3777,9 +3777,12 @@ const accountingRouter = router({
     }),
 
   statement: protectedProcedure
-    .input(z.object({ ledgerId: z.uuid() }))
+    .input(z.object({ ledgerId: z.uuid(), dateFrom: isoDate.nullable().optional(), dateTo: isoDate.nullable().optional() }))
     .query(async ({ ctx, input }) => {
-      const res = await q.ledgerStatement(ctx.clinicOwnerId, input.ledgerId);
+      const res = await q.ledgerStatement(ctx.clinicOwnerId, input.ledgerId, {
+        dateFrom: input.dateFrom,
+        dateTo: input.dateTo,
+      });
       if (!res) throw new TRPCError({ code: "NOT_FOUND", message: "Ledger not found." });
       return res;
     }),
