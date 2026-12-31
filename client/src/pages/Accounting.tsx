@@ -31,6 +31,7 @@ import { cn } from "@/lib/utils";
 import { EmptyState, ErrorState, Field, Panel, Pill, SkeletonList } from "@/components/clinic/ui";
 import { Select, Textarea } from "@/components/clinic/form";
 import { Modal } from "@/components/clinic/Modal";
+import { NepaliCalendarDateInput } from "@/components/clinic/NepaliCalendarDateInput";
 import {
   BS_MONTH_DAYS,
   BS_MONTHS_EN,
@@ -5214,22 +5215,25 @@ function StatementSheet({
       }
     >
       <div className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <Field label="From date" htmlFor="statement-from">
-          <Input
-            id="statement-from"
-            type="date"
+        <div>
+          <span className="mb-1 block text-xs font-semibold">From date (BS)</span>
+          <NepaliCalendarDateInput
             value={dateFrom}
-            onChange={(event) => setDateFrom(event.target.value)}
+            onChange={setDateFrom}
+            max={dateTo || undefined}
+            allowEmpty
+            ariaLabel="Ledger statement from date"
           />
-        </Field>
-        <Field label="To date" htmlFor="statement-to">
-          <Input
-            id="statement-to"
-            type="date"
+        </div>
+        <div>
+          <span className="mb-1 block text-xs font-semibold">To date (BS)</span>
+          <NepaliCalendarDateInput
             value={dateTo}
-            onChange={(event) => setDateTo(event.target.value)}
+            onChange={setDateTo}
+            min={dateFrom || undefined}
+            ariaLabel="Ledger statement to date"
           />
-        </Field>
+        </div>
       </div>
       {statement.isLoading && <SkeletonList rows={3} />}
       {statement.isError && <ErrorState message={statement.error.message} onRetry={() => statement.refetch()} />}
