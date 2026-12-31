@@ -4008,16 +4008,25 @@ function ProfitAndLossTab({
 
   return (
     <div className="pnl-compact space-y-2">
-      <div className="flex flex-col gap-2 rounded-lg border border-border/70 bg-card p-2 sm:flex-row sm:items-end">
-        <div className="flex-1">
-          <span className="mb-1 block text-[0.68rem] font-semibold">From date (BS)</span>
-          <NepaliCalendarDateInput value={dateFrom} onChange={setDateFrom} max={dateTo || undefined} allowEmpty ariaLabel="P and L from date" />
-        </div>
-        <div className="flex-1">
-          <span className="mb-1 block text-[0.68rem] font-semibold">To date (BS)</span>
-          <NepaliCalendarDateInput value={dateTo} onChange={setDateTo} min={dateFrom || undefined} ariaLabel="P and L to date" />
-        </div>
-        <Button size="sm" variant="outline" className="h-9" onClick={printPnl}>
+      <div className="flex items-center gap-1.5 rounded-lg border border-border/70 bg-card px-2 py-1.5">
+        <span className="shrink-0 text-[0.65rem] font-semibold text-muted-foreground">From</span>
+        <NepaliCalendarDateInput
+          value={dateFrom}
+          onChange={setDateFrom}
+          max={dateTo || undefined}
+          allowEmpty
+          ariaLabel="P and L from date"
+          className="w-32 sm:w-36"
+        />
+        <span className="shrink-0 text-[0.65rem] font-semibold text-muted-foreground">To</span>
+        <NepaliCalendarDateInput
+          value={dateTo}
+          onChange={setDateTo}
+          min={dateFrom || undefined}
+          ariaLabel="P and L to date"
+          className="w-32 sm:w-36"
+        />
+        <Button size="sm" variant="outline" className="h-9 shrink-0 px-2" onClick={printPnl}>
           <Printer className="size-3.5" /> Print
         </Button>
       </div>

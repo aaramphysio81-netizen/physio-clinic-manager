@@ -125,7 +125,7 @@ export function NepaliCalendarDateInput({
         aria-expanded={isOpen}
         aria-haspopup="dialog"
         onClick={() => setIsOpen((open) => !open)}
-        className="flex h-9 w-full min-w-0 items-center gap-2 rounded-md border border-input bg-background px-2.5 text-left text-xs font-medium shadow-xs hover:bg-muted/40"
+        className="flex h-8 w-full min-w-0 items-center gap-1.5 rounded-md border border-input bg-background px-2 text-left text-[11px] font-medium shadow-xs hover:bg-muted/40"
       >
         <CalendarDays className="size-3.5 shrink-0 text-muted-foreground" />
         <span className={cn("truncate", !value && "text-muted-foreground")}>
