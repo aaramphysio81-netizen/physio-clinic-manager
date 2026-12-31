@@ -10,6 +10,7 @@ import {
   Calculator,
   CheckCircle2,
   ChevronRight,
+  Download,
   Landmark,
   Loader2,
   Pencil,
@@ -5203,6 +5204,114 @@ function StatementSheet({
     { ...STANDARD_QUERY_OPTIONS, enabled: Boolean(ledgerId) },
   );
 
+  function printStatement() {
+    if (!statement.data) return;
+    const data = statement.data;
+    const escapeHtml = (value: string | number) =>
+      String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    const rows = data.movements
+      .map(
+        (movement) => `
+          <tr>
+            <td>${escapeHtml(safeFormatDate(movement.entryDate) ?? movement.entryDate)}</td>
+            <td>${escapeHtml(movement.entryNo)} - ${escapeHtml(movement.description)}</td>
+            <td>${movement.debit > 0 ? escapeHtml(money(movement.debit, currency)) : ""}</td>
+            <td>${movement.credit > 0 ? escapeHtml(money(movement.credit, currency)) : ""}</td>
+            <td>${escapeHtml(money(movement.balance, currency))}</td>
+          </tr>`,
+      )
+      .join("");
+    const printWindow = window.open("", "_blank", "width=900,height=700");
+    if (!printWindow) return;
+    printWindow.document.write(`
+      <!doctype html>
+      <html>
+        <head>
+          <meta charset="utf-8">
+          <title>${escapeHtml(data.ledger.name)} - Ledger Statement</title>
+          <style>
+            @page { size: A4; margin: 14mm; }
+            body { margin: 0; color: #111; font-family: Arial, sans-serif; font-size: 12px; }
+            h1 { margin: 0 0 4px; font-size: 18px; }
+            .meta { margin-bottom: 14px; color: #555; font-size: 11px; }
+            .summary { display: flex; justify-content: space-between; border: 1px solid #ddd; padding: 8px; margin-bottom: 8px; }
+            table { width: 100%; border-collapse: collapse; }
+            th, td { border: 1px solid #bbb; padding: 6px; vertical-align: top; }
+            th { background: #eee; text-align: left; }
+            td:nth-child(3), td:nth-child(4), td:nth-child(5) { text-align: right; white-space: nowrap; }
+            tfoot td { font-weight: bold; background: #f5f5f5; }
+          </style>
+        </head>
+        <body>
+          <h1>${escapeHtml(data.ledger.name)}</h1>
+          <div class="meta">Ledger ${escapeHtml(data.ledger.code)} · Period: ${escapeHtml(dateFrom || "Beginning")} to ${escapeHtml(dateTo || "Latest")}</div>
+          <div class="summary"><span>Opening balance</span><b>${escapeHtml(money(data.openingBalance, currency))}</b></div>
+          <table>
+            <thead><tr><th>Date</th><th>Entry</th><th>Debit</th><th>Credit</th><th>Balance</th></tr></thead>
+            <tbody>${rows}</tbody>
+            <tfoot><tr><td colspan="4">Balance as on ${escapeHtml(dateTo || "latest")}</td><td>${escapeHtml(money(data.balance, currency))}</td></tr></tfoot>
+          </table>
+        </body>
+      </html>
+    `);
+    printWindow.document.close();
+    printWindow.focus();
+    printWindow.onload = () => printWindow.print();
+  }
+
+  function exportStatement() {
+    if (!statement.data) return;
+    const data = statement.data;
+    const escapeHtml = (value: string | number) =>
+      String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    const rows = data.movements
+      .map(
+        (movement) => `
+          <tr>
+            <td>${escapeHtml(safeFormatDate(movement.entryDate) ?? movement.entryDate)}</td>
+            <td>${escapeHtml(movement.entryNo)} - ${escapeHtml(movement.description)}</td>
+            <td>${movement.debit > 0 ? escapeHtml(money(movement.debit, currency)) : ""}</td>
+            <td>${movement.credit > 0 ? escapeHtml(money(movement.credit, currency)) : ""}</td>
+            <td>${escapeHtml(money(movement.balance, currency))}</td>
+          </tr>`,
+      )
+      .join("");
+    const html = `
+      <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">
+        <head><meta charset="utf-8"><style>
+          table { border-collapse: collapse; width: 100%; font-family: Arial, sans-serif; }
+          th, td { border: 1px solid #999; padding: 6px; text-align: left; }
+          th { background: #eee; }
+          td:nth-child(3), td:nth-child(4), td:nth-child(5) { text-align: right; }
+        </style></head>
+        <body>
+          <h2>${escapeHtml(data.ledger.name)} - Ledger Statement</h2>
+          <p>Ledger: ${escapeHtml(data.ledger.code)} | Period: ${escapeHtml(dateFrom || "Beginning")} to ${escapeHtml(dateTo || "Latest")}</p>
+          <p>Opening balance: ${escapeHtml(money(data.openingBalance, currency))}</p>
+          <table>
+            <thead><tr><th>Date</th><th>Entry</th><th>Debit</th><th>Credit</th><th>Balance</th></tr></thead>
+            <tbody>${rows}</tbody>
+            <tfoot><tr><td colspan="4"><b>Balance as on ${escapeHtml(dateTo || "latest")}</b></td><td><b>${escapeHtml(money(data.balance, currency))}</b></td></tr></tfoot>
+          </table>
+        </body>
+      </html>`;
+    const blob = new Blob([html], { type: "application/vnd.ms-excel;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${data.ledger.name.replace(/[<>:"/\\|?*\u0000-\u001F]/g, "").trim() || "ledger"}.xls`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
   return (
     <Modal
       open
@@ -5213,7 +5322,37 @@ function StatementSheet({
           ? `Ledger ${statement.data.ledger.code} · ${formatLedgerTypeLabel(statement.data.ledger.type)} · balance as on ${dateTo || "latest"} ${money(statement.data.balance, currency)}`
           : "Loading…"
       }
+      footer={
+        <div className="flex gap-2 print:hidden">
+          <Button variant="outline" className="flex-1" onClick={exportStatement} disabled={!statement.data}>
+            <Download className="size-4" /> Export Excel
+          </Button>
+          <Button className="flex-1" onClick={printStatement} disabled={!statement.data}>
+            <Printer className="size-4" /> Print
+          </Button>
+        </div>
+      }
+      className="sm:max-w-3xl"
     >
+      <style>{`
+        @media print {
+          @page { size: A4; margin: 14mm; }
+          body * { visibility: hidden !important; }
+          #printable-ledger-statement,
+          #printable-ledger-statement * { visibility: visible !important; }
+          #printable-ledger-statement {
+            position: absolute !important;
+            left: 0 !important;
+            top: 0 !important;
+            width: 100% !important;
+            max-height: none !important;
+            overflow: visible !important;
+            background: #fff !important;
+            color: #000 !important;
+          }
+          #printable-ledger-statement .print-hide { display: none !important; }
+        }
+      `}</style>
       <div className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
         <div>
           <span className="mb-1 block text-xs font-semibold">From date (BS)</span>
@@ -5238,7 +5377,13 @@ function StatementSheet({
       {statement.isLoading && <SkeletonList rows={3} />}
       {statement.isError && <ErrorState message={statement.error.message} onRetry={() => statement.refetch()} />}
       {statement.data && (
-        <div>
+        <div id="printable-ledger-statement">
+          <div className="mb-3 border-b border-border pb-2 print:text-black">
+            <h3 className="font-bold">{statement.data.ledger.name}</h3>
+            <p className="text-xs text-muted-foreground">
+              Ledger {statement.data.ledger.code} · Period: {dateFrom || "Beginning"} to {dateTo || "Latest"}
+            </p>
+          </div>
           <div className="mb-2 flex items-center justify-between rounded-lg bg-muted/40 px-3 py-2 text-xs">
             <span className="text-muted-foreground">Opening balance</span>
             <span className="font-semibold tabular-nums">{money(statement.data.openingBalance, currency)}</span>
@@ -5247,7 +5392,7 @@ function StatementSheet({
             <span className="font-semibold">Balance as on {dateTo || "latest"}</span>
             <span className="font-bold tabular-nums">{money(statement.data.balance, currency)}</span>
           </div>
-          <div className="max-h-[60vh] overflow-y-auto rounded-xl border border-border/85">
+          <div className="max-h-[60vh] overflow-y-auto rounded-xl border border-border/85 print:max-h-none print:overflow-visible">
           {statement.data.movements.length === 0 ? (
             <EmptyState
               compact
