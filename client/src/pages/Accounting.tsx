@@ -2072,10 +2072,15 @@ export default function Accounting() {
       {o && tab === "pnl" && (
         <ProfitAndLossTab
           balances={o.balances as Balance[]}
+          salesRows={combinedSalesRows}
           salesTotal={totalCombinedSales}
+          salesReturns={(salesReturnsQuery.data ?? []) as Array<{ returnedAt?: string | null; total?: number | string | null }>}
           salesReturnsTotal={totalSalesReturns}
           purchasesList={purchasesForFiscalYear}
+          purchaseReturns={(purchaseReturnsQuery?.data ?? []) as Array<{ returnedAt?: string | null; total?: number | string | null }>}
           purchaseReturnsTotal={totalPurchaseReturns}
+          expenseRows={(o.expenseList ?? []) as Array<{ spentAt?: string | null; amount?: number | string | null }>}
+          expenseTotal={totalFilteredExpenses}
           stockItems={stockItemsList}
           actualClosingStock={actualStockSummary}
           closingStockBalance={closingStockAmount}
@@ -3767,25 +3772,80 @@ function VoucherPrintModal({
 
 function ProfitAndLossTab({
   balances,
+  salesRows = [],
   salesTotal = 0,
+  salesReturns = [],
   salesReturnsTotal = 0,
   purchasesList = [],
+  purchaseReturns = [],
   purchaseReturnsTotal = 0,
+  expenseRows = [],
+  expenseTotal = 0,
   stockItems = [],
   actualClosingStock = null,
   closingStockBalance = 0,
   currency,
 }: {
   balances: Balance[];
+  salesRows?: Array<{ issuedAt?: string | null; total?: number | string | null }>;
   salesTotal?: number;
+  salesReturns?: Array<{ returnedAt?: string | null; total?: number | string | null }>;
   salesReturnsTotal?: number;
   purchasesList?: PurchaseRecord[];
+  purchaseReturns?: Array<{ returnedAt?: string | null; total?: number | string | null }>;
   purchaseReturnsTotal?: number;
+  expenseRows?: Array<{ spentAt?: string | null; amount?: number | string | null }>;
+  expenseTotal?: number;
   stockItems?: StockCatalogItem[];
   actualClosingStock?: ActualClosingStockSummary | null;
   closingStockBalance?: number;
   currency: string;
 }) {
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState(todayISO());
+  const hasDateFilter = Boolean(dateFrom || dateTo);
+  const dateMatches = (value: unknown) => {
+    const date = String(value ?? "").slice(0, 10);
+    return (!dateFrom || date >= dateFrom) && (!dateTo || date <= dateTo);
+  };
+  const rangeSalesTotal = roundMoney(
+    salesRows
+      .filter((row) => dateMatches(row.issuedAt))
+      .reduce((sum, row) => sum + Math.max(0, parseNumeric(row.total)), 0),
+  );
+  const rangeSalesReturnsTotal = roundMoney(
+    salesReturns
+      .filter((row) => dateMatches(row.returnedAt))
+      .reduce((sum, row) => sum + Math.max(0, parseNumeric(row.total)), 0),
+  );
+  const rangePurchaseReturnsTotal = roundMoney(
+    purchaseReturns
+      .filter((row) => dateMatches(row.returnedAt))
+      .reduce((sum, row) => sum + Math.max(0, parseNumeric(row.total)), 0),
+  );
+  const rangePurchasesTotal = roundMoney(
+    purchasesList
+      .filter((row) => dateMatches(row.purchasedAt ?? row.billDate ?? row.date ?? row.createdAt))
+      .reduce((sum, row) => {
+        const value =
+          row.totalAmount ?? row.grandTotal ?? row.total ?? row.amount ?? row.subtotal ?? 0;
+        return sum + Math.max(0, parseNumeric(value));
+      }, 0),
+  );
+  const rangeExpenseTotal = roundMoney(
+    expenseRows
+      .filter((row) => dateMatches(row.spentAt))
+      .reduce((sum, row) => sum + Math.max(0, parseNumeric(row.amount)), 0),
+  );
+  const effectiveSalesTotal = hasDateFilter ? rangeSalesTotal : salesTotal;
+  const effectiveSalesReturnsTotal = hasDateFilter ? rangeSalesReturnsTotal : salesReturnsTotal;
+  const effectivePurchaseReturnsTotal = hasDateFilter ? rangePurchaseReturnsTotal : purchaseReturnsTotal;
+  const effectivePurchasesTotal = hasDateFilter ? rangePurchasesTotal : purchasesList.reduce((sum, row) => {
+    const value = row.totalAmount ?? row.grandTotal ?? row.total ?? row.amount ?? row.subtotal ?? 0;
+    return sum + Math.max(0, parseNumeric(value));
+  }, 0);
+  const effectiveExpenseTotal = hasDateFilter ? rangeExpenseTotal : expenseTotal;
+
   const pnl = useMemo(() => {
     let incomeLedgerTotal = 0;
     let operatingExpenseTotal = 0;
@@ -3816,10 +3876,10 @@ function ProfitAndLossTab({
     }
 
     const grossSalesAmount =
-      Number(salesTotal ?? 0) > 0
-        ? Number(salesTotal)
-        : incomeLedgerTotal + salesReturnsTotal;
-    const salesAmount = roundMoney(grossSalesAmount - salesReturnsTotal);
+      Number(effectiveSalesTotal ?? 0) > 0
+        ? Number(effectiveSalesTotal)
+        : incomeLedgerTotal + effectiveSalesReturnsTotal;
+    const salesAmount = roundMoney(grossSalesAmount - effectiveSalesReturnsTotal);
 
     let closingStockQty = 0;
     let closingStockValue = 0;
@@ -3864,30 +3924,19 @@ function ProfitAndLossTab({
       openingStockFromItems > 0 ? openingStockFromItems : openingStockFromLedger,
     );
 
-    const purchasesFromBills = roundMoney(
-      purchasesList.reduce((sum, p) => {
-        const val =
-          p.totalAmount ??
-          p.grandTotal ??
-          p.total ??
-          p.amount ??
-          p.subtotal ??
-          0;
-        return sum + Math.max(0, parseNumeric(val));
-      }, 0),
-    );
+    const purchasesFromBills = roundMoney(effectivePurchasesTotal);
 
     const grossPurchasesValue = roundMoney(
-      purchasesFromBills > 0 ? purchasesFromBills : purchaseFromLedger + purchaseReturnsTotal,
+      purchasesFromBills > 0 ? purchasesFromBills : purchaseFromLedger + effectivePurchaseReturnsTotal,
     );
     const purchasesValue = roundMoney(
-      Math.max(0, grossPurchasesValue - purchaseReturnsTotal),
+      Math.max(0, grossPurchasesValue - effectivePurchaseReturnsTotal),
     );
     const grossProfitLoss = roundMoney(
       salesAmount + closingStockValue - openingStockValue - purchasesValue,
     );
 
-    const totalExpenses = roundMoney(operatingExpenseTotal);
+    const totalExpenses = roundMoney(hasDateFilter ? effectiveExpenseTotal : operatingExpenseTotal);
     const netProfitLoss = roundMoney(grossProfitLoss - totalExpenses);
 
     return {
@@ -3906,10 +3955,12 @@ function ProfitAndLossTab({
     };
   }, [
     balances,
-    salesTotal,
-    salesReturnsTotal,
-    purchasesList,
-    purchaseReturnsTotal,
+    effectiveSalesTotal,
+    effectiveSalesReturnsTotal,
+    effectivePurchasesTotal,
+    effectivePurchaseReturnsTotal,
+    effectiveExpenseTotal,
+    hasDateFilter,
     stockItems,
     actualClosingStock,
     closingStockBalance,
@@ -3918,8 +3969,58 @@ function ProfitAndLossTab({
   const isGrossProfit = pnl.grossProfitLoss >= 0;
   const isNetProfit = pnl.netProfitLoss >= 0;
 
+  function printPnl() {
+    const escapeHtml = (value: string | number) =>
+      String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    const printWindow = window.open("", "_blank", "width=900,height=700");
+    if (!printWindow) return;
+    printWindow.document.write(`
+      <!doctype html><html><head><meta charset="utf-8"><title>Profit and Loss Statement</title>
+      <style>
+        @page { size: A4; margin: 12mm; } body { font-family: Arial,sans-serif; font-size: 11px; color:#111; margin:0 }
+        h1 { font-size:16px; margin:0 0 4px } .meta { color:#555; margin-bottom:10px }
+        .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px } .box { border:1px solid #ccc; padding:8px }
+        .row { display:flex; justify-content:space-between; border-bottom:1px solid #eee; padding:4px 0 }
+        .total { font-weight:bold; padding-top:6px } @media print { body { -webkit-print-color-adjust:exact } }
+      </style></head><body>
+      <h1>Profit & Loss Statement</h1><div class="meta">Period: ${escapeHtml(dateFrom || "Beginning")} to ${escapeHtml(dateTo || "Latest")}</div>
+      <div class="grid">
+        <div class="box"><h2>Trading Account</h2>
+          <div class="row"><span>Sales</span><b>${escapeHtml(money(pnl.grossSalesAmount, currency))}</b></div>
+          <div class="row"><span>Sales Returns</span><b>${escapeHtml(money(pnl.salesReturnsTotal, currency))}</b></div>
+          <div class="row"><span>Purchases</span><b>${escapeHtml(money(pnl.purchasesValue, currency))}</b></div>
+          <div class="row total"><span>${isGrossProfit ? "Gross Profit" : "Gross Loss"}</span><b>${escapeHtml(money(Math.abs(pnl.grossProfitLoss), currency))}</b></div>
+        </div>
+        <div class="box"><h2>Profit & Loss Summary</h2>
+          <div class="row"><span>Gross ${isGrossProfit ? "Profit" : "Loss"}</span><b>${escapeHtml(money(Math.abs(pnl.grossProfitLoss), currency))}</b></div>
+          <div class="row"><span>Expenses</span><b>${escapeHtml(money(pnl.totalExpenses, currency))}</b></div>
+          <div class="row total"><span>Net ${isNetProfit ? "Profit" : "Loss"}</span><b>${escapeHtml(money(Math.abs(pnl.netProfitLoss), currency))}</b></div>
+        </div>
+      </div></body></html>
+    `);
+    printWindow.document.close();
+    printWindow.focus();
+    printWindow.onload = () => printWindow.print();
+  }
+
   return (
     <div className="pnl-compact space-y-2">
+      <div className="flex flex-col gap-2 rounded-lg border border-border/70 bg-card p-2 sm:flex-row sm:items-end">
+        <div className="flex-1">
+          <span className="mb-1 block text-[0.68rem] font-semibold">From date (BS)</span>
+          <NepaliCalendarDateInput value={dateFrom} onChange={setDateFrom} max={dateTo || undefined} allowEmpty ariaLabel="P and L from date" />
+        </div>
+        <div className="flex-1">
+          <span className="mb-1 block text-[0.68rem] font-semibold">To date (BS)</span>
+          <NepaliCalendarDateInput value={dateTo} onChange={setDateTo} min={dateFrom || undefined} ariaLabel="P and L to date" />
+        </div>
+        <Button size="sm" variant="outline" className="h-9" onClick={printPnl}>
+          <Printer className="size-3.5" /> Print
+        </Button>
+      </div>
       <style>{`
         .pnl-compact .pnl-panel > header { padding: .625rem .875rem; }
         .pnl-compact .pnl-panel > header h2 { font-size: .95rem; line-height: 1.25rem; }
